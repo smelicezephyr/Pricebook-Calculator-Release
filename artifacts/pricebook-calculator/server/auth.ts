@@ -7,7 +7,7 @@ declare global {
   namespace Express {
     interface User {
       id: number;
-      googleId: string;
+      googleId: string | null;
       email: string;
       name: string;
       avatarUrl: string | null;
@@ -37,7 +37,7 @@ export function configurePassport() {
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
 
   if (!clientID || !clientSecret) {
-    console.warn("[Auth] GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET not set — Google OAuth disabled");
+    console.info("[Auth] Legacy Google OAuth is not configured; Clerk sign-in handles new sessions.");
     return;
   }
 

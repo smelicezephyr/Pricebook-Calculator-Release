@@ -21,7 +21,14 @@ import {
   type User,
   type InsertUser,
 } from "@shared/schema";
-import { eq, desc, asc, and, inArray, isNull } from "drizzle-orm";
+import { eq, desc, asc, and, inArray, isNull, sql } from "drizzle-orm";
+
+export class AccountLinkRequiredError extends Error {
+  constructor() {
+    super("An account with this email already exists, but its verified Google identity does not match. Sign in with the original Google account or contact an administrator. Accounts are never merged by email alone.");
+    this.name = "AccountLinkRequiredError";
+  }
+}
 
 export interface IStorage {
   getSettings(userId: number): Promise<Settings>;
@@ -58,8 +65,16 @@ export interface IStorage {
 
   // Users
   getUserByGoogleId(googleId: string): Promise<User | undefined>;
+  getUserByClerkId(clerkUserId: string): Promise<User | undefined>;
   getUserById(id: number): Promise<User | undefined>;
   upsertUser(userData: { googleId: string; email: string; name: string; avatarUrl?: string }): Promise<User>;
+  upsertClerkUser(userData: {
+    clerkUserId: string;
+    googleId: string | null;
+    email: string;
+    name: string;
+    avatarUrl?: string;
+  }): Promise<User>;
   listUsers(): Promise<User[]>;
   updateUserRole(id: number, role: "everyone" | "user" | "manager" | "admin"): Promise<User>;
   updateUserPushPermission(id: number, pushPermission: "both" | "reprice_only" | "add_new_only"): Promise<User>;
@@ -298,9 +313,124 @@ export class DatabaseStorage implements IStorage {
     return user;
   }
 
+  async getUserByClerkId(clerkUserId: string): Promise<User | undefined> {
+    const [user] = await db.select().from(users).where(eq(users.clerkUserId, clerkUserId));
+    return user;
+  }
+
   async getUserById(id: number): Promise<User | undefined> {
     const [user] = await db.select().from(users).where(eq(users.id, id));
     return user;
+  }
+
+  async upsertClerkUser(userData: {
+    clerkUserId: string;
+    googleId: string | null;
+    email: string;
+    name: string;
+    avatarUrl?: string;
+  }): Promise<User> {
+    const email = userData.email.trim().toLowerCase();
+    if (!email) throw new Error("A verified email is required to create a Pricebook account.");
+
+    return db.transaction(async (tx) => {
+      // Serialize first-time logins for the same email so concurrent sign-ins
+      // cannot create duplicate local accounts. Email is only a conflict check,
+      // never an identity-linking key.
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${email}))`);
+
+      const [byClerkId] = await tx
+        .select()
+        .from(users)
+        .where(eq(users.clerkUserId, userData.clerkUserId))
+        .limit(1);
+
+      if (byClerkId) {
+        if (userData.googleId && byClerkId.googleId && byClerkId.googleId !== userData.googleId) {
+          throw new AccountLinkRequiredError();
+        }
+        if (userData.googleId && !byClerkId.googleId) {
+          const [googleOwner] = await tx
+            .select()
+            .from(users)
+            .where(eq(users.googleId, userData.googleId))
+            .limit(1);
+          if (googleOwner && googleOwner.id !== byClerkId.id) {
+            throw new AccountLinkRequiredError();
+          }
+        }
+
+        const [updated] = await tx
+          .update(users)
+          .set({
+            name: userData.name,
+            avatarUrl: userData.avatarUrl ?? null,
+            ...(userData.googleId && !byClerkId.googleId ? { googleId: userData.googleId } : {}),
+          })
+          .where(eq(users.id, byClerkId.id))
+          .returning();
+        return updated;
+      }
+
+      if (userData.googleId) {
+        const [byGoogleId] = await tx
+          .select()
+          .from(users)
+          .where(eq(users.googleId, userData.googleId))
+          .limit(1);
+
+        if (byGoogleId) {
+          if (byGoogleId.clerkUserId && byGoogleId.clerkUserId !== userData.clerkUserId) {
+            throw new AccountLinkRequiredError();
+          }
+          const [linked] = await tx
+            .update(users)
+            .set({
+              clerkUserId: userData.clerkUserId,
+              name: userData.name,
+              avatarUrl: userData.avatarUrl ?? null,
+            })
+            .where(eq(users.id, byGoogleId.id))
+            .returning();
+          return linked;
+        }
+      }
+
+      const [emailOwner] = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(sql`lower(${users.email}) = ${email}`)
+        .limit(1);
+
+      if (emailOwner) throw new AccountLinkRequiredError();
+
+      const [created] = await tx
+        .insert(users)
+        .values({
+          clerkUserId: userData.clerkUserId,
+          googleId: userData.googleId,
+          email,
+          name: userData.name,
+          avatarUrl: userData.avatarUrl ?? null,
+          role: "user",
+        })
+        .onConflictDoNothing()
+        .returning();
+
+      if (!created) {
+        // A concurrent request may have inserted the same provider identity.
+        const [raced] = await tx
+          .select()
+          .from(users)
+          .where(eq(users.clerkUserId, userData.clerkUserId))
+          .limit(1);
+        if (raced) return raced;
+        throw new AccountLinkRequiredError();
+      }
+
+      await tx.insert(settings).values({ userId: created.id });
+      return created;
+    });
   }
 
   async upsertUser(userData: { googleId: string; email: string; name: string; avatarUrl?: string }): Promise<User> {

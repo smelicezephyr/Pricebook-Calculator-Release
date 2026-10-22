@@ -29,7 +29,8 @@ export const tenants = pgTable("tenants", {
 // Users (Google OAuth)
 export const users = pgTable("users", {
   id: serial("id").primaryKey(),
-  googleId: text("google_id").notNull().unique(),
+  googleId: text("google_id").unique(),
+  clerkUserId: text("clerk_user_id").unique(),
   email: text("email").notNull(),
   name: text("name").notNull(),
   avatarUrl: text("avatar_url"),

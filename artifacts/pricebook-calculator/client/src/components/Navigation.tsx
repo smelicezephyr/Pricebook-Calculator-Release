@@ -1,4 +1,5 @@
 import { Link, useLocation } from "wouter";
+import { useClerk } from "@clerk/react";
 import { Calculator, Settings, History, Menu, X, Upload, Building2, ChevronDown, Clock, Wrench, Shield, MapPin, ArrowLeftRight, LogOut, Users, ScrollText, BarChart2, Target, type LucideIcon } from "lucide-react";
 import { useState, useEffect } from "react";
 import clsx from "clsx";
@@ -28,6 +29,7 @@ export function Navigation() {
   const [location, navigate] = useLocation();
   const [isOpen, setIsOpen] = useState(false);
   const { user, isAdmin, isManager, isUserOrAdmin, isReporting, isEveryone } = useAuth();
+  const { signOut } = useClerk();
   const { toast } = useToast();
   const [showSettingsReminder, setShowSettingsReminder] = useState(false);
   const [highlightSettings, setHighlightSettings] = useState(false);
@@ -67,7 +69,7 @@ export function Navigation() {
       // ignore network errors
     }
     queryClient.clear();
-    window.location.href = "/login";
+    await signOut({ redirectUrl: "/" });
   };
 
   const close = () => setIsOpen(false);

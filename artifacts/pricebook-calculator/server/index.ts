@@ -7,9 +7,21 @@ import { serveStatic } from "./static";
 import { createServer } from "http";
 import { pool } from "./db";
 import { configurePassport } from "./auth";
+import { clerkMiddleware } from "@clerk/express";
+import { publishableKeyFromHost } from "@clerk/shared/keys";
+import {
+  CLERK_PROXY_PATH,
+  clerkProxyMiddleware,
+  getClerkProxyHost,
+} from "./middlewares/clerkProxyMiddleware";
+import { bridgeClerkUser } from "./clerkAuth";
 
 const app = express();
 const httpServer = createServer(app);
+
+// The Clerk frontend API proxy must run before body parsers because it streams
+// request bodies directly to Clerk in production.
+app.use(CLERK_PROXY_PATH, clerkProxyMiddleware());
 
 declare module "http" {
   interface IncomingMessage {
@@ -57,7 +69,7 @@ app.use((req, res, next) => {
     const duration = Date.now() - start;
     if (path.startsWith("/api")) {
       let logLine = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
-      if (capturedJsonResponse) {
+        if (capturedJsonResponse && !path.startsWith("/api/auth")) {
         logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
       }
 
@@ -121,6 +133,17 @@ app.use((req, res, next) => {
   configurePassport();
   app.use(passport.initialize());
   app.use(passport.session());
+
+  app.use(
+    "/api",
+    clerkMiddleware((req) => ({
+      publishableKey: publishableKeyFromHost(
+        getClerkProxyHost(req) ?? "",
+        process.env.CLERK_PUBLISHABLE_KEY,
+      ),
+    })),
+  );
+  app.use("/api", bridgeClerkUser);
 
   await registerRoutes(httpServer, app);
 

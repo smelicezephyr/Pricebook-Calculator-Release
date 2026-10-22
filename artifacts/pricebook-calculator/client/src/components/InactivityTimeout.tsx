@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from "react";
+import { useClerk } from "@clerk/react";
 import { clearAuthSessionMarker, useAuth } from "@/contexts/AuthContext";
 import { queryClient } from "@/lib/queryClient";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
@@ -12,6 +13,7 @@ const ACTIVITY_EVENTS = ["mousemove", "mousedown", "keydown", "scroll", "touchst
 
 export function InactivityTimeout() {
   const { isAuthenticated } = useAuth();
+  const { signOut } = useClerk();
   const [showWarning, setShowWarning] = useState(false);
   const [secondsLeft, setSecondsLeft] = useState(WARNING_DURATION_S);
 
@@ -35,8 +37,8 @@ export function InactivityTimeout() {
       // best-effort
     }
     queryClient.clear();
-    window.location.href = "/login";
-  }, [clearAllTimers]);
+    await signOut({ redirectUrl: "/" });
+  }, [clearAllTimers, signOut]);
 
   const startCountdown = useCallback(() => {
     setSecondsLeft(WARNING_DURATION_S);

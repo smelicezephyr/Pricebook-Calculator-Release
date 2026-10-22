@@ -13,7 +13,7 @@ export function clearAuthSessionMarker() {
 
 export interface CurrentUser {
   id: number;
-  googleId: string;
+  googleId: string | null;
   email: string;
   name: string;
   avatarUrl: string | null;
@@ -34,6 +34,7 @@ interface AuthContextType {
   isPriceGated: boolean;
   isEveryone: boolean;
   authCheckFailed: boolean;
+  authErrorMessage: string | null;
   sessionExpired: boolean;
 }
 
@@ -45,6 +46,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     queryFn: async () => {
       const res = await fetch("/api/auth/me", { credentials: "include" });
       if (res.status === 401) return null;
+      if (res.status === 409 || res.status === 403) {
+        const body = await res.json().catch(() => null);
+        throw new Error(body?.message || "We couldn't verify this account.");
+      }
       if (!res.ok) throw new Error("Unable to check your sign-in session");
       return res.json();
     },
@@ -53,7 +58,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   });
 
   const resolvedUser = user ?? null;
-  const authCheckFailed = !isLoading && Boolean(error);
+  const authErrorMessage = !isLoading && error instanceof Error ? error.message : null;
+  const authCheckFailed = Boolean(authErrorMessage);
   const [sessionExpired, setSessionExpired] = useState(false);
 
   useEffect(() => {
@@ -83,6 +89,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isPriceGated: resolvedUser?.role === "everyone" || resolvedUser?.role === "user",
         isEveryone: resolvedUser?.role === "everyone",
         authCheckFailed,
+        authErrorMessage,
         sessionExpired,
       }}
     >

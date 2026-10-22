@@ -1,4 +1,8 @@
 import { Switch, Route, useLocation, Redirect } from "wouter";
+import { Router as WouterRouter } from "wouter";
+import { ClerkProvider, SignIn, SignUp } from "@clerk/react";
+import { publishableKeyFromHost } from "@clerk/react/internal";
+import { shadcn } from "@clerk/themes";
 import { queryClient } from "./lib/queryClient";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { Toaster } from "@/components/ui/toaster";
@@ -26,6 +30,91 @@ import AdminUsers from "@/pages/AdminUsers";
 import AdminHistory from "@/pages/AdminHistory";
 import AdminDashboard from "@/pages/AdminDashboard";
 import Login from "@/pages/Login";
+
+const basePath = import.meta.env.BASE_URL.replace(/\/$/, "");
+const clerkPubKey = publishableKeyFromHost(
+  window.location.hostname,
+  import.meta.env.VITE_CLERK_PUBLISHABLE_KEY,
+);
+const clerkProxyUrl = import.meta.env.VITE_CLERK_PROXY_URL;
+
+if (!clerkPubKey) {
+  throw new Error("Missing Clerk publishable key for Pricebook Calc.");
+}
+
+const clerkAppearance = {
+  theme: shadcn,
+  options: {
+    logoPlacement: "inside" as const,
+    logoLinkUrl: basePath || "/",
+    logoImageUrl: `${window.location.origin}${basePath}/logo.svg`,
+    socialButtonsPlacement: "top" as const,
+    socialButtonsVariant: "blockButton" as const,
+  },
+  variables: {
+    colorPrimary: "#1d4ed8",
+    colorForeground: "#0f172a",
+    colorMutedForeground: "#64748b",
+    colorDanger: "#b91c1c",
+    colorBackground: "#ffffff",
+    colorInput: "#ffffff",
+    colorInputForeground: "#0f172a",
+    colorNeutral: "#cbd5e1",
+    fontFamily: "Inter, sans-serif",
+    borderRadius: "0.75rem",
+  },
+  elements: {
+    rootBox: "w-full flex justify-center",
+    cardBox: "bg-white rounded-2xl w-[440px] max-w-full overflow-hidden",
+    card: "!shadow-none !border-0 !bg-transparent !rounded-none",
+    footer: "!shadow-none !border-0 !bg-transparent !rounded-none",
+    headerTitle: "text-slate-950",
+    headerSubtitle: "text-slate-600",
+    socialButtonsBlockButtonText: "text-slate-800",
+    formFieldLabel: "text-slate-700",
+    footerActionLink: "text-blue-700",
+    footerActionText: "text-slate-500",
+    dividerText: "text-slate-500",
+    identityPreviewEditButton: "text-blue-700",
+    formFieldSuccessText: "text-emerald-700",
+    alertText: "text-red-800",
+    logoBox: "flex items-center justify-center",
+    logoImage: "max-h-10",
+    socialButtonsBlockButton: "border-slate-300",
+    formButtonPrimary: "bg-blue-700 text-white hover:bg-blue-800",
+    formFieldInput: "border-slate-300 focus:border-blue-600",
+    footerAction: "text-slate-500",
+    dividerLine: "bg-slate-200",
+    alert: "border-red-200 bg-red-50",
+    otpCodeFieldInput: "border-slate-300",
+    formFieldRow: "space-y-1.5",
+    main: "text-slate-900",
+  },
+};
+
+function SignInPage() {
+  return (
+    <div className="flex min-h-[100dvh] items-center justify-center bg-slate-50 px-4 py-10">
+      <SignIn
+        routing="path"
+        path={`${basePath}/sign-in`}
+        signUpUrl={`${basePath}/sign-up`}
+      />
+    </div>
+  );
+}
+
+function SignUpPage() {
+  return (
+    <div className="flex min-h-[100dvh] items-center justify-center bg-slate-50 px-4 py-10">
+      <SignUp
+        routing="path"
+        path={`${basePath}/sign-up`}
+        signInUrl={`${basePath}/sign-in`}
+      />
+    </div>
+  );
+}
 
 function AppRouter() {
   const { isAdmin, isUserOrAdmin, isReporting, isEveryone } = useAuth();
@@ -87,8 +176,7 @@ function AppRouter() {
 }
 
 function Router() {
-  const { user, isLoading, authCheckFailed } = useAuth();
-  const [location] = useLocation();
+  const { user, isLoading, authCheckFailed, authErrorMessage } = useAuth();
   usePrefetchTechRates(user?.id);
 
   if (isLoading) {
@@ -102,11 +190,13 @@ function Router() {
   if (!user) {
     return (
       <Switch>
+        <Route path="/sign-in/*?" component={SignInPage} />
+        <Route path="/sign-up/*?" component={SignUpPage} />
         <Route path="/login">
-          <Login authCheckFailed={authCheckFailed} />
+          <Login authCheckFailed={authCheckFailed} authErrorMessage={authErrorMessage} />
         </Route>
         <Route>
-          <Redirect to="/login" />
+          <Login authCheckFailed={authCheckFailed} authErrorMessage={authErrorMessage} />
         </Route>
       </Switch>
     );
@@ -114,6 +204,12 @@ function Router() {
 
   return (
     <Switch>
+      <Route path="/sign-in/*?">
+        <Redirect to="/" />
+      </Route>
+      <Route path="/sign-up/*?">
+        <Redirect to="/" />
+      </Route>
       <Route path="/login">
         <Redirect to="/" />
       </Route>
@@ -122,19 +218,59 @@ function Router() {
   );
 }
 
+function ClerkApp() {
+  const [, setLocation] = useLocation();
+
+  return (
+    <ClerkProvider
+      publishableKey={clerkPubKey}
+      proxyUrl={clerkProxyUrl}
+      appearance={clerkAppearance}
+      signInUrl={`${basePath}/sign-in`}
+      signUpUrl={`${basePath}/sign-up`}
+      localization={{
+        signIn: {
+          start: {
+            title: "Welcome back",
+            subtitle: "Sign in to access your private pricing workspace",
+          },
+        },
+        signUp: {
+          start: {
+            title: "Create your private workspace",
+            subtitle: "Save your pricing settings and quotes in your own account",
+          },
+        },
+      }}
+      routerPush={(to) => setLocation(stripBase(to))}
+      routerReplace={(to) => setLocation(stripBase(to), { replace: true })}
+    >
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <AuthProvider>
+            <CalculatorProvider>
+              <VersionCheck />
+              <Toaster />
+              <Router />
+            </CalculatorProvider>
+          </AuthProvider>
+        </TooltipProvider>
+      </QueryClientProvider>
+    </ClerkProvider>
+  );
+}
+
+function stripBase(path: string): string {
+  return basePath && path.startsWith(basePath)
+    ? path.slice(basePath.length) || "/"
+    : path;
+}
+
 function App() {
   return (
-    <QueryClientProvider client={queryClient}>
-      <TooltipProvider>
-        <AuthProvider>
-          <CalculatorProvider>
-            <VersionCheck />
-            <Toaster />
-            <Router />
-          </CalculatorProvider>
-        </AuthProvider>
-      </TooltipProvider>
-    </QueryClientProvider>
+    <WouterRouter base={basePath}>
+      <ClerkApp />
+    </WouterRouter>
   );
 }
 
