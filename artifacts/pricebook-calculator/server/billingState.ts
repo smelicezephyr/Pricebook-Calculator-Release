@@ -25,7 +25,7 @@ export async function initializeBillingFoundation() {
     FROM users u WHERE u.id=m.user_id AND m.role='member' AND m.app_role IS NULL
     AND (SELECT count(*) FROM workspace_memberships x WHERE x.user_id=u.id)=1`);
 }
-export async function billingAudit(client: Pick<PoolClient,"query">, actor: number, action: string,
+export async function billingAudit(client: Pick<PoolClient,"query">, actor: number|null, action: string,
   workspaceId: number|null, reason: string, before: unknown, after: unknown) {
   await client.query(`INSERT INTO billing_audit_logs(actor_user_id,action,workspace_id,reason,"before","after")
     VALUES($1,$2,$3,$4,$5,$6)`,[actor,action,workspaceId,reason,JSON.stringify(before),JSON.stringify(after)]);
@@ -34,9 +34,11 @@ export function evaluateCoverage(row: Record<string,any>|undefined, now=Date.now
   if (!row) return false;
   const expires=row.expires_at ? new Date(row.expires_at).getTime() : null;
   const starts=row.starts_at ? new Date(row.starts_at).getTime() : null;
-  if (starts!==null && (!Number.isFinite(starts)||starts>now)) return false;
-  if (expires!==null && (!Number.isFinite(expires)||expires<=now)) return false;
-  if (["enterprise_provisioned","complimentary"].includes(row.status)) return row.agreement_state==="authorized";
+  if (["enterprise_provisioned","complimentary"].includes(row.status)) {
+    if (starts!==null && (!Number.isFinite(starts)||starts>now)) return false;
+    if (expires!==null && (!Number.isFinite(expires)||expires<=now)) return false;
+    return row.agreement_state==="authorized";
+  }
   // No trial/automatic grace. Paid coverage must have authoritative Stripe verification.
   return ["active","past_due","canceled"].includes(row.status) && !!row.stripe_verified_at &&
     !!row.paid_through && new Date(row.paid_through).getTime()>now;

@@ -20,6 +20,9 @@ import { refreshPlatformIdentity } from "./platformSecurity";
 import { registerPlatformAdmin } from "./platformAdmin";
 import { initializeBillingFoundation, enforceWorkspaceSubscription } from "./billingState";
 import { registerBillingAdmin, registerCustomerBilling } from "./billingRoutes";
+import {initializeStripe,WebhookHandlers} from "./stripeRuntime";
+import {startBillingReconciler} from "./stripeFulfillment";
+import {registerStripeBilling} from "./stripeBillingRoutes";
 
 const app = express();
 const httpServer = createServer(app);
@@ -34,6 +37,17 @@ declare module "http" {
   }
 }
 
+// Signature verification requires the untouched bytes, before any body parser.
+app.post("/api/stripe/webhook",express.raw({type:"application/json",limit:"1mb"}),async(req,res)=>{
+  const signature=req.get("stripe-signature");
+  if(!signature||!Buffer.isBuffer(req.body))return res.status(400).json({message:"Stripe signature and raw body required."});
+  try{await WebhookHandlers.processWebhook(req.body,signature);res.json({received:true});}
+  catch(error:any){
+    const invalid=error?.type==="StripeSignatureVerificationError";
+    await pool.query("INSERT INTO billing_webhook_failures(code) VALUES($1)",[invalid?"invalid_signature":"webhook_processing_failed"]).catch(()=>{});
+    res.status(invalid?400:503).json({message:invalid?"Invalid Stripe signature.":"Webhook processing failed; Stripe may safely retry."});
+  }
+});
 app.use(
   express.json({
     limit: "25mb",
@@ -131,6 +145,7 @@ app.use((req, res, next) => {
   );
 
   await initializeBillingFoundation();
+  void initializeStripe().then(()=>startBillingReconciler());
   app.get("/api/launch-status",async(_req,res)=>{
     res.setHeader("Cache-Control","no-store");
     const {rows:[state]}=await pool.query("SELECT public_registration_open FROM billing_launch_state WHERE id=1");
@@ -155,6 +170,7 @@ app.use((req, res, next) => {
   app.use("/api", refreshPlatformIdentity);
   // Platform authorization is independent of workspace membership and setup.
   registerBillingAdmin(app);
+  registerStripeBilling(app,"admin");
   registerPlatformAdmin(app);
   app.use("/api", attachWorkspace);
   app.use("/api", (req, res, next) => {
@@ -177,6 +193,7 @@ app.use((req, res, next) => {
 
   app.use("/api",enforceWorkspaceSubscription);
   registerCustomerBilling(app);
+  registerStripeBilling(app,"customer");
   await registerRoutes(httpServer, app);
 
   app.use((err: any, _req: Request, res: Response, next: NextFunction) => {

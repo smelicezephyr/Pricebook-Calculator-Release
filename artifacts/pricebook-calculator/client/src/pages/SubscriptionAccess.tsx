@@ -9,6 +9,7 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAuth } from "@/contexts/AuthContext";
 import { errorText } from "@/lib/platformAdmin";
+import WorkspaceStripeBilling from "@/components/billing/WorkspaceStripeBilling";
 import { getCustomerBilling, switchBillingWorkspace, createBillingWorkspace, type CustomerBilling } from "@/lib/billing";
 
 const ROOT = import.meta.env.BASE_URL.replace(/\/$/, "") + "/";
@@ -76,15 +77,20 @@ export default function SubscriptionAccess() {
                   <div className="rounded-xl border border-dashed border-border bg-muted/40 p-4 flex gap-3">
                     <Lock size={16} className="shrink-0 mt-0.5 text-muted-foreground" />
                     <div className="text-sm">
-                      <p className="font-medium">Billing setup is not yet available</p>
+                      <p className="font-medium">This workspace does not have access yet</p>
                       <p className="text-muted-foreground">{d.message}</p>
                       <p className="text-muted-foreground mt-1">
-                        {d.workspace.owner ? "As the workspace owner, you will be able to choose a plan here once checkout opens." : "The workspace owner manages billing for this workspace. Contact them for access."}
+                        {d.workspace.owner ? "As the workspace owner, choose a plan in Billing & subscription below." : "The workspace owner manages billing for this workspace. Contact them for access."}
                       </p>
                     </div>
                   </div>
                 )}
               </section>
+
+              <div id="billing" className="space-y-2">
+                <h2 className="text-sm font-semibold">Billing & subscription</h2>
+                <WorkspaceStripeBilling key={d.workspace.id} workspaceId={d.workspace.id} owner={d.workspace.owner} />
+              </div>
 
               <section className="rounded-2xl border border-border bg-card shadow-sm p-5 space-y-3">
                 <h2 className="text-sm font-semibold">Your workspaces</h2>

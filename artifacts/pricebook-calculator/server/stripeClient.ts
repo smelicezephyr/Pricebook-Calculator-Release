@@ -1,35 +1,47 @@
 import Stripe from "stripe";
 import { StripeSync } from "stripe-replit-sync";
+import { ReplitConnectors } from "@replit/connectors-sdk";
 
-/** Credentials remain in server runtime and are never returned or logged. */
-async function credentials(){
-  const configuredKey=process.env.STRIPE_SECRET_KEY;
-  if(configuredKey){
-    if(!/^(sk|rk)_test_/.test(configuredKey))throw new Error("Only Stripe test credentials are authorized. Live billing is disabled.");
-    return {secretKey:configuredKey,webhookSecret:undefined};
-  }
-  const host=process.env.REPLIT_CONNECTORS_HOSTNAME;
-  const token=process.env.REPL_IDENTITY?`repl ${process.env.REPL_IDENTITY}`:
-    process.env.WEB_REPL_RENEWAL?`depl ${process.env.WEB_REPL_RENEWAL}`:null;
-  if(!host||!token)throw new Error("Stripe connection runtime is unavailable.");
-  const response=await fetch(`https://${host}/api/v2/connection?include_secrets=true&connector_names=stripe`,{
-    headers:{Accept:"application/json",X_REPLIT_TOKEN:token},signal:AbortSignal.timeout(10000),
-  });
-  if(!response.ok)throw new Error(`Stripe connection authentication failed (${response.status}).`);
-  const body=await response.json();
-  const settings=body.items?.[0]?.settings;
-  if(!settings?.secret_key)throw new Error("Stripe connection does not provide the required server credential.");
-  if(!/^(sk|rk)_test_/.test(settings.secret_key))throw new Error("Only Stripe test credentials are authorized. Live billing is disabled.");
-  return {secretKey:settings.secret_key as string,webhookSecret:settings.webhook_secret as string|undefined};
-}
-
+const connectors=new ReplitConnectors();
+export const STRIPE_API_VERSION="2025-03-31.basil";
+/** The connector injects credentials. No API key is extracted or copied. */
 export async function getUncachableStripeClient(){
-  const {secretKey}=await credentials();
-  return new Stripe(secretKey,{maxNetworkRetries:2,timeout:20000});
+  if(process.env.NODE_ENV==="production")throw new Error("Production Stripe activation requires explicit launch approval.");
+  const connection=(await connectors.listConnections({connector_names:"stripe"})).find(c=>c.environment==="development");
+  if(!connection)throw new Error("The existing development Stripe connection is unavailable.");
+  const proxyFetch:typeof fetch=async(input,init)=>{
+    const url=new URL(typeof input==="string"?input:input instanceof URL?input.href:input.url);
+    if(url.hostname!=="api.stripe.com")throw new Error("Unexpected Stripe transport host.");
+    const method=init?.method??"GET";
+    if(!["GET","HEAD"].includes(method)){
+      const check=await connectors.proxy("stripe","/v1/balance",{method:"GET",headers:{"Connection-Id":connection.id}});
+      if(!check.ok||(await check.json()).livemode!==false)throw new Error("Stripe writes require the existing test-mode connection. Live billing is disabled.");
+    }
+    const headers=Object.fromEntries(new Headers(init?.headers).entries());
+    delete headers.authorization;
+    return connectors.proxy("stripe",url.pathname+url.search,{
+      method,headers:{...headers,"Connection-Id":connection.id},...(init?.body?{body:typeof init.body==="string"?init.body:Buffer.from(init.body as any).toString("utf8")}:{})
+    });
+  };
+  // This is a transport label, NOT a credential. The SDK's auth header is removed.
+  return new Stripe("replit-connector-proxy",{apiVersion:STRIPE_API_VERSION as any,
+    httpClient:Stripe.createFetchHttpClient(proxyFetch),maxNetworkRetries:2,timeout:30000});
 }
-export async function getStripeSync(){
-  if(!process.env.DATABASE_URL)throw new Error("Billing database is unavailable.");
-  const {secretKey,webhookSecret}=await credentials();
-  return new StripeSync({poolConfig:{connectionString:process.env.DATABASE_URL},
-    stripeSecretKey:secretKey,stripeWebhookSecret:webhookSecret??""});
+let syncPromise:Promise<StripeSync>|undefined;
+export function getStripeSync(){
+  return syncPromise??=(async()=>{
+    if(!process.env.DATABASE_URL)throw new Error("Billing database is unavailable.");
+    const client=await getUncachableStripeClient();
+    const balance=await client.balance.retrieve();
+    if(balance.livemode)throw new Error("Live Stripe connections are not authorized.");
+    // SDK supports GET /v1/account without an ID; current type declarations
+    // only expose the Connect-account overload.
+    const account=await (client.accounts.retrieve as ()=>Promise<any>)();
+    const sync=new StripeSync({poolConfig:{connectionString:process.env.DATABASE_URL,max:4},
+      stripeSecretKey:`connector-transport:${account.id}`,stripeAccountId:account.id,
+      stripeApiVersion:STRIPE_API_VERSION});
+    // Public, typed injection point: managed sync uses the same authenticated proxy.
+    sync.stripe=client as typeof sync.stripe;
+    return sync;
+  })().catch(error=>{syncPromise=undefined;throw error;});
 }

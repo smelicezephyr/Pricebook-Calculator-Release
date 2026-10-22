@@ -1,10 +1,12 @@
 import { Router, type Express } from "express";
 import { z } from "zod";
 import { pool } from "./db";
-import { billingAudit, workspaceEntitlements } from "./billingState";
+import { billingAudit, workspaceEntitlements, evaluateCoverage } from "./billingState";
 import { csrfToken, platformCsrf, requireRecentSignIn, requireSuperAdmin } from "./platformSecurity";
 import { planIdSchema, priceDefinitionSchema, pricingErrors } from "@shared/billing";
 import type { PoolClient } from "pg";
+import {stripeRuntime} from "./stripeRuntime";
+import {effectiveAgreement} from "./stripeCatalog";
 
 const reason=z.string().trim().min(10).max(1000), id=z.coerce.number().int().positive();
 class BillingError extends Error { constructor(message:string,public status=400){super(message);} }
@@ -36,27 +38,34 @@ export function registerBillingAdmin(app:Express){
       pool.query("SELECT * FROM billing_plans ORDER BY CASE id WHEN 'individual' THEN 1 WHEN 'business' THEN 2 ELSE 3 END"),
       pool.query("SELECT * FROM billing_price_versions ORDER BY revision DESC"),
       pool.query("SELECT w.id,w.name,u.email owner_email FROM workspaces w JOIN users u ON u.id=w.owner_user_id ORDER BY w.name"),
-      pool.query(`SELECT s.workspace_id,w.name workspace_name,u.email owner_email,s.plan_id,s.status,s.agreement_id,s.additional_seats,s.additional_tenants
+      pool.query(`SELECT s.*,w.name workspace_name,u.email owner_email
         FROM billing_workspace_subscriptions s JOIN workspaces w ON w.id=s.workspace_id JOIN users u ON u.id=w.owner_user_id ORDER BY w.name`),
       pool.query(`SELECT a.*,w.name workspace_name FROM billing_pricing_agreements a JOIN workspaces w ON w.id=a.workspace_id ORDER BY a.id DESC LIMIT 200`),
       pool.query(`SELECT a.*,u.name actor_name FROM billing_audit_logs a LEFT JOIN users u ON u.id=a.actor_user_id ORDER BY a.id DESC LIMIT 200`),
       pool.query("SELECT * FROM billing_launch_state WHERE id=1"),
     ]);
     const approved=versions.rows.filter(v=>["approved","scheduled"].includes(v.state));
+    const paid=subscriptions.rows.filter(s=>["active","past_due"].includes(s.status)&&s.stripe_subscription_id&&evaluateCoverage(s)&&s.contracted_pricing);
+    const recurring=(s:any)=>{
+      const rates=s.contracted_pricing[s.billing_interval];
+      return (rates?.baseCents??0)+(rates?.seatCents??0)*s.additional_seats+(rates?.tenantCents??0)*s.additional_tenants;
+    };
     res.json({
       plans:plans.rows.map(p=>({...p,versions:versions.rows.filter(v=>v.plan_id===p.id).map(camel)})),
       workspaces:workspaces.rows.map(camel),subscriptions:subscriptions.rows.map(camel),
       agreements:agreements.rows.map(camel),audit:audit.rows.map(camel),
       launch:camel(launch.rows[0]),
-      stripe:{connected:false,mode:"test",message:"Stripe test integration is the next implementation phase. No provider synchronization or charges are available yet."},
+      stripe:{connected:stripeRuntime.connected,mode:"test",message:stripeRuntime.message},
       metrics:{activeSubscriptions:subscriptions.rows.filter(s=>s.status==="active").length,
         individual:subscriptions.rows.filter(s=>s.plan_id==="individual"&&s.status!=="none").length,
         business:subscriptions.rows.filter(s=>s.plan_id==="business"&&s.status!=="none").length,
         enterprise:subscriptions.rows.filter(s=>s.status==="enterprise_provisioned").length,
-        complimentary:subscriptions.rows.filter(s=>s.status==="complimentary").length,mrrCents:null,arrCents:null},
+        complimentary:subscriptions.rows.filter(s=>s.status==="complimentary").length,
+        mrrCents:stripeRuntime.syncReady?Math.round(paid.reduce((n,s)=>n+recurring(s)/(s.billing_interval==="annual"?12:1),0)):null,
+        arrCents:stripeRuntime.syncReady?paid.reduce((n,s)=>n+recurring(s)*(s.billing_interval==="annual"?1:12),0):null},
       readiness:[
         {id:"pricing",label:"Configured plan pricing",state:["individual","business"].every(p=>approved.some(v=>v.plan_id===p))?"passed":"pending",detail:"Both self-service plans need explicitly approved monthly/annual prices and allowances."},
-        {id:"stripe",label:"Stripe test integration and verified webhooks",state:"blocked",detail:"Connect and implement test billing before customer Checkout."},
+        {id:"stripe",label:"Stripe test integration and verified webhooks",state:stripeRuntime.syncReady&&stripeRuntime.webhookReady?"passed":"blocked",detail:stripeRuntime.message},
         {id:"checkout",label:"Checkout, renewals and billing recovery",state:"pending",detail:"Provider-backed tests must pass before launch."},
         {id:"collaboration",label:"Invitations and concurrent seat/tenant licensing",state:"pending",detail:"Collaboration and licensing verification remains a later implementation phase."},
         {id:"security",label:"Production authentication, isolation and security checks",state:"pending",detail:"Production-specific evidence and owner sign-off are required; development tests do not automatically satisfy this."},
@@ -138,9 +147,20 @@ export function registerBillingAdmin(app:Express){
       await client.query("SELECT id FROM workspaces WHERE id=$1 FOR UPDATE",[agreement.workspace_id]);
       const {rows:[workspace]}=await client.query("SELECT status FROM workspaces WHERE id=$1",[agreement.workspace_id]);
       if(workspace.status!=="active")throw new BillingError("Reactivate the workspace before authorizing access.",409);
-      if(agreement.kind==="custom")throw new BillingError("Customer-specific paid rates require Stripe synchronization and an invoice preview before application.",409);
       if(agreement.state==="authorized")return camel(agreement);
       if(agreement.state!=="draft")throw new BillingError("Create a new agreement instead of changing retired terms.",409);
+      if(agreement.kind==="custom"){
+        const errors=pricingErrors(planIdSchema.parse(agreement.plan_id),effectiveAgreement(agreement));
+        if(errors.length)throw new BillingError(errors.join(" "));
+        if(agreement.expires_at&&new Date(agreement.expires_at).getTime()<=Date.now())throw new BillingError("An expired agreement cannot be authorized.");
+        if(agreement.price_lock_until&&agreement.expires_at&&new Date(agreement.expires_at)<new Date(agreement.price_lock_until))
+          throw new BillingError("Agreement expiration must not precede its price lock.");
+        if(agreement.indefinite_price_lock&&agreement.expires_at)throw new BillingError("An indefinite price lock cannot have an automatic pricing-expiration date.");
+        await client.query("UPDATE billing_pricing_agreements SET state='authorized' WHERE id=$1",[target]);
+        await billingAudit(client,req.user.id,"pricing.customer_agreement_authorized",agreement.workspace_id,input.reason,
+          {state:"draft"},{state:"authorized",appliesOnlyAfterConfirmedBilling:true});
+        return {...camel(agreement),state:"authorized"};
+      }
       const errors=pricingErrors(planIdSchema.parse(agreement.plan_id),priceDefinitionSchema.parse(agreement.pricing),true);
       if(errors.length)throw new BillingError(errors.join(" "));
       if(agreement.expires_at&&new Date(agreement.expires_at).getTime()<=Date.now())throw new BillingError("The agreement has expired.");
@@ -200,7 +220,8 @@ export function registerCustomerBilling(app:Express){
     const {rows:[subscription]}=await pool.query("SELECT contracted_pricing FROM billing_workspace_subscriptions WHERE workspace_id=$1",[req.workspace.id]);
     res.json({workspace:{id:req.workspace.id,name:req.workspace.name,owner},workspaces:workspaces.map(camel),entitlements,
       pricing:owner?subscription?.contracted_pricing??null:null,
-      availablePlans:[],checkoutEnabled:false,message:"Pre-launch billing setup is in progress. Customer Checkout remains unavailable until approved pricing and Stripe test integration are ready. No trial or automatic free access is provided."});
+      availablePlans:[],checkoutEnabled:stripeRuntime.syncReady&&stripeRuntime.webhookReady,
+      message:stripeRuntime.syncReady?"Stripe test billing is connected. Owners can use Billing & Subscription below with explicitly approved pricing. No trials, automatic free access or live charges.":stripeRuntime.message});
   }));
   router.post("/workspaces/switch",asyncRoute(async(req,res)=>{
     const {workspaceId}=z.object({workspaceId:id}).parse(req.body);

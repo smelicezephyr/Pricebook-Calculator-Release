@@ -1,0 +1,45 @@
+import { runMigrations } from "stripe-replit-sync";
+import { getStripeSync,STRIPE_API_VERSION } from "./stripeClient";
+import { pool } from "./db";
+export const stripeRuntime={connected:false,mode:"test" as const,webhookReady:false,syncReady:false,message:"Stripe test initialization pending."};
+export async function initializeStripe(){
+  try{
+    if(!process.env.DATABASE_URL)throw new Error("Billing database unavailable.");
+    await runMigrations({databaseUrl:process.env.DATABASE_URL});
+    const sync=await getStripeSync();
+    stripeRuntime.connected=true;
+    const domain=process.env.REPLIT_DOMAINS?.split(",")[0]??process.env.REPLIT_DEV_DOMAIN;
+    if(!domain)throw new Error("A routable development domain is required for webhooks.");
+    const url=`https://${domain}/api/stripe/webhook`;
+    // The helper fills enabled_events from its supported handlers.
+    const webhookOptions={api_version:STRIPE_API_VERSION} as Parameters<typeof sync.findOrCreateManagedWebhook>[1];
+    const hook=await sync.findOrCreateManagedWebhook(url,webhookOptions);
+    if(hook.api_version!==STRIPE_API_VERSION){
+      // Recreate only this library-managed test endpoint. The library owns
+      // signing-secret storage; no manual secret extraction or schema writes.
+      await sync.stripe.webhookEndpoints.update(hook.id,{disabled:true});
+      await sync.findOrCreateManagedWebhook(url,webhookOptions);
+    }
+    stripeRuntime.webhookReady=true;
+    await sync.syncBackfill({object:"all"});
+    stripeRuntime.syncReady=true;stripeRuntime.message="Existing Stripe test connection verified; managed webhook and database synchronization ready. Live billing remains disabled.";
+  }catch(error){
+    stripeRuntime.message=error instanceof Error?error.message:"Stripe test initialization failed.";
+    console.error("[Stripe] Initialization incomplete:",stripeRuntime.message);
+  }
+}
+export class WebhookHandlers{
+  static async processWebhook(payload:Buffer,signature:string){
+    if(!stripeRuntime.webhookReady)throw new Error("Stripe webhook initialization is incomplete.");
+    await (await getStripeSync()).processWebhook(payload,signature);
+    // Application receipt queue only. Verification and Stripe-object sync above
+    // remain owned by stripe-replit-sync; fulfillment runs outside the webhook.
+    const event=JSON.parse(payload.toString("utf8"));
+    if(event.livemode!==false)throw new Error("Live billing events are not authorized.");
+    const object=event.data?.object??{};
+    await pool.query(`INSERT INTO billing_provider_events(id,type,customer_id,subscription_id)
+      VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`,[event.id,event.type,
+      typeof object.customer==="string"?object.customer:object.customer?.id??null,
+      object.object==="subscription"?object.id:typeof object.subscription==="string"?object.subscription:null]);
+  }
+}

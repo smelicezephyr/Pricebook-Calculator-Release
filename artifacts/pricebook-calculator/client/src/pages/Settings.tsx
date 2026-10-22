@@ -12,9 +12,9 @@ import { Input } from "@/components/ui/input";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
-import { Loader2, Save, ArrowLeft, Lock, Calculator, Download } from "lucide-react";
+import { Loader2, Save, ArrowLeft, Lock, Calculator, Download, CreditCard, ChevronRight } from "lucide-react";
 import { useEffect, useState } from "react";
-import { useLocation } from "wouter";
+import { Link, useLocation } from "wouter";
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { ServiceTitanPermissionsGuide } from "@/components/ServiceTitanPermissions";
@@ -217,6 +217,14 @@ export default function Settings() {
           Back to Calculator
         </Button>
       </div>
+
+      <section className="bg-card rounded-2xl border border-border shadow-sm p-5" data-testid="section-workspace-settings">
+        <p className="text-[11px] uppercase tracking-[0.18em] font-semibold text-muted-foreground">Workspace Settings</p>
+        <Link href="/subscription" className="mt-2 flex items-center justify-between gap-3 rounded-xl border border-border px-4 py-3 hover:border-primary/40 hover:bg-muted/40 transition-colors" data-testid="link-billing-subscription">
+          <span className="flex items-center gap-3"><CreditCard size={16} className="text-primary" /><span><span className="block text-sm font-semibold">Billing & Subscription</span><span className="block text-xs text-muted-foreground">Plan, seats, tenants, invoices, and payment for this workspace</span></span></span>
+          <ChevronRight size={16} className="text-muted-foreground" />
+        </Link>
+      </section>
 
       <div className="bg-card rounded-2xl border border-border shadow-sm overflow-hidden">
         <Form {...form}>

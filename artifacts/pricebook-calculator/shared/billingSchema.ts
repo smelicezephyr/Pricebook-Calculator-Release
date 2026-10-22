@@ -60,3 +60,33 @@ export const billingLaunchState = pgTable("billing_launch_state", {
   liveBillingEnabled: boolean("live_billing_enabled").notNull().default(false),
   productionEnforcementEnabled: boolean("production_enforcement_enabled").notNull().default(false),
 });
+
+// Application contract relationships only. Provider objects remain in stripe.*.
+export const billingStripePrices=pgTable("billing_stripe_prices",{
+  id:serial("id").primaryKey(),termsKey:text("terms_key").notNull(),
+  interval:text("interval").notNull(),component:text("component").notNull(),
+  stripePriceId:text("stripe_price_id").notNull().unique(),
+},t=>({terms:uniqueIndex("billing_stripe_terms_unique").on(t.termsKey,t.interval,t.component)}));
+export const billingCheckoutIntents=pgTable("billing_checkout_intents",{
+  workspaceId:integer("workspace_id").primaryKey().references(()=>workspaces.id,{onDelete:"cascade"}),
+  intentId:text("intent_id").notNull(),sessionId:text("session_id"),
+  state:text("state").notNull().default("creating"),
+  selection:jsonb("selection").notNull(),createdAt:timestamp("created_at",{withTimezone:true}).notNull().defaultNow(),
+});
+export const billingOperations=pgTable("billing_operations",{
+  id:text("id").primaryKey(),workspaceId:integer("workspace_id").notNull().references(()=>workspaces.id,{onDelete:"cascade"}),
+  kind:text("kind").notNull(),selection:jsonb("selection").notNull(),state:text("state").notNull().default("preview"),
+  createdAt:timestamp("created_at",{withTimezone:true}).notNull().defaultNow(),
+});
+export const billingReconciliation=pgTable("billing_reconciliation",{
+  workspaceId:integer("workspace_id").primaryKey().references(()=>workspaces.id,{onDelete:"cascade"}),
+  checkedAt:timestamp("checked_at",{withTimezone:true}),lastError:text("last_error"),attempts:integer("attempts").notNull().default(0),
+});
+export const billingProviderEvents=pgTable("billing_provider_events",{
+  id:text("id").primaryKey(),type:text("type").notNull(),customerId:text("customer_id"),subscriptionId:text("subscription_id"),
+  receivedAt:timestamp("received_at",{withTimezone:true}).notNull().defaultNow(),
+  processedAt:timestamp("processed_at",{withTimezone:true}),attempts:integer("attempts").notNull().default(0),lastError:text("last_error"),
+});
+export const billingWebhookFailures=pgTable("billing_webhook_failures",{
+  id:serial("id").primaryKey(),code:text("code").notNull(),createdAt:timestamp("created_at",{withTimezone:true}).notNull().defaultNow(),
+});

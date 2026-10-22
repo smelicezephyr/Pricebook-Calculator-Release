@@ -18,6 +18,7 @@ import {
   authorizePricingAgreement, revokePricingAgreement, pricingErrors, blankPricing,
   type BillingSummary, type PlanId, type PriceDefinition, type PriceVersion, type PricingAgreement,
 } from "@/lib/billing";
+import ProviderAdminTools from "./ProviderAdminTools";
 
 export const BILLING_QUERY_KEY = ["platform-admin", "billing"] as const;
 const PLANS: PlanId[] = ["individual", "business", "enterprise"];
@@ -314,7 +315,7 @@ function AgreementDialog({ open, summary, onClose, onSaved }: { open: boolean; s
               {retOptions.map((v) => <option key={v.id} value={v.id}>#{v.id} rev {v.revision} ({v.state})</option>)}
             </select></div>
         </div>
-        {kind === "custom" && <p className="text-xs rounded-lg bg-amber-50 border border-amber-200 text-amber-900 p-2">Custom agreements are saved as drafts pending the Stripe phase. They cannot be applied to a subscription yet.</p>}
+        {kind === "custom" && <p className="text-xs rounded-lg bg-amber-50 border border-amber-200 text-amber-900 p-2">Custom agreements start as drafts. Once authorized, they are used only for the next confirmed billing transaction for this workspace; they never auto-apply to an active subscription.</p>}
         {kind === "complimentary" && <p className="text-xs rounded-lg bg-sky-50 border border-sky-200 text-sky-900 p-2">Complimentary access is never automatic. It takes effect only after a separate, confirmed authorization.</p>}
         <PricingFields plan={plan} f={f} set={(k, v) => setF((p) => ({ ...p, [k]: v }))} />
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -369,7 +370,7 @@ export default function BillingAdminPanel() {
   const publishSpec: Confirm | null = publishTarget ? {
     title: `Approve and publish version #${publishTarget.id}`, actionLabel: pubWhen ? "Schedule publication" : "Publish now", confirmId: publishTarget.id,
     summary: (<><p><span className="text-muted-foreground">Target:</span> {planLabel(publishTarget.planId)} plan, revision {publishTarget.revision} (all new subscriptions on this plan)</p><PricingTerms p={publishTarget.pricing} plan={publishTarget.planId} />
-      <p className="text-xs text-muted-foreground">Effective: {pubWhen ? fmtDate(toIso(pubWhen)) : "immediately"}. Availability: {pubAvail ? "available" : "not available"}. Stripe sync is pending; nothing is charged in this phase.</p></>),
+      <p className="text-xs text-muted-foreground">Effective: {pubWhen ? fmtDate(toIso(pubWhen)) : "immediately"}. Availability: {pubAvail ? "available" : "not available"}. Publishing never changes active subscriptions; sync to Stripe separately.</p></>),
     extra: <PublishFields available={pubAvail} setAvailable={setPubAvail} when={pubWhen} setWhen={setPubWhen} />,
     extraError: publishErrors.length ? publishErrors.join(" ") : null,
     run: async (reason) => {
@@ -429,6 +430,8 @@ export default function BillingAdminPanel() {
         ))}
       </div>
 
+      <ProviderAdminTools workspaces={s.workspaces} priceVersions={s.plans.flatMap((p) => p.versions.map((v) => ({ id: v.id, state: v.state, planId: v.planId })))} agreements={s.agreements} />
+
       {/* Plans and versions */}
       {s.plans.map((plan) => (
         <Card key={plan.id} title={`${plan.label} plan`} sub={`${plan.available ? "Available" : "Not available"}. Versions are immutable; changes create a new revision.`}
@@ -475,7 +478,7 @@ export default function BillingAdminPanel() {
           <div className="space-y-3">
             {s.agreements.map((a) => {
               const st = a.state.toLowerCase();
-              const authorizable = a.kind !== "custom" && st === "draft" && (a.kind !== "enterprise" || a.planId === "enterprise");
+              const authorizable = st === "draft" && (a.kind !== "enterprise" || a.planId === "enterprise");
               const terms = (
                 <>
                   <p><span className="text-muted-foreground">Workspace:</span> {a.workspaceName} <span className="font-mono text-xs">#{a.workspaceId}</span></p>
@@ -491,11 +494,12 @@ export default function BillingAdminPanel() {
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-mono text-xs">#{a.id}</span><span className="font-medium text-sm">{a.workspaceName}</span>
                       <Badge variant="outline" className="capitalize">{a.kind}</Badge><StateBadge v={a.state} />
-                      {a.kind === "custom" && <Badge variant="secondary">Pending Stripe phase</Badge>}
+                      {a.kind === "custom" && st === "authorized" && <Badge variant="secondary">Applies at next confirmed transaction</Badge>}
                     </div>
                     <div className="flex gap-1">
                       {authorizable && <Button size="sm" className="gap-1.5" data-testid={`button-authorize-${a.id}`} onClick={() => setConfirm({
-                        title: `Authorize ${a.kind} access for ${a.workspaceName}`, actionLabel: "Authorize", confirmId: a.id, summary: terms,
+                        title: `Authorize ${a.kind} terms for ${a.workspaceName}`, actionLabel: "Authorize", confirmId: a.id,
+                        summary: a.kind === "custom" ? (<>{terms}<p className="text-xs text-amber-900">Marks these terms authorized for the next confirmed transaction only. Nothing is applied or charged now.</p></>) : terms,
                         run: async (reason) => { await authorizePricingAgreement(a.id, { reason, confirmation: String(a.id) }); toast({ title: "Agreement authorized" }); await refresh(); },
                       })}><ShieldAlert size={14} />Authorize</Button>}
                       {(st === "authorized" || st === "active") && <Button size="sm" variant="destructive" data-testid={`button-revoke-${a.id}`} onClick={() => setConfirm({

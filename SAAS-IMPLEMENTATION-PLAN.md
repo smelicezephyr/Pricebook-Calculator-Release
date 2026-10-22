@@ -13,16 +13,24 @@ Super Admin pricing console are implemented in development:
 - Administrator pricing controls, customer workspace/billing status, and closed
   public-registration, Checkout and live-launch controls.
 
-Stripe's API connection is connected and a read-only balance request verified
-test mode. Its generic API connector provides proxy access, not the direct server
-credential required by stripe-replit-sync. The direct SDK/webhook setup is
-blocked pending an authorized test server key through Replit Secrets. No Stripe
-products, prices, customers, subscriptions or charges have been created.
+Stripe uses the existing connected test integration through a credential-free
+application proxy transport. No replacement key or reconnection is required.
+Development connections are explicitly selected; every provider write verifies
+test mode. Managed migrations, webhook setup and backfill are integrated.
 
-Customer Checkout, provider reconciliation, paid
-subscription changes, invitations, complete licensing enforcement and the
-remaining launch-readiness work below are not complete. No live charges,
-publication or production-enforcement activation is authorized.
+Development billing now includes immutable provider price links, workspace-owned
+Checkout, invoice previews and confirmed changes, signed-event reconciliation,
+paid-period entitlements, cancellation/recovery controls, invoices, a guarded
+Customer Portal and administrator synchronization tools. The account's Managed
+Payments requirements use the Basil API, business-SaaS tax classification and
+modern subscription-item/invoice-parent adapters.
+
+Sandbox acceptance results and created/archived fixture objects are recorded in
+STRIPE-BILLING-REPORT.md. Standard commercial rates remain administrator-configured:
+automated sandbox fixture prices are not published standard plan prices.
+Invitations, concurrent licensing hardening and the remaining launch-readiness
+work below are separate. No live charges, publication, public registration or
+production-enforcement activation is authorized.
 
 Verification: all 16 backend tests and the production build pass. Changed modules
 have no TypeScript errors; the repository's pre-existing TypeScript errors remain.

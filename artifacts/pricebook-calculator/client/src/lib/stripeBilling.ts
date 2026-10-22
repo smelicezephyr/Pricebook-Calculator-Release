@@ -1,0 +1,16 @@
+import { customerBillingRequest } from "./billing";
+import type {BillingSelection,BillingQuote,BillingConfirmation,ProviderBilling,ProviderAdminStatus} from "@shared/stripeBilling";
+import {paGet,paSend} from "./platformAdmin";
+export type {BillingSelection,BillingQuote,BillingConfirmation,ProviderBilling,ProviderAdminStatus};
+export const getProviderBilling=()=>customerBillingRequest<ProviderBilling>("/stripe");
+export const quoteWorkspace=(selection:BillingSelection)=>customerBillingRequest<BillingQuote>("/quote",selection);
+export const confirmWorkspace=(operationId:string)=>customerBillingRequest<BillingConfirmation>("/confirm",{operationId});
+export const cancelSubscription=(cancelAtPeriodEnd:boolean)=>customerBillingRequest<{message:string}>("/subscription/cancel",{cancelAtPeriodEnd});
+export const openBillingPortal=()=>customerBillingRequest<{url:string}>("/portal",{});
+export const expireCheckout=()=>customerBillingRequest<{message:string}>("/checkout/expire",{});
+export const reconcileBilling=()=>customerBillingRequest<{message:string}>("/reconcile",{});
+export const getProviderAdmin=()=>paGet<ProviderAdminStatus>("/billing/provider");
+export const syncPriceVersion=(id:number)=>paSend("POST",`/billing/prices/${id}/sync`,{});
+export const syncAgreement=(id:number)=>paSend("POST",`/billing/agreements/${id}/sync`,{});
+export const quoteAdminWorkspace=(id:number,selection:BillingSelection)=>paSend<BillingQuote>("POST",`/billing/workspaces/${id}/quote`,{...selection,applyLatest:true});
+export const confirmAdminWorkspace=(id:number,operationId:string,reason:string,confirmation:string)=>paSend<BillingConfirmation>("POST",`/billing/workspaces/${id}/confirm`,{operationId,reason,confirmation});

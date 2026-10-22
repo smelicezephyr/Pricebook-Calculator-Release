@@ -1,20 +1,40 @@
 ---
 name: Stripe connector authentication boundary
-description: Distinguishes the generic Stripe API proxy from direct authentication required by the managed synchronization library.
+description: Secure proxy transport, explicit environment selection, and Managed Payments compatibility.
 ---
 
-The connected generic Stripe API integration supports authenticated proxy calls.
-That does not guarantee the legacy native Stripe connection template can obtain
-a server key. Do not repeatedly reconnect a working API integration or extract
-its private credentials.
+Use the existing generic Stripe connector without extracting its credentials or
+asking for a redundant API key. The managed synchronization library's public
+Stripe client can use a custom SDK HTTP transport backed by the connector proxy.
+Replace that client before any library network operation.
 
-**Why:** A read-only balance call through the connected proxy succeeded in test
-mode, while the native connection endpoint did not provide the server credential
-required by stripe-replit-sync. Its supported configuration requires direct
-Stripe authentication, not a connector proxy token.
+**Why:** The legacy native connection endpoint did not expose a server key, but
+the public client injection supports migrations, managed webhook setup and
+backfill through the authenticated proxy. Treating the missing native key as a
+broken Stripe connection led to unnecessary secret requests.
 
-**How to apply:** Use the authorized secure Secrets flow for a direct test server
-key when required. Never print credentials or copy them out of connector objects.
-Reject live credentials during this pre-launch build. Before provider writes,
-verify direct SDK credentials belong to the same connected Stripe account and
-remain in test mode. A connected status alone is not completed billing setup.
+**How to apply:** Do not reconnect a working integration or request another key
+without proving it is necessary. Keep signing-secret handling inside the managed
+library. Its internal nonsecret account/transport label is not an API credential.
+
+Always select the development connection explicitly and pass its connection ID
+on every proxy request. Verify test mode before every provider write.
+
+**Why:** An unqualified runtime proxy call selected the production connection,
+even though the interactive connected-data call selected the test connection.
+Development process mode alone does not determine connector routing.
+
+**How to apply:** Fail closed when no development connection exists; never fall
+back to the production connection. Never log connector credentials.
+
+Respect the connected account's enabled Managed Payments requirements rather
+than silently disabling that feature.
+
+**Why:** Legacy API-version assumptions and missing SaaS tax classification
+blocked real Checkout despite a healthy test connection. API shape changes also
+move subscription periods to items and invoice subscription links to parents.
+
+**How to apply:** Verify provider compatibility and modern invoice funding shapes
+before claiming payment acceptance. Classify this business SaaS using the
+provider's tax-code catalog; keep SaaS billing tax separate from ServiceTitan
+and TaxJar settings.
