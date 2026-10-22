@@ -1,0 +1,35 @@
+kind = "web"
+previewPath = "/"
+title = "Pricebook Calculator"
+description = "An HVAC pricing and quoting tool for contractors. Calculate equipment and repair pricing from labor, material, tax, commission, financing, and margin settings, then manage quotes and ServiceTitan pricebook updates."
+version = "1.0.0"
+id = "artifacts/pricebook-calculator"
+router = "path"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 24997
+
+[services.development]
+run = "pnpm --filter @workspace/pricebook-calculator run dev"
+
+[services.production.build]
+args = ["pnpm", "--filter", "@workspace/pricebook-calculator", "run", "build"]
+
+[services.production.build.env]
+NODE_ENV = "production"
+
+[services.production.run]
+args = ["node", "--enable-source-maps", "artifacts/pricebook-calculator/dist/index.cjs"]
+
+[services.production.run.env]
+PORT = "24997"
+NODE_ENV = "production"
+
+[services.production.health.startup]
+path = "/health"
+
+[services.env]
+PORT = "24997"
+BASE_PATH = "/"
