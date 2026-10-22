@@ -21,3 +21,8 @@ timeoutMs = 20000
 
 [nix]
 channel = "stable-25_05"
+
+[userenv]
+
+[userenv.development]
+PLATFORM_BOOTSTRAP_CLERK_USER_ID = "user_3L3eW5TICIcVXmM5Pidnv7J8CSN"

@@ -16,6 +16,14 @@ which signed-in or database account belongs to the application owner. When the
 identity has not been explicitly configured, finish independent implementation
 but report owner-access activation as pending.
 
+Administrator bootstrap must not depend on completing customer tenant onboarding.
+
+**Why:** The application owner was blocked at workspace setup and could not find
+the provider identity needed to activate platform access.
+
+**How to apply:** Keep the signed-in user's own stable identity accessible before
+ServiceTitan setup, without exposing other identities or granting privileges.
+
 Platform troubleshooting defaults to metadata. Customer-content access must be
 an explicit, reasoned, expiring, identity/session/workspace-bound support action,
 with a visible indicator and audit trail; never invisible impersonation.

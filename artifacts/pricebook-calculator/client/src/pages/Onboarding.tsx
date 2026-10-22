@@ -7,6 +7,7 @@ import {
   Check,
   CheckCircle2,
   CircleAlert,
+  Copy,
   ExternalLink,
   KeyRound,
   Loader2,
@@ -164,6 +165,20 @@ export default function Onboarding() {
   const [taxLookupTenant, setTaxLookupTenant] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [accountIdCopied, setAccountIdCopied] = useState(false);
+
+  async function copyAccountId() {
+    if (!user?.clerkUserId) return;
+    try {
+      await navigator.clipboard.writeText(user.clerkUserId);
+      setAccountIdCopied(true);
+    } catch {
+      const field = document.getElementById("onboarding-clerk-user-id") as HTMLInputElement | null;
+      field?.focus();
+      field?.select();
+      setNotice("Your account ID is selected. Copy it manually using your browser's Copy command.");
+    }
+  }
 
   const visibleTenants = useMemo(
     () => tenants.slice(0, tenantCount),
@@ -516,6 +531,23 @@ export default function Onboarding() {
           </button>
         </header>
 
+        {user?.platformRole === "super_admin" && user.appStatus === "active" && (
+          <div className="mb-6 flex flex-col gap-3 rounded-2xl border border-blue-200 bg-blue-50 p-5 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <p className="font-semibold text-slate-900">Super Administrator access is active</p>
+              <p className="mt-1 text-sm text-slate-600">You can manage the platform without completing workspace setup.</p>
+            </div>
+            <a
+              href={`${basePath}/platform-admin`}
+              data-testid="link-onboarding-platform-administration"
+              className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-blue-700 px-4 py-3 text-sm font-semibold text-white hover:bg-blue-800"
+            >
+              <ShieldCheck className="h-4 w-4" />
+              Platform Administration
+            </a>
+          </div>
+        )}
+
         <div className="mb-6 rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-sm sm:px-7">
           <div className="mb-3 flex items-center justify-between gap-4">
             <div>
@@ -602,6 +634,35 @@ export default function Onboarding() {
               <div className="grid gap-5 sm:grid-cols-2">
                 <TextField label="Workspace name" value={workspaceName} onChange={setWorkspaceName} placeholder="e.g. Northside HVAC" />
                 <TextField label="Account email" value={user?.email || ""} readOnly hint="Managed by your sign-in provider. This does not grant access to other workspaces." />
+                <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:col-span-2">
+                  <label htmlFor="onboarding-clerk-user-id" className="block text-sm font-semibold text-slate-900">
+                    Clerk user ID (Account ID)
+                  </label>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      id="onboarding-clerk-user-id"
+                      data-testid="onboarding-clerk-user-id"
+                      readOnly
+                      value={user?.clerkUserId ?? ""}
+                      placeholder="Account ID unavailable for this sign-in"
+                      className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2.5 font-mono text-sm text-slate-900 select-all"
+                    />
+                    <button
+                      type="button"
+                      onClick={copyAccountId}
+                      disabled={!user?.clerkUserId}
+                      data-testid="button-copy-onboarding-account-id"
+                      className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                    >
+                      {accountIdCopied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+                      {accountIdCopied ? "Copied" : "Copy account ID"}
+                    </button>
+                  </div>
+                  <p className="text-xs leading-5 text-slate-600">
+                    This is your own sign-in identifier, not a password or session token. Copy the full user_… value for administrator setup. You do not need to complete workspace setup to retrieve it. Displaying this ID does not grant administrator access.
+                  </p>
+                  <span role="status" className="sr-only">{accountIdCopied ? "Account ID copied to clipboard." : ""}</span>
+                </div>
                 <div className="sm:col-span-2 rounded-2xl border border-blue-100 bg-blue-50/70 p-4">
                   <div className="flex gap-3">
                     <LockKeyhole className="mt-0.5 h-5 w-5 shrink-0 text-blue-700" />
