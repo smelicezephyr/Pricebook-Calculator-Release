@@ -20,3 +20,7 @@ export function getCachedTechRate(tenantDbId: number): RateEntry | null {
 export function setCachedTechRate(tenantDbId: number, rate: number): void {
   cache.set(tenantDbId, { rate, cachedAt: Date.now() });
 }
+
+export function clearCachedTechRate(tenantDbId: number): void {
+  cache.delete(tenantDbId);
+}

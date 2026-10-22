@@ -1,0 +1,865 @@
+import { useEffect, useState, type ReactNode } from "react";
+import { Link } from "wouter";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  ArrowLeft, Building2, Users, PlugZap, ListChecks, ScrollText, SlidersHorizontal, LayoutGrid,
+  Search, AlertTriangle, RefreshCw, ChevronLeft, ChevronRight, LifeBuoy, X, ShieldCheck, Eye,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Label } from "@/components/ui/label";
+import { Badge } from "@/components/ui/badge";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/components/ui/sheet";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useToast } from "@/hooks/use-toast";
+import { useAuth } from "@/contexts/AuthContext";
+import { paGet, paSend, qs, errorText, fmtDate, PlatformApiError, type ListEnvelope } from "@/lib/platformAdmin";
+import clsx from "clsx";
+
+/* ---------- types ---------- */
+type Overview = Record<string, number | unknown> & { definitions?: Record<string, string> };
+interface WorkspaceRow {
+  id: number; name: string; owner_user_id: number | null; owner_name: string | null; owner_email: string | null;
+  created_at: string; updated_at: string; status: string; onboarding_status: string; onboarding_step: number; tenant_count: number;
+  user_count: number; tenant_connections: number; failed_connections: number; connection_health: string;
+  has_app_key: boolean; service_titan_scopes_acknowledged: boolean;
+}
+interface WorkspaceDetail {
+  workspace: WorkspaceRow;
+  members: { id: number; name: string; email: string; role: string; membership_role: string; app_status: string }[];
+  tenants: Record<string, unknown>[];
+  drafts: { id: number; position: number; name: string; tenant_id: string; zip_code: string; has_client_id: boolean; has_client_secret: boolean; connection_status: string; tax_status: string; tax_rate_source: string; updated_at: string }[];
+  audits: AuditRow[];
+  onboarding: { step: number; name: string; complete: boolean }[];
+  validationErrors: string[];
+}
+interface UserRow {
+  id: number; name: string; email: string; created_at: string; last_login_at: string | null; platform_role: string;
+  app_status: string; role: string; auth_provider: string; memberships: { workspaceId: number; name: string; role: string }[];
+}
+interface UserDetail {
+  user: UserRow; memberships: Record<string, unknown>[]; tenantAccess: Record<string, unknown>[];
+  accountEvents: Record<string, unknown>[]; note?: string | null;
+}
+interface ConnectionRow {
+  id: number; name: string; tenant_id: string; workspace_id: number; workspace_name: string; zip_code: string;
+  is_active: boolean; tax_rate_source: string; tax_status: string; tax_last_verified_at: string | null;
+  has_client_id: boolean; has_client_secret: boolean; has_app_key: boolean; connection_status: string;
+  last_test_at: string | null; last_success_at: string | null;
+}
+interface AuditRow {
+  id: number; actor_user_id: number | null; actor_name: string | null; action: string; workspace_id: number | null;
+  target_user_id: number | null; reason: string | null; outcome: string; details: unknown; created_at: string;
+}
+interface SupportSession { id: string; workspace_id: number; workspace_name: string; reason: string; expires_at: string }
+interface QuoteRow { id: number; title: string; customer_name: string; tenant_id: string; calculated_price: number | string; created_at: string }
+
+const SECTIONS = [
+  { id: "overview", label: "Overview", icon: LayoutGrid },
+  { id: "workspaces", label: "Workspaces", icon: Building2 },
+  { id: "users", label: "Users", icon: Users },
+  { id: "connections", label: "ServiceTitan Connections", icon: PlugZap },
+  { id: "onboarding", label: "Onboarding", icon: ListChecks },
+  { id: "audit", label: "Audit Logs", icon: ScrollText },
+  { id: "settings", label: "Platform Settings", icon: SlidersHorizontal },
+] as const;
+type SectionId = (typeof SECTIONS)[number]["id"];
+
+/* ---------- small primitives ---------- */
+function ErrorPanel({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
+  const reauth = error instanceof PlatformApiError && error.code === "reauthentication_required";
+  return (
+    <div className="rounded-xl border border-red-200 bg-red-50 p-4 flex items-start gap-3 text-sm text-red-900" data-testid="error-panel">
+      <AlertTriangle size={18} className="shrink-0 mt-0.5" />
+      <div className="flex-1">
+        <p className="font-medium">{reauth ? "Recent sign-in required" : "Request failed"}</p>
+        <p className="text-red-800/90">{errorText(error)}</p>
+      </div>
+      {onRetry && <Button size="sm" variant="outline" onClick={onRetry} data-testid="button-retry">Retry</Button>}
+    </div>
+  );
+}
+
+function Tone({ value }: { value: string | null | undefined }) {
+  const v = (value ?? "unknown").toLowerCase();
+  const good = ["active", "complete", "success", "connected", "healthy", "ok", "verified"].includes(v);
+  const bad = ["suspended", "failure", "failed", "error", "disconnected"].includes(v);
+  return (
+    <span className={clsx(
+      "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium border whitespace-nowrap",
+      good && "bg-emerald-50 text-emerald-800 border-emerald-200",
+      bad && "bg-red-50 text-red-800 border-red-200",
+      !good && !bad && "bg-amber-50 text-amber-900 border-amber-200",
+    )}>
+      <span className={clsx("h-1.5 w-1.5 rounded-full", good ? "bg-emerald-500" : bad ? "bg-red-500" : "bg-amber-500")} />
+      {v.replace(/_/g, " ")}
+    </span>
+  );
+}
+
+function YesNo({ v }: { v: boolean }) {
+  return <span className={clsx("text-xs font-medium", v ? "text-emerald-700" : "text-muted-foreground")}>{v ? "Set" : "Missing"}</span>;
+}
+
+function TableSkeleton() {
+  return <div className="space-y-2 p-4">{Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-9 w-full" />)}</div>;
+}
+
+function Empty({ children }: { children: ReactNode }) {
+  return (
+    <div className="py-14 text-center">
+      <div className="mx-auto mb-3 h-10 w-10 rounded-full border-2 border-dashed border-border" />
+      <p className="text-sm text-muted-foreground">{children}</p>
+    </div>
+  );
+}
+
+function Pager({ page, pageSize, total, onPage }: { page: number; pageSize: number; total: number; onPage: (p: number) => void }) {
+  const pages = Math.max(1, Math.ceil(total / Math.max(1, pageSize)));
+  return (
+    <div className="flex items-center justify-between px-4 py-3 border-t border-border text-xs text-muted-foreground">
+      <span data-testid="text-total">{total.toLocaleString()} total</span>
+      <div className="flex items-center gap-2">
+        <Button size="sm" variant="ghost" className="h-7 w-7 p-0" disabled={page <= 1} onClick={() => onPage(page - 1)} data-testid="button-prev-page"><ChevronLeft size={14} /></Button>
+        <span className="font-mono">{page} / {pages}</span>
+        <Button size="sm" variant="ghost" className="h-7 w-7 p-0" disabled={page >= pages} onClick={() => onPage(page + 1)} data-testid="button-next-page"><ChevronRight size={14} /></Button>
+      </div>
+    </div>
+  );
+}
+
+function Toolbar({ search, setSearch, status, setStatus, options, children }: {
+  search: string; setSearch: (s: string) => void; status: string; setStatus: (s: string) => void;
+  options: { value: string; label: string }[]; children?: ReactNode;
+}) {
+  const [draft, setDraft] = useState(search);
+  useEffect(() => {
+    const t = setTimeout(() => setSearch(draft.trim()), 350);
+    return () => clearTimeout(t);
+  }, [draft, setSearch]);
+  return (
+    <div className="flex flex-col sm:flex-row gap-2 p-4 border-b border-border">
+      <div className="relative flex-1">
+        <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+        <Input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Search" className="pl-9" data-testid="input-search" />
+      </div>
+      <Select value={status || "all"} onValueChange={(v) => setStatus(v === "all" ? "" : v)}>
+        <SelectTrigger className="sm:w-44" data-testid="select-status"><SelectValue /></SelectTrigger>
+        <SelectContent>
+          <SelectItem value="all">All statuses</SelectItem>
+          {options.map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
+        </SelectContent>
+      </Select>
+      {children}
+    </div>
+  );
+}
+
+function Panel({ children, className }: { children: ReactNode; className?: string }) {
+  return <div className={clsx("rounded-2xl border border-border bg-card shadow-sm overflow-hidden", className)}>{children}</div>;
+}
+
+function SectionTitle({ title, sub }: { title: string; sub: string }) {
+  return (
+    <div className="mb-5">
+      <h2 className="text-xl font-display font-bold tracking-tight">{title}</h2>
+      <p className="text-sm text-muted-foreground mt-0.5">{sub}</p>
+    </div>
+  );
+}
+
+function useList<T>(path: string, params: Record<string, string | number | undefined>) {
+  const url = `${path}${qs(params)}`;
+  return useQuery<ListEnvelope<T>>({ queryKey: ["platform-admin", url], queryFn: () => paGet(url), refetchOnWindowFocus: false });
+}
+
+function GenericRows({ rows, empty }: { rows: Record<string, unknown>[]; empty: string }) {
+  if (!rows?.length) return <p className="text-sm text-muted-foreground py-3">{empty}</p>;
+  const cols = Object.keys(rows[0]).filter((k) => !/secret|token|password/i.test(k));
+  return (
+    <div className="overflow-x-auto rounded-lg border border-border">
+      <Table>
+        <TableHeader><TableRow>{cols.map((c) => <TableHead key={c} className="text-xs whitespace-nowrap">{c.replace(/_/g, " ")}</TableHead>)}</TableRow></TableHeader>
+        <TableBody>
+          {rows.map((r, i) => (
+            <TableRow key={i}>
+              {cols.map((c) => {
+                const v = r[c];
+                const s = v === null || v === undefined ? "—" : typeof v === "object" ? JSON.stringify(v) : typeof v === "boolean" ? (v ? "yes" : "no") : /_at$|At$/.test(c) ? fmtDate(String(v)) : String(v);
+                return <TableCell key={c} className="text-xs max-w-[260px] truncate" title={s}>{s}</TableCell>;
+              })}
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </div>
+  );
+}
+
+/* ---------- confirmation dialog ---------- */
+interface ConfirmSpec {
+  title: string;
+  description: ReactNode;
+  confirmId?: number;
+  destructive?: boolean;
+  actionLabel: string;
+  extra?: (set: (k: string, v: string) => void, vals: Record<string, string>) => ReactNode;
+  validate?: (vals: Record<string, string>) => string | null;
+  run: (reason: string, vals: Record<string, string>) => Promise<void>;
+}
+
+function ConfirmDialog({ spec, onClose }: { spec: ConfirmSpec | null; onClose: () => void }) {
+  const [reason, setReason] = useState("");
+  const [typed, setTyped] = useState("");
+  const [vals, setVals] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<unknown>(null);
+  useEffect(() => { setReason(""); setTyped(""); setVals({}); setErr(null); setBusy(false); }, [spec]);
+  if (!spec) return null;
+  const set = (k: string, v: string) => setVals((p) => ({ ...p, [k]: v }));
+  const extraErr = spec.validate?.(vals) ?? null;
+  const ok = reason.trim().length >= 10 && (spec.confirmId === undefined || typed === String(spec.confirmId)) && !extraErr;
+  const submit = async () => {
+    setBusy(true); setErr(null);
+    try {
+      await spec.run(reason.trim(), vals);
+      setVals({});
+      onClose();
+    } catch (e) { setErr(e); } finally { setBusy(false); }
+  };
+  return (
+    <Dialog open onOpenChange={(o) => { if (!o && !busy) { setVals({}); onClose(); } }}>
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{spec.title}</DialogTitle>
+          <DialogDescription asChild><div className="text-sm text-muted-foreground">{spec.description}</div></DialogDescription>
+        </DialogHeader>
+        <div className="space-y-4">
+          {spec.extra?.(set, vals)}
+          <div className="space-y-1.5">
+            <Label>Reason (recorded in the audit log)</Label>
+            <Textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={3} placeholder="At least 10 characters" data-testid="input-reason" />
+            <p className={clsx("text-xs", reason.trim().length >= 10 ? "text-emerald-700" : "text-muted-foreground")}>{reason.trim().length}/10 minimum</p>
+          </div>
+          {spec.confirmId !== undefined && (
+            <div className="space-y-1.5">
+              <Label>Type <span className="font-mono font-bold">{spec.confirmId}</span> to confirm</Label>
+              <Input value={typed} onChange={(e) => setTyped(e.target.value)} className="font-mono" data-testid="input-confirmation" />
+            </div>
+          )}
+          {extraErr && <p className="text-xs text-red-700">{extraErr}</p>}
+          {err ? <ErrorPanel error={err} /> : null}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={() => { setVals({}); onClose(); }} disabled={busy} data-testid="button-cancel-confirm">Cancel</Button>
+          <Button variant={spec.destructive ? "destructive" : "default"} disabled={!ok || busy} onClick={submit} data-testid="button-submit-confirm">
+            {busy ? "Working..." : spec.actionLabel}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/* ---------- overview ---------- */
+const METRICS: { key: string; label: string; group: string }[] = [
+  { key: "total_workspaces", label: "Workspaces", group: "Workspaces" },
+  { key: "active_workspaces", label: "Active workspaces", group: "Workspaces" },
+  { key: "workspaces_pending_setup", label: "Pending setup", group: "Workspaces" },
+  { key: "total_users", label: "Users", group: "People" },
+  { key: "active_users", label: "Active users", group: "People" },
+  { key: "registered_tenants", label: "Registered tenants", group: "ServiceTitan" },
+  { key: "connected_tenants", label: "Connected tenants", group: "ServiceTitan" },
+  { key: "failed_connections", label: "Failed connections", group: "ServiceTitan" },
+  { key: "pending_configurations", label: "Pending configurations", group: "ServiceTitan" },
+];
+
+function OverviewSection() {
+  const q = useQuery<Overview>({ queryKey: ["platform-admin", "/overview"], queryFn: () => paGet("/overview"), refetchOnWindowFocus: false });
+  if (q.error) return <ErrorPanel error={q.error} onRetry={() => q.refetch()} />;
+  const defs = q.data?.definitions ?? {};
+  return (
+    <div>
+      <SectionTitle title="Overview" sub="Live counts from the platform database." />
+      <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+        {METRICS.map((m) => {
+          const v = q.data?.[m.key];
+          const warn = (m.key === "failed_connections" || m.key === "pending_configurations") && typeof v === "number" && v > 0;
+          return (
+            <div key={m.key} className={clsx("rounded-2xl border bg-card p-4", warn ? "border-amber-300" : "border-border")} data-testid={`metric-${m.key}`}>
+              <p className="text-[11px] uppercase tracking-[0.14em] text-muted-foreground font-semibold">{m.group}</p>
+              {q.isLoading ? <Skeleton className="h-9 w-16 mt-2" /> : (
+                <p className={clsx("text-3xl font-display font-bold mt-1 tabular-nums", warn && "text-amber-700")}>{typeof v === "number" ? v.toLocaleString() : "—"}</p>
+              )}
+              <p className="text-sm font-medium mt-1">{m.label}</p>
+              {defs[m.key] && <p className="text-xs text-muted-foreground mt-1 leading-snug">{defs[m.key]}</p>}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/* ---------- workspaces ---------- */
+function WorkspacesSection({ onOpen, onboardingMode }: { onOpen: (id: number) => void; onboardingMode?: boolean }) {
+  const [search, setSearch] = useState("");
+  const [status, setStatus] = useState("");
+  const [page, setPage] = useState(1);
+  const [onb, setOnb] = useState("");
+  useEffect(() => setPage(1), [search, status, onb]);
+  const q = useList<WorkspaceRow>("/workspaces", { search, status, page, onboarding: onboardingMode ? onb : "" });
+  const items = q.data?.items ?? [];
+  return (
+    <div>
+      <SectionTitle
+        title={onboardingMode ? "Onboarding" : "Workspaces"}
+        sub={onboardingMode ? "Setup progress per workspace. Open a workspace for its step checklist and validation errors." : "Every customer workspace, its owner, and connection health."}
+      />
+      <Panel>
+        <Toolbar search={search} setSearch={setSearch} status={status} setStatus={setStatus}
+          options={[{ value: "active", label: "Active" }, { value: "suspended", label: "Suspended" }]}>
+          {onboardingMode && (
+            <Select value={onb || "all"} onValueChange={(v) => setOnb(v === "all" ? "" : v)}>
+              <SelectTrigger className="sm:w-48" data-testid="select-onboarding"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">Any onboarding status</SelectItem>
+                <SelectItem value="not_started">Not started</SelectItem>
+                <SelectItem value="in_progress">In progress</SelectItem>
+                <SelectItem value="complete">Complete</SelectItem>
+              </SelectContent>
+            </Select>
+          )}
+        </Toolbar>
+        {q.error ? <div className="p-4"><ErrorPanel error={q.error} onRetry={() => q.refetch()} /></div> : q.isLoading ? <TableSkeleton /> : items.length === 0 ? <Empty>No workspaces match these filters.</Empty> : (
+          <div className="overflow-x-auto">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Workspace</TableHead>
+                  <TableHead>Owner</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead>Onboarding</TableHead>
+                  {onboardingMode ? (<><TableHead>App key</TableHead><TableHead>Scopes ack.</TableHead></>) : (<><TableHead className="text-right">Users</TableHead><TableHead className="text-right">Tenants</TableHead><TableHead>Health</TableHead></>)}
+                  <TableHead>Created</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {items.map((w) => (
+                  <TableRow key={w.id} className="cursor-pointer" onClick={() => onOpen(w.id)} data-testid={`row-workspace-${w.id}`}>
+                    <TableCell><p className="font-medium">{w.name}</p><p className="text-xs text-muted-foreground font-mono">#{w.id}</p></TableCell>
+                    <TableCell><p className="text-sm">{w.owner_name ?? "—"}</p><p className="text-xs text-muted-foreground">{w.owner_email}</p></TableCell>
+                    <TableCell><Tone value={w.status} /></TableCell>
+                    <TableCell><Tone value={w.onboarding_status} /><span className="ml-2 text-xs text-muted-foreground">step {w.onboarding_step}</span></TableCell>
+                    {onboardingMode ? (<><TableCell><YesNo v={w.has_app_key} /></TableCell><TableCell><YesNo v={w.service_titan_scopes_acknowledged} /></TableCell></>) : (
+                      <>
+                        <TableCell className="text-right tabular-nums">{w.user_count}</TableCell>
+                        <TableCell className="text-right tabular-nums">{w.tenant_connections}/{w.tenant_count}{w.failed_connections > 0 && <span className="text-red-700 ml-1">({w.failed_connections} failed)</span>}</TableCell>
+                        <TableCell><Tone value={w.connection_health} /></TableCell>
+                      </>
+                    )}
+                    <TableCell className="text-xs text-muted-foreground whitespace-nowrap">{fmtDate(w.created_at)}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+        {q.data && <Pager page={q.data.page} pageSize={q.data.pageSize} total={q.data.total} onPage={setPage} />}
+      </Panel>
+    </div>
+  );
+}
+
+function WorkspaceSheet({ id, onClose, confirm, support }: { id: number | null; onClose: () => void; confirm: (s: ConfirmSpec) => void; support: SupportSession | null }) {
+  const qc = useQueryClient();
+  const { toast } = useToast();
+  const q = useQuery<WorkspaceDetail>({ queryKey: ["platform-admin", `/workspaces/${id}`], queryFn: () => paGet(`/workspaces/${id}`), enabled: id !== null, refetchOnWindowFocus: false });
+  const refresh = () => qc.invalidateQueries({ queryKey: ["platform-admin"] });
+  const w = q.data?.workspace;
+  return (
+    <Sheet open={id !== null} onOpenChange={(o) => !o && onClose()}>
+      <SheetContent className="w-full sm:max-w-2xl overflow-y-auto">
+        <SheetHeader>
+          <SheetTitle className="font-display">{w?.name ?? "Workspace"}</SheetTitle>
+          <SheetDescription>Workspace #{id} — metadata only. No customer content is shown here.</SheetDescription>
+        </SheetHeader>
+        {q.error ? <div className="mt-4"><ErrorPanel error={q.error} onRetry={() => q.refetch()} /></div> : !q.data || !w ? <TableSkeleton /> : (
+          <div className="space-y-6 mt-5">
+            <div className="flex flex-wrap gap-2">
+              <Tone value={w.status} /><Tone value={w.onboarding_status} /><Tone value={w.connection_health} />
+            </div>
+            <div className="grid grid-cols-2 gap-3 text-sm">
+              <div><p className="text-xs text-muted-foreground">Owner</p><p>{w.owner_name ?? "—"} <span className="text-muted-foreground">{w.owner_email}</span></p></div>
+              <div><p className="text-xs text-muted-foreground">Created</p><p>{fmtDate(w.created_at)}</p></div>
+              <div><p className="text-xs text-muted-foreground">Last setup or workspace update</p><p>{fmtDate(w.updated_at)}</p></div>
+              <div><p className="text-xs text-muted-foreground">App key</p><YesNo v={w.has_app_key} /></div>
+              <div><p className="text-xs text-muted-foreground">Scopes acknowledged</p><YesNo v={w.service_titan_scopes_acknowledged} /></div>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="outline" data-testid="button-rename-workspace" onClick={() => confirm({
+                title: "Rename workspace", actionLabel: "Rename", description: `Current name: ${w.name}`,
+                extra: (set, vals) => (<div className="space-y-1.5"><Label>New name</Label><Input value={vals.name ?? ""} onChange={(e) => set("name", e.target.value)} data-testid="input-workspace-name" /></div>),
+                validate: (v) => (v.name ?? "").trim() ? null : "Enter a new name.",
+                run: async (reason, v) => { await paSend("PATCH", `/workspaces/${w.id}`, { name: v.name.trim(), reason }); toast({ title: "Workspace renamed" }); refresh(); },
+              })}>Rename</Button>
+              <Button size="sm" variant={w.status === "suspended" ? "default" : "destructive"} data-testid="button-toggle-workspace-status" onClick={() => {
+                const next = w.status === "suspended" ? "active" : "suspended";
+                confirm({
+                  title: next === "suspended" ? "Suspend workspace" : "Reactivate workspace", destructive: next === "suspended", confirmId: w.id,
+                  actionLabel: next === "suspended" ? "Suspend" : "Reactivate",
+                  description: next === "suspended" ? "All members will be blocked from this workspace's calculators, quotes and ServiceTitan tools." : "Members regain access immediately.",
+                  run: async (reason) => { await paSend("POST", `/workspaces/${w.id}/status`, { status: next, reason, confirmation: String(w.id) }); toast({ title: `Workspace ${next}` }); refresh(); },
+                });
+              }}>{w.status === "suspended" ? "Reactivate" : "Suspend"}</Button>
+              <Button size="sm" variant="outline" data-testid="button-transfer-workspace" onClick={() => confirm({
+                title: "Transfer ownership", confirmId: w.id, actionLabel: "Transfer", destructive: true,
+                description: "The new owner must be an existing active account that does not already own a workspace. Each user may own only one workspace.",
+                extra: (set, vals) => (<div className="space-y-1.5"><Label>New owner user ID</Label><Input inputMode="numeric" value={vals.owner ?? ""} onChange={(e) => set("owner", e.target.value.replace(/\D/g, ""))} className="font-mono" data-testid="input-new-owner" /></div>),
+                validate: (v) => Number(v.owner) > 0 ? null : "Enter a numeric user ID.",
+                run: async (reason, v) => { await paSend("POST", `/workspaces/${w.id}/transfer`, { ownerUserId: Number(v.owner), reason, confirmation: String(w.id) }); toast({ title: "Ownership transferred" }); refresh(); },
+              })}>Transfer ownership</Button>
+              <Button size="sm" variant="secondary" className="gap-1.5" disabled={!!support} data-testid="button-start-support" onClick={() => confirm({
+                title: "Start support session", actionLabel: "Start support",
+                description: "Opens a time-limited, read-only support session for this workspace. Every content read is audited. Requires a recent sign-in.",
+                run: async (reason) => { await paSend("POST", "/support/start", { workspaceId: w.id, reason }); toast({ title: "Support session started" }); qc.invalidateQueries({ queryKey: ["platform-admin", "/support"] }); },
+              })}><LifeBuoy size={14} />{support ? "Support session already active" : "Start support"}</Button>
+            </div>
+
+            <div>
+              <h3 className="text-sm font-semibold mb-2">Onboarding checklist</h3>
+              <ol className="space-y-1">
+                {q.data.onboarding.map((s) => (
+                  <li key={s.step} className="flex items-center gap-2 text-sm">
+                    <span className={clsx("h-5 w-5 rounded-full text-[10px] font-bold flex items-center justify-center", s.complete ? "bg-emerald-600 text-white" : "border border-border text-muted-foreground")}>{s.step}</span>
+                    <span className={s.complete ? "" : "text-muted-foreground"}>{s.name}</span>
+                  </li>
+                ))}
+              </ol>
+              {q.data.validationErrors.length > 0 && (
+                <ul className="mt-3 rounded-lg bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 space-y-1 list-disc pl-6">
+                  {q.data.validationErrors.map((e, i) => <li key={i}>{e}</li>)}
+                </ul>
+              )}
+            </div>
+
+            <div>
+              <h3 className="text-sm font-semibold mb-2">Members ({q.data.members.length})</h3>
+              <div className="rounded-lg border border-border divide-y divide-border">
+                {q.data.members.map((m) => (
+                  <div key={m.id} className="flex items-center justify-between p-3 text-sm">
+                    <div><p className="font-medium">{m.name}</p><p className="text-xs text-muted-foreground">{m.email} · #{m.id}</p></div>
+                    <div className="flex gap-2 items-center"><Badge variant="outline" className="capitalize">{m.membership_role}</Badge><Badge variant="secondary" className="capitalize">{m.role}</Badge><Tone value={m.app_status} /></div>
+                  </div>
+                ))}
+                {q.data.members.length === 0 && <p className="p-3 text-sm text-muted-foreground">No members.</p>}
+              </div>
+            </div>
+
+            <div>
+              <h3 className="text-sm font-semibold mb-2">Tenants</h3>
+              <GenericRows rows={q.data.tenants} empty="No tenants registered." />
+            </div>
+
+            <div>
+              <h3 className="text-sm font-semibold mb-2">Onboarding drafts</h3>
+              {q.data.drafts.length === 0 ? <p className="text-sm text-muted-foreground">No drafts.</p> : (
+                <div className="overflow-x-auto rounded-lg border border-border">
+                  <Table>
+                    <TableHeader><TableRow><TableHead>#</TableHead><TableHead>Name</TableHead><TableHead>Tenant ID</TableHead><TableHead>ZIP</TableHead><TableHead>Client ID</TableHead><TableHead>Secret</TableHead><TableHead>Connection</TableHead><TableHead>Tax</TableHead><TableHead>Updated</TableHead></TableRow></TableHeader>
+                    <TableBody>
+                      {q.data.drafts.map((d) => (
+                        <TableRow key={d.id}>
+                          <TableCell className="text-xs">{d.position}</TableCell><TableCell className="text-xs">{d.name}</TableCell>
+                          <TableCell className="text-xs font-mono">{d.tenant_id}</TableCell><TableCell className="text-xs">{d.zip_code}</TableCell>
+                          <TableCell><YesNo v={d.has_client_id} /></TableCell><TableCell><YesNo v={d.has_client_secret} /></TableCell>
+                          <TableCell><Tone value={d.connection_status} /></TableCell>
+                          <TableCell className="text-xs">{d.tax_status} <span className="text-muted-foreground">({d.tax_rate_source})</span></TableCell>
+                          <TableCell className="text-xs whitespace-nowrap">{fmtDate(d.updated_at)}</TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+              )}
+            </div>
+
+            <div>
+              <h3 className="text-sm font-semibold mb-2">Recent audit entries</h3>
+              <AuditList rows={q.data.audits} />
+            </div>
+          </div>
+        )}
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+/* ---------- users ---------- */
+function UsersSection({ onOpen }: { onOpen: (id: number) => void }) {
+  const [search, setSearch] = useState("");
+  const [status, setStatus] = useState("");
+  const [page, setPage] = useState(1);
+  useEffect(() => setPage(1), [search, status]);
+  const q = useList<UserRow>("/users", { search, status, page });
+  const items = q.data?.items ?? [];
+  return (
+    <div>
+      <SectionTitle title="Users" sub="Every account on the platform and the workspaces it belongs to." />
+      <Panel>
+        <Toolbar search={search} setSearch={setSearch} status={status} setStatus={setStatus} options={[{ value: "active", label: "Active" }, { value: "suspended", label: "Suspended" }]} />
+        {q.error ? <div className="p-4"><ErrorPanel error={q.error} onRetry={() => q.refetch()} /></div> : q.isLoading ? <TableSkeleton /> : items.length === 0 ? <Empty>No users match these filters.</Empty> : (
+          <div className="overflow-x-auto">
+            <Table>
+              <TableHeader><TableRow><TableHead>User</TableHead><TableHead>Status</TableHead><TableHead>Role</TableHead><TableHead>Workspaces</TableHead><TableHead>Last login</TableHead><TableHead>Joined</TableHead></TableRow></TableHeader>
+              <TableBody>
+                {items.map((u) => (
+                  <TableRow key={u.id} className="cursor-pointer" onClick={() => onOpen(u.id)} data-testid={`row-user-${u.id}`}>
+                    <TableCell><p className="font-medium flex items-center gap-1.5">{u.name}{u.platform_role === "super_admin" && <ShieldCheck size={14} className="text-primary" />}</p><p className="text-xs text-muted-foreground">{u.email} · #{u.id}</p></TableCell>
+                    <TableCell><Tone value={u.app_status} /></TableCell>
+                    <TableCell className="text-xs capitalize">{u.role}<span className="text-muted-foreground"> · {u.auth_provider}</span></TableCell>
+                    <TableCell className="text-xs">{u.memberships.length === 0 ? <span className="text-muted-foreground">None</span> : u.memberships.map((m) => `${m.name} (${m.role})`).join(", ")}</TableCell>
+                    <TableCell className="text-xs whitespace-nowrap">{fmtDate(u.last_login_at)}</TableCell>
+                    <TableCell className="text-xs whitespace-nowrap text-muted-foreground">{fmtDate(u.created_at)}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+        {q.data && <Pager page={q.data.page} pageSize={q.data.pageSize} total={q.data.total} onPage={setPage} />}
+      </Panel>
+    </div>
+  );
+}
+
+function UserSheet({ id, onClose, confirm }: { id: number | null; onClose: () => void; confirm: (s: ConfirmSpec) => void }) {
+  const qc = useQueryClient();
+  const { toast } = useToast();
+  const q = useQuery<UserDetail>({ queryKey: ["platform-admin", `/users/${id}`], queryFn: () => paGet(`/users/${id}`), enabled: id !== null, refetchOnWindowFocus: false });
+  const u = q.data?.user;
+  return (
+    <Sheet open={id !== null} onOpenChange={(o) => !o && onClose()}>
+      <SheetContent className="w-full sm:max-w-2xl overflow-y-auto">
+        <SheetHeader>
+          <SheetTitle className="font-display">{u?.name ?? "User"}</SheetTitle>
+          <SheetDescription>{u?.email ?? `User #${id}`}</SheetDescription>
+        </SheetHeader>
+        {q.error ? <div className="mt-4"><ErrorPanel error={q.error} onRetry={() => q.refetch()} /></div> : !q.data || !u ? <TableSkeleton /> : (
+          <div className="space-y-6 mt-5">
+            <div className="flex flex-wrap gap-2 items-center">
+              <Tone value={u.app_status} />
+              <Badge variant="secondary" className="capitalize">{u.role}</Badge>
+              {u.platform_role === "super_admin" && <Badge className="gap-1"><ShieldCheck size={12} />Super admin</Badge>}
+              <span className="text-xs text-muted-foreground">via {u.auth_provider} · last login {fmtDate(u.last_login_at)}</span>
+            </div>
+            {u.platform_role === "super_admin" ? (
+              <p className="text-xs text-muted-foreground">Super administrator accounts cannot be suspended from this console.</p>
+            ) : (
+              <Button size="sm" variant={u.app_status === "suspended" ? "default" : "destructive"} data-testid="button-toggle-user-status" onClick={() => {
+                const next = u.app_status === "suspended" ? "active" : "suspended";
+                confirm({
+                  title: next === "suspended" ? "Suspend user" : "Reactivate user", confirmId: u.id, destructive: next === "suspended",
+                  actionLabel: next === "suspended" ? "Suspend" : "Reactivate",
+                  description: next === "suspended" ? `${u.name} will be blocked from the app on their next request.` : `${u.name} regains access.`,
+                  run: async (reason) => { await paSend("POST", `/users/${u.id}/status`, { status: next, reason, confirmation: String(u.id) }); toast({ title: `User ${next}` }); qc.invalidateQueries({ queryKey: ["platform-admin"] }); },
+                });
+              }}>{u.app_status === "suspended" ? "Reactivate" : "Suspend"}</Button>
+            )}
+            {q.data.note && <p className="text-sm rounded-lg bg-muted p-3">{q.data.note}</p>}
+            <div><h3 className="text-sm font-semibold mb-2">Memberships</h3><GenericRows rows={q.data.memberships} empty="No workspace memberships." /></div>
+            <div><h3 className="text-sm font-semibold mb-2">Tenant access and permissions</h3><GenericRows rows={q.data.tenantAccess} empty="No tenant access granted." /></div>
+            <div><h3 className="text-sm font-semibold mb-2">Account events</h3><GenericRows rows={q.data.accountEvents} empty="No account events recorded." /></div>
+          </div>
+        )}
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+/* ---------- connections ---------- */
+function ConnectionsSection({ confirm }: { confirm: (s: ConfirmSpec) => void }) {
+  const qc = useQueryClient();
+  const { toast } = useToast();
+  const [search, setSearch] = useState("");
+  const [status, setStatus] = useState("");
+  const [page, setPage] = useState(1);
+  useEffect(() => setPage(1), [search, status]);
+  const q = useList<ConnectionRow>("/connections", { search, status, page });
+  const items = q.data?.items ?? [];
+  const refresh = () => qc.invalidateQueries({ queryKey: ["platform-admin"] });
+  return (
+    <div>
+      <SectionTitle title="ServiceTitan Connections" sub="Credential presence and connection test history. Secrets are never displayed." />
+      <Panel>
+        <Toolbar search={search} setSearch={setSearch} status={status} setStatus={setStatus}
+          options={[{ value: "connected", label: "Connected" }, { value: "failed", label: "Failed" }, { value: "untested", label: "Untested" }, { value: "active", label: "Active" }, { value: "inactive", label: "Inactive" }]} />
+        {q.error ? <div className="p-4"><ErrorPanel error={q.error} onRetry={() => q.refetch()} /></div> : q.isLoading ? <TableSkeleton /> : items.length === 0 ? <Empty>No connections match these filters.</Empty> : (
+          <div className="overflow-x-auto">
+            <Table>
+              <TableHeader><TableRow><TableHead>Tenant</TableHead><TableHead>Workspace</TableHead><TableHead>Status</TableHead><TableHead>Credentials</TableHead><TableHead>Tax</TableHead><TableHead>Last test / success</TableHead><TableHead /></TableRow></TableHeader>
+              <TableBody>
+                {items.map((c) => (
+                  <TableRow key={c.id} data-testid={`row-connection-${c.id}`}>
+                    <TableCell><p className="font-medium">{c.name}</p><p className="text-xs text-muted-foreground font-mono">{c.tenant_id} · ZIP {c.zip_code || "—"}{!c.is_active && " · inactive"}</p></TableCell>
+                    <TableCell className="text-xs">{c.workspace_name}<span className="text-muted-foreground"> #{c.workspace_id}</span></TableCell>
+                    <TableCell><Tone value={c.connection_status} /></TableCell>
+                    <TableCell className="text-xs space-x-2 whitespace-nowrap">ID <YesNo v={c.has_client_id} /> · Secret <YesNo v={c.has_client_secret} /> · Key <YesNo v={c.has_app_key} /></TableCell>
+                    <TableCell className="text-xs">{c.tax_status}<p className="text-muted-foreground">{c.tax_rate_source} · {fmtDate(c.tax_last_verified_at)}</p></TableCell>
+                    <TableCell className="text-xs whitespace-nowrap">{fmtDate(c.last_test_at)}<p className="text-muted-foreground">{fmtDate(c.last_success_at)}</p></TableCell>
+                    <TableCell className="whitespace-nowrap space-x-1">
+                      <Button size="sm" variant="outline" data-testid={`button-test-connection-${c.id}`} onClick={() => confirm({
+                        title: `Test ${c.name}`, actionLabel: "Run test",
+                        description: "Verifies OAuth and Pricebook Categories Read only. It does not prove write access.",
+                        run: async (reason) => {
+                          const r = await paSend<{ status: string; message: string }>("POST", `/connections/${c.id}/test`, { reason });
+                          toast({ title: `Test result: ${r.status}`, description: r.message, variant: r.status === "success" || r.status === "connected" ? "default" : "destructive" });
+                          refresh();
+                        },
+                      })}>Test</Button>
+                      <Button size="sm" variant="ghost" data-testid={`button-replace-credentials-${c.id}`} onClick={() => confirm({
+                        title: `Replace credentials for ${c.name}`, confirmId: c.id, actionLabel: "Replace", destructive: true,
+                        description: "Leave a field empty to keep its current value. A new app key affects every tenant in this workspace and resets their connection checks. Values are sent once and cleared.",
+                        extra: (set, vals) => (
+                          <div className="grid gap-3">
+                            <div className="space-y-1.5"><Label>New client secret</Label><Input type="password" autoComplete="new-password" value={vals.secret ?? ""} onChange={(e) => set("secret", e.target.value)} data-testid="input-client-secret" /></div>
+                            <div className="space-y-1.5"><Label>New app key</Label><Input type="password" autoComplete="new-password" value={vals.key ?? ""} onChange={(e) => set("key", e.target.value)} data-testid="input-app-key" /></div>
+                          </div>
+                        ),
+                        validate: (v) => (v.secret || v.key) ? null : "Provide at least one replacement value.",
+                        run: async (reason, v) => {
+                          const body: Record<string, string> = { reason, confirmation: String(c.id) };
+                          if (v.secret) body.clientSecret = v.secret;
+                          if (v.key) body.appKey = v.key;
+                          await paSend("POST", `/connections/${c.id}/credentials`, body);
+                          toast({ title: "Credentials replaced" });
+                          refresh();
+                        },
+                      })}>Replace credentials</Button>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+        {q.data && <Pager page={q.data.page} pageSize={q.data.pageSize} total={q.data.total} onPage={setPage} />}
+      </Panel>
+    </div>
+  );
+}
+
+/* ---------- audit ---------- */
+function AuditList({ rows }: { rows: AuditRow[] }) {
+  if (!rows.length) return <Empty>No audit entries.</Empty>;
+  return (
+    <div className="divide-y divide-border">
+      {rows.map((a) => (
+        <div key={a.id} className="py-3 px-1 grid grid-cols-[auto_1fr] gap-3" data-testid={`row-audit-${a.id}`}>
+          <span className={clsx("mt-1.5 h-2 w-2 rounded-full", a.outcome === "success" ? "bg-emerald-500" : "bg-red-500")} />
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-baseline gap-x-2">
+              <span className="font-mono text-xs font-semibold">{a.action}</span>
+              <span className="text-xs text-muted-foreground">by {a.actor_name ?? `#${a.actor_user_id ?? "system"}`}</span>
+              {a.workspace_id !== null && <span className="text-xs text-muted-foreground">· workspace #{a.workspace_id}</span>}
+              {a.target_user_id !== null && <span className="text-xs text-muted-foreground">· user #{a.target_user_id}</span>}
+              <span className="text-xs text-muted-foreground ml-auto">{fmtDate(a.created_at)}</span>
+            </div>
+            {a.reason && <p className="text-sm mt-0.5">{a.reason}</p>}
+            {a.details != null && <p className="text-xs text-muted-foreground font-mono truncate" title={JSON.stringify(a.details)}>{typeof a.details === "string" ? a.details : JSON.stringify(a.details)}</p>}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function AuditSection() {
+  const [search, setSearch] = useState("");
+  const [status, setStatus] = useState("");
+  const [workspaceId, setWorkspaceId] = useState("");
+  const [page, setPage] = useState(1);
+  useEffect(() => setPage(1), [search, status, workspaceId]);
+  const q = useList<AuditRow>("/audit", { search, status, page, workspaceId });
+  return (
+    <div>
+      <SectionTitle title="Audit Logs" sub="Every privileged action, with actor, reason and outcome." />
+      <Panel>
+        <Toolbar search={search} setSearch={setSearch} status={status} setStatus={setStatus} options={[{ value: "success", label: "Success" }, { value: "failure", label: "Failure" }]}>
+          <Input value={workspaceId} onChange={(e) => setWorkspaceId(e.target.value.replace(/\D/g, ""))} placeholder="Workspace ID" className="sm:w-36 font-mono" data-testid="input-audit-workspace" />
+        </Toolbar>
+        <div className="px-4">
+          {q.error ? <div className="py-4"><ErrorPanel error={q.error} onRetry={() => q.refetch()} /></div> : q.isLoading ? <TableSkeleton /> : <AuditList rows={q.data?.items ?? []} />}
+        </div>
+        {q.data && <Pager page={q.data.page} pageSize={q.data.pageSize} total={q.data.total} onPage={setPage} />}
+      </Panel>
+    </div>
+  );
+}
+
+/* ---------- settings ---------- */
+function SettingsSection({ confirm }: { confirm: (s: ConfirmSpec) => void }) {
+  const qc = useQueryClient();
+  const { toast } = useToast();
+  const q = useQuery<{ supportSessionMinutes: number; supportNotice: string }>({ queryKey: ["platform-admin", "/settings"], queryFn: () => paGet("/settings"), refetchOnWindowFocus: false });
+  const [minutes, setMinutes] = useState("");
+  const [notice, setNotice] = useState("");
+  useEffect(() => {
+    if (q.data) { setMinutes(String(q.data.supportSessionMinutes)); setNotice(q.data.supportNotice); }
+  }, [q.data]);
+  const m = Number(minutes);
+  const valid = Number.isInteger(m) && m >= 1 && m <= 30 && notice.trim().length >= 1 && notice.length <= 250;
+  return (
+    <div>
+      <SectionTitle title="Platform Settings" sub="Controls for support sessions." />
+      {q.error ? <ErrorPanel error={q.error} onRetry={() => q.refetch()} /> : q.isLoading ? <TableSkeleton /> : (
+        <Panel className="p-6 max-w-xl space-y-5">
+          <div className="space-y-1.5">
+            <Label>Support session length (minutes, 1–30)</Label>
+            <Input type="number" min={1} max={30} value={minutes} onChange={(e) => setMinutes(e.target.value)} className="w-32" data-testid="input-support-minutes" />
+          </div>
+          <div className="space-y-1.5">
+            <Label>Support notice</Label>
+            <Textarea value={notice} onChange={(e) => setNotice(e.target.value)} rows={3} maxLength={250} data-testid="input-support-notice" />
+            <p className="text-xs text-muted-foreground">{notice.length}/250</p>
+          </div>
+          <Button disabled={!valid} data-testid="button-save-settings" onClick={() => confirm({
+            title: "Save platform settings", actionLabel: "Save",
+            description: `Support sessions will last ${m} minute${m === 1 ? "" : "s"}.`,
+            run: async (reason) => { await paSend("PATCH", "/settings", { supportSessionMinutes: m, supportNotice: notice.trim(), reason }); toast({ title: "Settings saved" }); qc.invalidateQueries({ queryKey: ["platform-admin", "/settings"] }); },
+          })}>Save changes</Button>
+        </Panel>
+      )}
+    </div>
+  );
+}
+
+/* ---------- support banner ---------- */
+function SupportBanner({ session }: { session: SupportSession }) {
+  const qc = useQueryClient();
+  const { toast } = useToast();
+  const [ending, setEnding] = useState(false);
+  const [content, setContent] = useState<ListEnvelope<QuoteRow> | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState<unknown>(null);
+  useEffect(() => { setContent(null); setErr(null); }, [session.id]);
+  const load = async (page: number) => {
+    setLoading(true); setErr(null);
+    try { setContent(await paGet<ListEnvelope<QuoteRow>>(`/support/content${qs({ workspaceId: session.workspace_id, page })}`)); }
+    catch (e) { setErr(e); } finally { setLoading(false); }
+  };
+  const end = async () => {
+    setEnding(true);
+    try { await paSend("POST", "/support/end", {}); setContent(null); qc.invalidateQueries({ queryKey: ["platform-admin", "/support"] }); toast({ title: "Support session ended" }); }
+    catch (e) { toast({ title: "Could not end session", description: errorText(e), variant: "destructive" }); }
+    finally { setEnding(false); }
+  };
+  return (
+    <div className="rounded-2xl border-2 border-amber-400 bg-amber-50 text-amber-950 overflow-hidden" data-testid="banner-support-active">
+      <div className="flex flex-col md:flex-row md:items-center gap-3 p-4">
+        <LifeBuoy size={22} className="shrink-0" />
+        <div className="flex-1 min-w-0">
+          <p className="font-display font-bold">Support mode active — {session.workspace_name} <span className="font-mono text-sm">#{session.workspace_id}</span></p>
+          <p className="text-sm">Reason: {session.reason}</p>
+          <p className="text-xs mt-0.5">Expires {fmtDate(session.expires_at)}. Read-only. Showing metadata only until you load content; each load is audited.</p>
+        </div>
+        <div className="flex gap-2">
+          <Button size="sm" variant="outline" className="gap-1.5 bg-white/60" onClick={() => load(1)} disabled={loading} data-testid="button-load-support-content"><Eye size={14} />Load saved quotes</Button>
+          <Button size="sm" className="gap-1.5 bg-amber-900 hover:bg-amber-950 text-white" onClick={end} disabled={ending} data-testid="button-end-support"><X size={14} />End support</Button>
+        </div>
+      </div>
+      {(content || err || loading) && (
+        <div className="bg-white/70 border-t border-amber-300">
+          {err ? <div className="p-4"><ErrorPanel error={err} /></div> : loading && !content ? <TableSkeleton /> : content && (
+            content.items.length === 0 ? <Empty>No saved quotes in this workspace.</Empty> : (
+              <>
+                <div className="overflow-x-auto">
+                  <Table>
+                    <TableHeader><TableRow><TableHead>Quote</TableHead><TableHead>Customer</TableHead><TableHead>Tenant</TableHead><TableHead className="text-right">Price</TableHead><TableHead>Created</TableHead></TableRow></TableHeader>
+                    <TableBody>
+                      {content.items.map((r) => (
+                        <TableRow key={r.id}>
+                          <TableCell className="text-sm">{r.title}</TableCell><TableCell className="text-sm">{r.customer_name || "—"}</TableCell>
+                          <TableCell className="text-xs font-mono">{r.tenant_id ?? "—"}</TableCell>
+                          <TableCell className="text-right tabular-nums text-sm">{Number.isFinite(Number(r.calculated_price)) ? Number(r.calculated_price).toLocaleString(undefined, { style: "currency", currency: "USD" }) : "—"}</TableCell>
+                          <TableCell className="text-xs whitespace-nowrap">{fmtDate(r.created_at)}</TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+                <Pager page={content.page} pageSize={content.pageSize} total={content.total} onPage={load} />
+              </>
+            )
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------- page ---------- */
+export default function PlatformAdmin() {
+  const { user } = useAuth();
+  const [section, setSection] = useState<SectionId>("overview");
+  const [wsId, setWsId] = useState<number | null>(null);
+  const [userId, setUserId] = useState<number | null>(null);
+  const [spec, setSpec] = useState<ConfirmSpec | null>(null);
+  const qc = useQueryClient();
+  const support = useQuery<{ session: SupportSession | null }>({
+    queryKey: ["platform-admin", "/support"], queryFn: () => paGet("/support"),
+    refetchInterval: 15_000, refetchOnWindowFocus: false, staleTime: 0,
+  });
+  const session = support.data?.session ?? null;
+  const canUseApp = user?.appStatus === "active" && user?.workspace?.status !== "suspended" && user?.workspace?.onboardingStatus === "complete";
+
+  return (
+    <div className="min-h-[100dvh] bg-background font-body">
+      <header className="sticky top-0 z-30 bg-slate-950 text-white">
+        <div className="max-w-7xl mx-auto px-4 md:px-8 h-14 flex items-center gap-3">
+          <ShieldCheck size={20} className="text-sky-300" />
+          <span className="font-display font-bold tracking-tight">Platform Administration</span>
+          <span className="hidden sm:inline text-xs text-slate-400 border-l border-slate-700 pl-3">Pricebook Calc · {user?.email}</span>
+          <div className="ml-auto flex items-center gap-2">
+            <Button size="sm" variant="ghost" className="text-slate-300 hover:text-white hover:bg-white/10 h-8 w-8 p-0" onClick={() => qc.invalidateQueries({ queryKey: ["platform-admin"] })} data-testid="button-refresh-all"><RefreshCw size={15} /></Button>
+            {canUseApp && (
+              <Link href="/" className="inline-flex items-center gap-1.5 text-sm text-slate-300 hover:text-white" data-testid="link-back-to-app">
+                <ArrowLeft size={15} />Back to app
+              </Link>
+            )}
+          </div>
+        </div>
+        <nav className="max-w-7xl mx-auto px-4 md:px-8 flex gap-1 overflow-x-auto">
+          {SECTIONS.map((s) => (
+            <button key={s.id} onClick={() => setSection(s.id)} data-testid={`tab-${s.id}`}
+              className={clsx("flex items-center gap-2 px-3 py-2.5 text-sm whitespace-nowrap border-b-2 transition-colors",
+                section === s.id ? "border-sky-300 text-white font-medium" : "border-transparent text-slate-400 hover:text-slate-200")}>
+              <s.icon size={15} />{s.label}
+            </button>
+          ))}
+        </nav>
+      </header>
+
+      <main className="max-w-7xl mx-auto px-4 md:px-8 py-6 md:py-8 space-y-6">
+        {session && <SupportBanner session={session} />}
+        {support.error ? <ErrorPanel error={support.error} onRetry={() => support.refetch()} /> : null}
+        {section === "overview" && <OverviewSection />}
+        {section === "workspaces" && <WorkspacesSection onOpen={setWsId} />}
+        {section === "users" && <UsersSection onOpen={setUserId} />}
+        {section === "connections" && <ConnectionsSection confirm={setSpec} />}
+        {section === "onboarding" && <WorkspacesSection onOpen={setWsId} onboardingMode />}
+        {section === "audit" && <AuditSection />}
+        {section === "settings" && <SettingsSection confirm={setSpec} />}
+      </main>
+
+      <WorkspaceSheet id={wsId} onClose={() => setWsId(null)} confirm={setSpec} support={session} />
+      <UserSheet id={userId} onClose={() => setUserId(null)} confirm={setSpec} />
+      <ConfirmDialog spec={spec} onClose={() => setSpec(null)} />
+    </div>
+  );
+}

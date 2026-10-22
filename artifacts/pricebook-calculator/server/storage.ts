@@ -11,6 +11,7 @@ import {
   workspaceMemberships,
   workspaceTenantDrafts,
   tenantLaborRates,
+  platformConnectionHealth,
   loginEvents,
   type Settings,
   type InsertSettings,
@@ -297,6 +298,12 @@ export class DatabaseStorage implements IStorage {
           sortOrder: draft.position,
         }).returning({ id: tenants.id });
         tenantIds.push(created.id);
+        await tx.insert(platformConnectionHealth).values({
+          tenantId: created.id,
+          status: draft.connectionStatus,
+          lastTestAt: draft.lastConnectionTestAt,
+          lastSuccessAt: draft.lastSuccessfulConnectionAt,
+        });
         await tx.insert(userTenantAccess).values({
           userId: workspace.ownerUserId,
           tenantId: created.id,

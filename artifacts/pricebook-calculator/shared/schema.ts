@@ -57,6 +57,9 @@ export const users = pgTable("users", {
   id: serial("id").primaryKey(),
   googleId: text("google_id").unique(),
   clerkUserId: text("clerk_user_id").unique(),
+  platformRole: text("platform_role", { enum: ["none", "super_admin"] }).notNull().default("none"),
+  appStatus: text("app_status", { enum: ["active", "suspended"] }).notNull().default("active"),
+  lastLoginAt: timestamp("last_login_at"),
   email: text("email").notNull(),
   name: text("name").notNull(),
   avatarUrl: text("avatar_url"),
@@ -70,6 +73,7 @@ export const users = pgTable("users", {
 // future collaboration without implementing invitations or billing now.
 export const workspaces = pgTable("workspaces", {
   id: serial("id").primaryKey(),
+  status: text("status", { enum: ["active", "suspended"] }).notNull().default("active"),
   name: text("name").notNull(),
   ownerUserId: integer("owner_user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
   onboardingStatus: text("onboarding_status", { enum: ["not_started", "in_progress", "complete"] }).notNull().default("in_progress"),
@@ -94,6 +98,47 @@ export const workspaceMemberships = pgTable("workspace_memberships", {
   uniqueWorkspaceUser: uniqueIndex("unique_workspace_user").on(table.workspaceId, table.userId),
 }));
 
+export const platformAuditLogs = pgTable("platform_audit_logs", {
+  id: serial("id").primaryKey(),
+  actorUserId: integer("actor_user_id").references(() => users.id),
+  action: text("action").notNull(),
+  workspaceId: integer("workspace_id").references(() => workspaces.id),
+  targetUserId: integer("target_user_id").references(() => users.id),
+  reason: text("reason"),
+  outcome: text("outcome").notNull().default("success"),
+  details: json("details"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const platformBootstrapGrants = pgTable("platform_bootstrap_grants", {
+  providerUserId: text("provider_user_id").primaryKey(),
+  userId: integer("user_id").notNull().references(() => users.id),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const platformSupportSessions = pgTable("platform_support_sessions", {
+  id: text("id").primaryKey(),
+  actorUserId: integer("actor_user_id").notNull().references(() => users.id),
+  workspaceId: integer("workspace_id").notNull().references(() => workspaces.id),
+  reason: text("reason").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  endedAt: timestamp("ended_at", { withTimezone: true }),
+});
+
+export const platformSettings = pgTable("platform_settings", {
+  key: text("key").primaryKey(),
+  value: json("value").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const platformConnectionHealth = pgTable("platform_connection_health", {
+  tenantId: integer("tenant_id").primaryKey().references(() => tenants.id, { onDelete: "cascade" }),
+  status: text("status").notNull().default("not_tested"),
+  lastTestAt: timestamp("last_test_at", { withTimezone: true }),
+  lastSuccessAt: timestamp("last_success_at", { withTimezone: true }),
+});
+
 // Draft credentials remain encrypted while onboarding is incomplete; completed
 // drafts are moved into the workspace-scoped tenants table.
 export const workspaceTenantDrafts = pgTable("workspace_tenant_drafts", {
@@ -107,6 +152,8 @@ export const workspaceTenantDrafts = pgTable("workspace_tenant_drafts", {
   clientSecretEncrypted: text("client_secret_encrypted"),
   connectionStatus: text("connection_status", { enum: ["not_tested", "connected", "invalid_credentials", "tenant_mismatch", "missing_information", "insufficient_permissions", "unavailable"] }).notNull().default("not_tested"),
   connectionMessage: text("connection_message"),
+  lastConnectionTestAt: timestamp("last_connection_test_at", { withTimezone: true }),
+  lastSuccessfulConnectionAt: timestamp("last_successful_connection_at", { withTimezone: true }),
   taxStreet: text("tax_street"),
   taxCity: text("tax_city"),
   taxState: text("tax_state"),
@@ -386,6 +433,9 @@ export const insertPushHistorySchema = createInsertSchema(pushHistory).omit({
 export const insertUserSchema = createInsertSchema(users).omit({
   id: true,
   createdAt: true,
+  platformRole: true,
+  appStatus: true,
+  lastLoginAt: true,
 });
 
 export type Location = typeof locations.$inferSelect;

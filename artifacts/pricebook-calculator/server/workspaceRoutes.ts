@@ -308,6 +308,7 @@ export function registerWorkspaceRoutes(app: Express) {
         await storage.saveWorkspaceTenantDraft(id, position, {
           connectionStatus: "missing_information",
           connectionMessage: connectionMessage("missing_information"),
+          lastConnectionTestAt: new Date(),
         });
         return res.status(400).json({ success: false, status: "missing_information", message: connectionMessage("missing_information") });
       }
@@ -325,6 +326,8 @@ export function registerWorkspaceRoutes(app: Express) {
       await storage.saveWorkspaceTenantDraft(id, position, {
         connectionStatus: "connected",
         connectionMessage: connectionMessage("connected"),
+        lastConnectionTestAt: new Date(),
+        lastSuccessfulConnectionAt: new Date(),
       });
       res.json({
         success: true,
@@ -346,6 +349,7 @@ export function registerWorkspaceRoutes(app: Express) {
       try {
         await storage.saveWorkspaceTenantDraft(workspaceId(req), position, {
           connectionStatus: status,
+          lastConnectionTestAt: new Date(),
           connectionMessage: message,
         });
       } catch {

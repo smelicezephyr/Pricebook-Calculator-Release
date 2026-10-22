@@ -1,0 +1,29 @@
+---
+name: Platform administration boundaries
+description: User-required privilege bootstrap, support access, and preservation rules for the platform console.
+---
+
+Platform `super_admin` is independent of workspace roles and subscriptions.
+Never infer it from registration order, workspace administration, email, or domain.
+Initial privilege assignment requires an explicitly configured, authenticated
+stable Clerk user ID; a consumed bootstrap must not restore revoked privileges.
+
+**Why:** The application owner explicitly prohibited privilege assignment to
+unverified accounts and asked to preserve existing workspace administrator rights.
+
+**How to apply:** Keep identity configuration environment-specific. Do not guess
+which signed-in or database account belongs to the application owner. When the
+identity has not been explicitly configured, finish independent implementation
+but report owner-access activation as pending.
+
+Platform troubleshooting defaults to metadata. Customer-content access must be
+an explicit, reasoned, expiring, identity/session/workspace-bound support action,
+with a visible indicator and audit trail; never invisible impersonation.
+
+**Why:** The user requires support without routine access to private customer data.
+
+**How to apply:** Keep ordinary workspace request scoping unchanged in support
+mode. Expose only necessary content through the dedicated audited support path,
+never credentials, tokens, or payroll details. Suspend access without deleting data.
+Preserve users, saved calculations, ServiceTitan connections, and pricing formulas.
+Do not introduce billing.

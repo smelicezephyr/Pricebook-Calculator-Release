@@ -21,12 +21,16 @@ export interface CurrentUser {
   pushPermission: "both" | "reprice_only" | "add_new_only";
   emailNotifications: boolean;
   createdAt: string | null;
+  platformRole: "none" | "super_admin";
+  appStatus: "active" | "suspended";
+  clerkUserId: string | null;
   workspace: {
     id: number;
     name: string;
     onboardingStatus: "not_started" | "in_progress" | "complete";
     onboardingStep: number;
     tenantCount: number;
+    status: "active" | "suspended";
   } | null;
 }
 
@@ -43,6 +47,7 @@ interface AuthContextType {
   authCheckFailed: boolean;
   authErrorMessage: string | null;
   sessionExpired: boolean;
+  isSuperAdmin: boolean;
 }
 
 const AuthContext = createContext<AuthContextType | null>(null);
@@ -98,6 +103,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         authCheckFailed,
         authErrorMessage,
         sessionExpired,
+        isSuperAdmin: resolvedUser?.platformRole === "super_admin" && resolvedUser?.appStatus === "active",
       }}
     >
       {children}

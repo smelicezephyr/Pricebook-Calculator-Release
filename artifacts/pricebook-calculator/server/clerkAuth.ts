@@ -6,6 +6,9 @@ import type { User } from "@shared/schema";
 function toRequestUser(user: User): Express.User {
   return {
     id: user.id,
+    clerkUserId: user.clerkUserId,
+    platformRole: user.platformRole,
+    appStatus: user.appStatus,
     googleId: user.googleId,
     email: user.email,
     name: user.name,

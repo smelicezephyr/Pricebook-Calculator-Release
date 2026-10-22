@@ -1,6 +1,6 @@
 import { Link, useLocation } from "wouter";
 import { useClerk } from "@clerk/react";
-import { Calculator, Settings, History, Menu, X, Upload, Building2, ChevronDown, Clock, Wrench, Shield, MapPin, ArrowLeftRight, LogOut, Users, ScrollText, BarChart2, Target, type LucideIcon } from "lucide-react";
+import { Calculator, Settings, History, Menu, X, Upload, Building2, ChevronDown, Clock, Wrench, Shield, MapPin, ArrowLeftRight, LogOut, Users, ScrollText, BarChart2, Target, ShieldCheck, type LucideIcon } from "lucide-react";
 import { useState, useEffect } from "react";
 import clsx from "clsx";
 import horizontalLogo from "@assets/Logo_-_Horizontal_1772750848213.png";
@@ -28,7 +28,7 @@ function getInitials(name: string) {
 export function Navigation() {
   const [location, navigate] = useLocation();
   const [isOpen, setIsOpen] = useState(false);
-  const { user, isAdmin, isManager, isUserOrAdmin, isReporting, isEveryone } = useAuth();
+  const { user, isSuperAdmin, isAdmin, isManager, isUserOrAdmin, isReporting, isEveryone } = useAuth();
   const { signOut } = useClerk();
   const { toast } = useToast();
   const [showSettingsReminder, setShowSettingsReminder] = useState(false);
@@ -338,6 +338,26 @@ export function Navigation() {
               </div>
             )}
           </div>
+
+          {isSuperAdmin && (
+            <div className="pt-3 mt-3 border-t border-border">
+              <Link href="/platform-admin">
+                <div
+                  className={clsx(
+                    "flex items-center gap-3 px-4 py-3 rounded-xl transition-all duration-200 cursor-pointer font-medium",
+                    location.startsWith("/platform-admin")
+                      ? "bg-slate-900 text-white shadow-sm"
+                      : "text-slate-700 hover:bg-slate-900/5 border border-dashed border-slate-300"
+                  )}
+                  onClick={close}
+                  data-testid="link-platform-admin"
+                >
+                  <ShieldCheck size={20} />
+                  Platform Administration
+                </div>
+              </Link>
+            </div>
+          )}
 
           {/* User identity + sign-out */}
           {user && (

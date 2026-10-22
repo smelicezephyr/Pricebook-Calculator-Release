@@ -16,6 +16,8 @@ import {
 } from "./middlewares/clerkProxyMiddleware";
 import { bridgeClerkUser } from "./clerkAuth";
 import { attachWorkspace } from "./workspaceAuth";
+import { refreshPlatformIdentity } from "./platformSecurity";
+import { registerPlatformAdmin } from "./platformAdmin";
 
 const app = express();
 const httpServer = createServer(app);
@@ -141,6 +143,9 @@ app.use((req, res, next) => {
     })),
   );
   app.use("/api", bridgeClerkUser);
+  app.use("/api", refreshPlatformIdentity);
+  // Platform authorization is independent of workspace membership and setup.
+  registerPlatformAdmin(app);
   app.use("/api", attachWorkspace);
   app.use("/api", (req, res, next) => {
     const publicApiPaths = new Set(["/version", "/config/smtp-status", "/auth/me"]);
@@ -148,8 +153,14 @@ app.use((req, res, next) => {
     if (!req.isAuthenticated()) {
       return res.status(401).json({ message: "Not authenticated" });
     }
+    if (req.user?.appStatus === "suspended") {
+      return res.status(403).json({ message: "Application access has been suspended." });
+    }
     if (!req.workspace) {
       return res.status(403).json({ message: "Workspace access is unavailable." });
+    }
+    if (req.workspace.status === "suspended") {
+      return res.status(403).json({ message: "Workspace access has been suspended. Customer data has not been deleted." });
     }
     next();
   });

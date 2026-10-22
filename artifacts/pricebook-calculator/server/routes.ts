@@ -138,11 +138,13 @@ export async function registerRoutes(
   // Current user
   app.get("/api/auth/me", (req, res) => {
     if (!req.isAuthenticated()) return res.status(401).json({ message: "Not authenticated" });
+    res.setHeader("Cache-Control", "no-store");
     res.json({
       ...req.user,
       workspace: req.workspace ? {
         id: req.workspace.id,
         name: req.workspace.name,
+        status: req.workspace.status,
         onboardingStatus: req.workspace.onboardingStatus,
         onboardingStep: req.workspace.onboardingStep,
         tenantCount: req.workspace.tenantCount,
@@ -545,6 +547,10 @@ export async function registerRoutes(
     const id = Number(req.params.id);
     if (isNaN(id)) return res.status(400).json({ message: "Invalid user ID" });
     if (req.user!.id === id) return res.status(400).json({ message: "You cannot delete your own account" });
+    const target = await storage.getUserById(id);
+    if (target?.platformRole === "super_admin") {
+      return res.status(403).json({ message: "Platform administrators cannot be deleted through workspace administration." });
+    }
     await storage.deleteUser(id);
     res.json({ success: true });
   });
@@ -1080,6 +1086,9 @@ export async function registerRoutes(
       await stApi.testConnection();
       // Also try to fetch categories to verify full API access
       const categories = await stApi.getCategories();
+      await pool.query(`INSERT INTO platform_connection_health(tenant_id,status,last_test_at,last_success_at)
+        VALUES($1,'connected',now(),now()) ON CONFLICT(tenant_id) DO UPDATE
+        SET status='connected',last_test_at=now(),last_success_at=now()`,[tenantId]);
       res.json({ 
         success: true, 
         message: `Connected successfully! Found ${categories.length} categories.`

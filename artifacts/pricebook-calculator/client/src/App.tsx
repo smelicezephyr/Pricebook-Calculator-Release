@@ -32,6 +32,8 @@ import AdminHistory from "@/pages/AdminHistory";
 import AdminDashboard from "@/pages/AdminDashboard";
 import Login from "@/pages/Login";
 import Onboarding from "@/pages/Onboarding";
+import PlatformAdmin from "@/pages/PlatformAdmin";
+import { AccessDenied, AccountBlocked } from "@/pages/AccountGates";
 
 const basePath = import.meta.env.BASE_URL.replace(/\/$/, "");
 const clerkPubKey = publishableKeyFromHost(
@@ -205,6 +207,17 @@ function Router() {
         </Route>
       </Switch>
     );
+  }
+
+  const isSuperAdmin = user.platformRole === "super_admin" && user.appStatus === "active";
+  if (location === "/platform-admin" || location.startsWith("/platform-admin/")) {
+    return isSuperAdmin ? <PlatformAdmin /> : <AccessDenied />;
+  }
+  if (user.appStatus === "suspended") {
+    return <AccountBlocked kind="account" />;
+  }
+  if (user.workspace?.status === "suspended") {
+    return <AccountBlocked kind="workspace" />;
   }
 
   if (user.workspace?.onboardingStatus !== "complete") {

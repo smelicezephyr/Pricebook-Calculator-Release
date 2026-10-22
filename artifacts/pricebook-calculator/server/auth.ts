@@ -7,6 +7,9 @@ declare global {
   namespace Express {
     interface User {
       id: number;
+      clerkUserId?: string | null;
+      platformRole: "none" | "super_admin";
+      appStatus: "active" | "suspended";
       googleId: string | null;
       email: string;
       name: string;
