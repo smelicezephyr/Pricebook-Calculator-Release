@@ -48,4 +48,5 @@ with a visible indicator and audit trail; never invisible impersonation.
 mode. Expose only necessary content through the dedicated audited support path,
 never credentials, tokens, or payroll details. Suspend access without deleting data.
 Preserve users, saved calculations, ServiceTitan connections, and pricing formulas.
-Do not introduce billing.
+Authorized SaaS commercialization may extend billing controls, but platform
+administrator access must remain independent of payment or subscription status.

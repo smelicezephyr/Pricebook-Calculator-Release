@@ -7,7 +7,7 @@ Keep the existing Replit-managed Clerk authentication. Clerk manages identity on
 
 **Why:** The user clarified that removing Clerk from account onboarding does not mean replacing its underlying authentication infrastructure. Existing authenticated accounts must remain intact.
 
-**How to apply:** New authenticated users enter the custom Pricebook Calc onboarding wizard and receive a private workspace, never access to another customer's existing tenants. Do not request custom Google OAuth credentials or introduce SaaS billing.
+**How to apply:** New authenticated users receive a private workspace, never access to another customer's existing tenants. Keep the custom onboarding wizard; add the separately authorized SaaS subscription selection before it. Do not request custom Google OAuth credentials.
 
 Treat ServiceTitan scope acknowledgement as user confirmation that they reviewed a checklist, not as a technical permission check. A successful connection test currently proves OAuth and Categories (Read) access only; do not report every listed scope as verified.
 

@@ -1,0 +1,39 @@
+---
+name: Pre-launch SaaS boundaries
+description: User-authorized commercialization scope and explicit launch/payment approval requirements.
+---
+
+Pricebook Calc is unpublished and has no production subscribers or paying
+customers. Treat billing as a new commercialization build, not a migration of an
+existing subscription business. Preserve development accounts, workspaces,
+credentials, saved calculations, and other data.
+
+**Why:** The user supplied a pre-launch clarification superseding the earlier
+no-billing scope and the larger specification's existing-customer transition sections.
+
+**How to apply:** Do not build legacy subscription imports, historical paid-contract
+migrations, grandfathering, or customer transition machinery. Still preserve
+versioned contracts and negotiated terms for future customers.
+
+Build workspace-owned Individual, Business and Enterprise subscriptions with
+Stripe in test mode first. All prices, included allowances, add-on rates,
+negotiated pricing, promotions and authorized complimentary access are configured
+through the Super Admin console; never invent prices or production quantities.
+Build the pricing console before customer Checkout/public registration opens.
+
+**Why:** The user requires configurable pricing and paid subscriptions from day
+one, with no free trials, automatic complimentary accounts or ordinary-user bypass.
+
+**How to apply:** Keep subscription selection separate from the existing
+eight-step ServiceTitan wizard. Invited members use their inviting workspace's
+subscription. The Super Admin is exempt, while customer-preview mode must enforce
+normal customer restrictions.
+
+Do not publish, activate live Stripe billing, or enable production subscription
+enforcement without explicit owner approval after launch-readiness checks.
+
+**Why:** The user explicitly withheld authorization for all three launch actions.
+
+**How to apply:** Test mode and administrator configuration do not imply launch
+approval. Require readiness for authentication, isolation, billing, invitations,
+licensing, customer-specific pricing and production security before approval.
