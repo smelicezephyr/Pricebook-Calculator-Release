@@ -150,6 +150,7 @@ export default function Settings() {
       if (typeof data.rate !== "number" || data.rate <= 0) {
         throw new Error("ServiceTitan returned an unexpected pay rate value. Please enter the rate manually.");
       }
+      if (getActiveTenantId() !== tenantId) return;
       form.setValue("highestTechRate", String(data.rate), { shouldDirty: true, shouldValidate: true });
       toast({
         title: "Rate fetched",
@@ -175,7 +176,7 @@ export default function Settings() {
     apiRequest("GET", `/api/servicetitan/${tenantId}/highest-tech-rate`)
       .then((res) => res.json())
       .then((data: { rate: number }) => {
-        if (typeof data.rate === "number" && data.rate > 0) {
+        if (getActiveTenantId() === tenantId && typeof data.rate === "number" && data.rate > 0) {
           form.setValue("highestTechRate", String(data.rate), { shouldDirty: true, shouldValidate: true });
         }
       })
@@ -270,7 +271,9 @@ export default function Settings() {
                           onValueChange={(v) => {
                             const id = v === "none" ? null : parseInt(v, 10);
                             field.onChange(id);
-                            if (id == null) return;
+                            form.setValue("highestTechRate", "0.00");
+                            const rateTenantId = id ?? tenants[0]?.id;
+                            if (rateTenantId == null) return;
 
                             // Sync tax rate from the tenant's linked location
                             const tenant = tenants.find((t) => t.id === id);
@@ -285,12 +288,12 @@ export default function Settings() {
                             // queryClient.fetchQuery reuses any cached result (from TenantTaxSelector
                             // on a calculator page) so it's instant when the data is already warm.
                             queryClient.fetchQuery<{ rate: number }>({
-                              queryKey: ["/api/servicetitan", id, "highest-tech-rate"],
+                              queryKey: ["/api/servicetitan", rateTenantId, "highest-tech-rate"],
                               queryFn: () =>
-                                apiRequest("GET", `/api/servicetitan/${id}/highest-tech-rate`).then((r) => r.json()),
+                                apiRequest("GET", `/api/servicetitan/${rateTenantId}/highest-tech-rate`).then((r) => r.json()),
                               staleTime: 60 * 60 * 1000,
                             }).then((data) => {
-                              if (typeof data.rate === "number" && data.rate > 0) {
+                              if (getActiveTenantId() === rateTenantId && typeof data.rate === "number" && data.rate > 0) {
                                 form.setValue("highestTechRate", String(data.rate), { shouldDirty: true, shouldValidate: true });
                               }
                             }).catch(() => {});

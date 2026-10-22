@@ -134,6 +134,11 @@ export function TenantTaxSelector({
       </SelectContent>
     </Select>
   );
+  const rateWarning = selectedTenantId != null && settings && Number(settings.highestTechRate) <= 0 ? (
+    <p role="alert" className="text-xs text-destructive">
+      Technician pay rate unavailable for this tenant. Check payroll read access or enter a rate in Settings before using hourly labor pricing.
+    </p>
+  ) : null;
 
   if (variant === "bar") {
     return (
@@ -142,6 +147,7 @@ export function TenantTaxSelector({
           <Building2 className="w-3.5 h-3.5" /> Tenant Selection
         </Label>
         {select}
+        {rateWarning}
       </div>
     );
   }
@@ -152,6 +158,7 @@ export function TenantTaxSelector({
         <Building2 className="w-3 h-3" /> Tenant Selection
       </Label>
       {select}
+      {rateWarning}
     </div>
   );
 }

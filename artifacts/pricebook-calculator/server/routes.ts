@@ -656,7 +656,6 @@ export async function registerRoutes(
     try {
       const input = api.settings.update.input.parse(req.body);
       const workspaceId = req.workspace!.id;
-      const currentSettings = await storage.getSettings(workspaceId);
       if (req.query.tenantId !== undefined) {
         const tenantId = Number(req.query.tenantId);
         const rate = Number(input.highestTechRate);
@@ -667,10 +666,11 @@ export async function registerRoutes(
           return res.status(400).json({ message: "Enter a valid positive technician hourly rate." });
         }
         await storage.saveTenantLaborRate(workspaceId, tenantId, rate);
+        setCachedTechRate(tenantId, rate);
       }
       const updated = await storage.updateSettings(workspaceId, {
         ...input,
-        highestTechRate: currentSettings.highestTechRate,
+        highestTechRate: "0.00",
       });
       res.json({ ...updated, highestTechRate: "0.00" });
     } catch (err) {
@@ -679,6 +679,8 @@ export async function registerRoutes(
           message: err.errors[0].message,
           field: err.errors[0].path.join('.'),
         });
+      } else {
+        res.status(500).json({ message: "Could not save workspace settings." });
       }
     }
   });

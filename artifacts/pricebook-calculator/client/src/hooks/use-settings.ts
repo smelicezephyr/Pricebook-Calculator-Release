@@ -32,7 +32,7 @@ export function useSettings(tenantId?: number | null) {
       return {
         ...settings,
         highestTechRate: rate > 0 ? String(rate) : "0.00",
-        laborHourlyRate: String(computeTenantRecommendedLaborRate(rate, settings)),
+        laborHourlyRate: rate > 0 ? String(computeTenantRecommendedLaborRate(rate, settings)) : "0.00",
       };
     },
   });

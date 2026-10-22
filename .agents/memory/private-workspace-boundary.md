@@ -15,6 +15,12 @@ Treat ServiceTitan scope acknowledgement as user confirmation that they reviewed
 
 **How to apply:** Keep the complete requested scopes available to copy, identify restricted Opportunities access, and state the limits of what was actually tested.
 
+Payroll Read scopes are required business permissions; never introduce payroll Write scopes. Use the highest active technician hourly rate separately for each authorized tenant, preserving the existing labor pricing formula.
+
+**Why:** The user explicitly requires payroll compensation as the hourly labor baseline, and considers it sensitive.
+
+**How to apply:** Persist only the tenant-specific highest rate needed for calculations. Do not log compensation, save technician identities, or share a workspace-global wage between tenants. Do not claim a highest rate when some required technician rates could not be retrieved.
+
 The user confirmed this is a fresh workspace with no previous user or quote data to migrate.
 
 **Why:** This permits new accounts to start with isolated workspace data instead of inferring ownership of unassigned legacy tenants.

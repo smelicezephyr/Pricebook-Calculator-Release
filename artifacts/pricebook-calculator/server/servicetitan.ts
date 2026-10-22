@@ -589,8 +589,6 @@ export class ServiceTitanAPI {
     // working path and returns hourlyRate directly on each record.
     const listEndpoints = [
       `/settings/v2/tenant/${this.tenant.tenantId}/technicians`,
-      `/settings/v2/tenant/${this.tenant.tenantId}/employees`,
-      `/hrm/v2/tenant/${this.tenant.tenantId}/employees`,
       `/hrm/v2/tenant/${this.tenant.tenantId}/technicians`,
       `/dispatch/v2/tenant/${this.tenant.tenantId}/technicians`,
       `/jpm/v2/tenant/${this.tenant.tenantId}/technicians`,
@@ -601,7 +599,7 @@ export class ServiceTitanAPI {
       try {
         let page = 1;
         let hasMore = true;
-        while (hasMore && page <= 20) {
+        while (hasMore) {
           const resp = await this.request<any>(
             `${source}?pageSize=200&page=${page}`
           );
@@ -612,7 +610,7 @@ export class ServiceTitanAPI {
             const id: number | undefined =
               rec.id ?? rec.technicianId ?? rec.technician?.id ?? rec.employeeId;
             // Skip inactive technicians — only price off active employees
-            if (rec.active === false) continue;
+            if (rec.active === false || rec.isActive === false) continue;
             // hourlyRate is often embedded directly on the technician record
             const rate: number | null =
               rec.hourlyRate != null ? Number(rec.hourlyRate) : null;
@@ -622,6 +620,9 @@ export class ServiceTitanAPI {
           page++;
         }
       } catch {
+        if (techMap.size > 0) {
+          throw new Error("Could not retrieve the complete active technician list. Check the tenant connection.");
+        }
         // Try the next supported technician-list endpoint without logging API payloads.
       }
     }
@@ -633,15 +634,20 @@ export class ServiceTitanAPI {
     }
 
     // If all records already have hourlyRate, use them directly (fast path).
-    const allHaveRate = [...techMap.values()].every((rate) => rate !== null);
+    const allHaveRate = Array.from(techMap.values()).every((rate) => rate !== null);
     const rates: number[] = [];
 
     if (allHaveRate) {
-      for (const rate of techMap.values()) rates.push(rate!);
+      for (const rate of Array.from(techMap.values())) rates.push(rate!);
     } else {
       // Fall back to per-technician payroll settings without retaining employee identities.
       const BATCH = 5;
-      const techEntries = [...techMap.keys()];
+      for (const rate of Array.from(techMap.values())) {
+        if (rate !== null) rates.push(rate);
+      }
+      const techEntries = Array.from(techMap.entries())
+        .filter(([, rate]) => rate === null)
+        .map(([id]) => id);
       for (let i = 0; i < techEntries.length; i += BATCH) {
         const batch = techEntries.slice(i, i + BATCH);
         const settled = await Promise.allSettled(
@@ -649,11 +655,15 @@ export class ServiceTitanAPI {
             const settings = await this.request<any>(
               `/payroll/v2/tenant/${this.tenant.tenantId}/technicians/${techId}/payroll-settings`
             );
-            const rate = Number(settings.hourlyRate ?? 0);
+            if (settings.hourlyRate == null) throw new Error("Hourly rate unavailable");
+            const rate = Number(settings.hourlyRate);
             if (!Number.isFinite(rate) || rate < 0) return null;
             return rate;
           })
         );
+        if (settled.some((result) => result.status === "rejected" || result.value === null)) {
+          throw new Error("Could not read all active technician pay rates. Check Payroll Settings read access.");
+        }
         for (const r of settled) {
           if (r.status === "fulfilled" && r.value !== null) rates.push(r.value);
         }
