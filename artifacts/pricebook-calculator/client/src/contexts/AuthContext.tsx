@@ -22,6 +22,8 @@ export interface CurrentUser {
   emailNotifications: boolean;
   createdAt: string | null;
   platformRole: "none" | "super_admin";
+  isPlatformOwner?: boolean;
+  platformAdminConfigured?: boolean;
   appStatus: "active" | "suspended";
   clerkUserId: string | null;
   workspace: {

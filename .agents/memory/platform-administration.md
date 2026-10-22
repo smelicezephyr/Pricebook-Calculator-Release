@@ -23,8 +23,20 @@ the provider identity needed to activate platform access.
 
 **How to apply:** Keep the signed-in user's own stable identity accessible before
 ServiceTitan setup, without exposing other identities or granting privileges.
-Hide the identity display and copy control once that account has active Super
-Administrator access, as the user requested after bootstrap activation.
+Hide the identity display and copy control for all users once the initial
+platform administrator has been activated.
+
+There is one initial platform administrator: the verified bootstrap account.
+Only that original platform owner may explicitly grant or revoke additional
+Platform Administrator access later; delegated administrators may not grant peers.
+
+**Why:** The user clarified, "there should only be one platform administrator that
+I can grant that level of access to later if I needed others."
+
+**How to apply:** Treat bootstrap as consumed platform-wide, not once per provider
+identity. Configuration changes must never seed a second administrator. Require
+owner-only, confirmed, recently authenticated and audited grants to existing
+verified identities. Keep workspace roles separate and protect the original owner.
 
 Platform troubleshooting defaults to metadata. Customer-content access must be
 an explicit, reasoned, expiring, identity/session/workspace-bound support action,

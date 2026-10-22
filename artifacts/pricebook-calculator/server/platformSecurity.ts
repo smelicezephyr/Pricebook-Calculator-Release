@@ -21,7 +21,7 @@ export async function audit(client: Pick<PoolClient, "query">, actor: number | n
 }
 
 // Only the exact configured identity, authenticated by Clerk, can consume this
-// one-time bootstrap. The persistent marker prevents a later revocation being undone.
+// platform-wide one-time bootstrap. Changing configuration cannot seed another admin.
 export const refreshPlatformIdentity: RequestHandler = async (req, _res, next) => {
   try {
     if (!req.user) return next();
@@ -31,8 +31,10 @@ export const refreshPlatformIdentity: RequestHandler = async (req, _res, next) =
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
+        await client.query("SELECT pg_advisory_xact_lock(834517)");
         const { rows } = await client.query(`INSERT INTO platform_bootstrap_grants (provider_user_id,user_id)
           SELECT $1,id FROM users WHERE id=$2 AND clerk_user_id=$1 AND app_status='active'
+          AND NOT EXISTS (SELECT 1 FROM platform_bootstrap_grants)
           ON CONFLICT DO NOTHING RETURNING user_id`, [bootstrap, req.user.id]);
         if (rows.length) {
           await client.query("UPDATE users SET platform_role='super_admin' WHERE id=$1", [req.user.id]);
@@ -45,11 +47,17 @@ export const refreshPlatformIdentity: RequestHandler = async (req, _res, next) =
         throw error;
       } finally { client.release(); }
     }
-    const { rows } = await pool.query("SELECT platform_role,app_status,clerk_user_id FROM users WHERE id=$1", [req.user.id]);
+    const { rows } = await pool.query(`SELECT platform_role,app_status,clerk_user_id,
+      EXISTS(SELECT 1 FROM platform_bootstrap_grants) platform_admin_configured,
+      ((SELECT count(*) FROM platform_bootstrap_grants)=1 AND
+        EXISTS(SELECT 1 FROM platform_bootstrap_grants g WHERE g.user_id=users.id)) is_platform_owner
+      FROM users WHERE id=$1`, [req.user.id]);
     if (!rows[0]) return next(new Error("Account unavailable"));
     req.user.platformRole = rows[0].platform_role;
     req.user.appStatus = rows[0].app_status;
     req.user.clerkUserId = rows[0].clerk_user_id;
+    req.user.isPlatformOwner = rows[0].is_platform_owner;
+    req.user.platformAdminConfigured = rows[0].platform_admin_configured;
     if (auth.sessionId && req.session.platformSeenSession !== auth.sessionId) {
       await pool.query("UPDATE users SET last_login_at=now() WHERE id=$1", [req.user.id]);
       req.session.platformSeenSession = auth.sessionId;

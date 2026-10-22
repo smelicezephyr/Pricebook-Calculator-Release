@@ -61,8 +61,11 @@ export function AccessDenied() {
     <GateShell icon={<ShieldOff size={22} />} eyebrow="Platform Administration" title="Access denied">
       <p className="text-sm text-muted-foreground leading-relaxed">
         This area is limited to platform super administrators. Your account does not have that role.
-        If you are setting up the platform, give the ID below to whoever manages the server configuration.
+        {user?.platformAdminConfigured
+          ? " Only the platform owner can grant additional administrator access."
+          : " If you are setting up the platform, give the ID below to whoever manages the server configuration."}
       </p>
+      {!user?.platformAdminConfigured && (
       <div className="rounded-xl border border-border bg-muted/50 p-4 space-y-2">
         <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Your sign-in ID</p>
         <div className="flex items-center gap-2">
@@ -75,6 +78,7 @@ export function AccessDenied() {
           </Button>
         </div>
       </div>
+      )}
       <a href={`${import.meta.env.BASE_URL}`} className="block text-center text-sm text-primary hover:underline" data-testid="link-back-app">
         Return to Pricebook Calc
       </a>

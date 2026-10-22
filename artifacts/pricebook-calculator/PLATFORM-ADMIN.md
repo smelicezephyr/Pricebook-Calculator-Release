@@ -22,7 +22,24 @@ No billing or subscription checks apply to platform administration.
    consumes a one-time bootstrap grant and creates an audit entry.
 5. Visit `/platform-admin` and verify access. Remove the bootstrap configuration
    after assignment. The persistent grant marker ensures reruns do not duplicate
-   assignments or restore a subsequently revoked role.
+   assignments or restore a subsequently revoked role. Bootstrap is consumed
+   platform-wide: changing the configured identity cannot create another administrator.
+
+## Additional administrators
+
+The single verified bootstrap recipient is the original platform owner. Only
+that account can grant or revoke additional Platform Administrators using
+Platform Administration → Users → open an account → Platform Administrator access.
+Each change requires a recent sign-in, reason, typed account-ID confirmation, and
+a session-bound CSRF token. Grants use the account's stored stable Clerk ID and
+verify the provider account still exists with a verified primary email. Workspace
+roles, emails, email domains, and registration order never confer platform access.
+Delegated administrators cannot grant/revoke other administrators or alter the
+original owner's platform role. Revocation ends that administrator's support
+sessions but preserves their workspace membership and data.
+
+The original owner's bootstrap is the only automatic initial assignment. The
+bootstrap identity display disappears for all users after bootstrap is consumed.
 
 Development and production have separate Clerk identities. Configure each target
 environment explicitly; never infer production ownership from a development ID.
@@ -59,9 +76,10 @@ An authorized server operator can run in the target environment:
     pnpm exec tsx script/revoke-platform-admin.ts user_EXACT_ID
 
 This revokes platform access, ends support sessions, and records an audit entry.
-It never resets the one-time bootstrap marker. No public elevation or role-edit
-endpoint exists. Restoring a revoked role requires a separately reviewed operator
-procedure; changing a workspace role cannot do it.
+It never resets the one-time bootstrap marker. No public elevation endpoint exists.
+Only the original platform owner can use the protected role-management endpoint;
+changing a workspace role cannot grant platform access. Operator-level recovery of
+the original owner requires a separately reviewed server procedure.
 
 ## Metrics and diagnostics
 

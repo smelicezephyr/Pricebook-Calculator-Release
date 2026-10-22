@@ -54,6 +54,8 @@ test("platform APIs enforce roles, CSRF, confirmations, isolation, and audits", 
     }
     assert.equal((await request("/overview","GET",undefined,{"X-Test-Suspended":"true"})).status,403);
     const csrf=await request("/csrf");assert.equal(csrf.status,200);token=csrf.body.token;
+    assert.equal((await request(`/users/${nextOwner}/platform-role`,"POST",{
+      platformRole:"super_admin",reason:"Untrusted delegated admin attempt",confirmation:String(nextOwner)})).status,403);
     const overview=await request("/overview");assert.equal(overview.status,200);assert.ok(overview.body.total_workspaces>=2);
     const list=await request(`/workspaces?search=${tag}&onboarding=in_progress`);
     assert.equal(list.status,200);assert.equal(list.body.total,2);

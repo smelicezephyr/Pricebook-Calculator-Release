@@ -9,6 +9,8 @@ declare global {
       id: number;
       clerkUserId?: string | null;
       platformRole: "none" | "super_admin";
+      isPlatformOwner?: boolean;
+      platformAdminConfigured?: boolean;
       appStatus: "active" | "suspended";
       googleId: string | null;
       email: string;

@@ -38,6 +38,7 @@ interface WorkspaceDetail {
   validationErrors: string[];
 }
 interface UserRow {
+  is_platform_owner?: boolean; has_clerk_identity?: boolean;
   id: number; name: string; email: string; created_at: string; last_login_at: string | null; platform_role: string;
   app_status: string; role: string; auth_provider: string; memberships: { workspaceId: number; name: string; role: string }[];
 }
@@ -539,6 +540,7 @@ function UsersSection({ onOpen }: { onOpen: (id: number) => void }) {
 }
 
 function UserSheet({ id, onClose, confirm }: { id: number | null; onClose: () => void; confirm: (s: ConfirmSpec) => void }) {
+  const { user: currentUser } = useAuth();
   const qc = useQueryClient();
   const { toast } = useToast();
   const q = useQuery<UserDetail>({ queryKey: ["platform-admin", `/users/${id}`], queryFn: () => paGet(`/users/${id}`), enabled: id !== null, refetchOnWindowFocus: false });
@@ -558,6 +560,50 @@ function UserSheet({ id, onClose, confirm }: { id: number | null; onClose: () =>
               {u.platform_role === "super_admin" && <Badge className="gap-1"><ShieldCheck size={12} />Super admin</Badge>}
               <span className="text-xs text-muted-foreground">via {u.auth_provider} · last login {fmtDate(u.last_login_at)}</span>
             </div>
+            {u.is_platform_owner && (
+              <p className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900">
+                Original platform owner. Only this account can grant or revoke additional Platform Administrator access.
+              </p>
+            )}
+            {currentUser?.isPlatformOwner && !u.is_platform_owner && (
+              <div className="space-y-2 rounded-lg border border-border p-3">
+                <p className="text-sm font-semibold">Platform Administrator access</p>
+                <p className="text-xs text-muted-foreground">
+                  This grants platform-wide administration, separate from workspace permissions. Additional administrators cannot grant this role to anyone else.
+                </p>
+                <Button
+                  size="sm"
+                  variant={u.platform_role === "super_admin" ? "destructive" : "outline"}
+                  disabled={u.platform_role !== "super_admin" && (!u.has_clerk_identity || u.app_status !== "active")}
+                  data-testid="button-manage-platform-role"
+                  onClick={() => {
+                    const granting = u.platform_role !== "super_admin";
+                    confirm({
+                      title: granting ? "Grant Platform Administrator access" : "Revoke Platform Administrator access",
+                      actionLabel: granting ? "Grant access" : "Revoke access",
+                      confirmId: u.id,
+                      destructive: true,
+                      description: granting
+                        ? `Grant ${u.name} (${u.email}) administration across every workspace. The server will verify their existing sign-in identity. This requires a recent sign-in.`
+                        : `Remove platform administration from ${u.name} (${u.email}) and end their support sessions. Their workspace access is not deleted.`,
+                      run: async (reason) => {
+                        await paSend("POST", `/users/${u.id}/platform-role`, {
+                          platformRole: granting ? "super_admin" : "none",
+                          reason, confirmation: String(u.id),
+                        });
+                        toast({ title: granting ? "Administrator access granted" : "Administrator access revoked" });
+                        qc.invalidateQueries({ queryKey: ["platform-admin"] });
+                      },
+                    });
+                  }}
+                >
+                  {u.platform_role === "super_admin" ? "Revoke Platform Administrator" : "Grant Platform Administrator"}
+                </Button>
+                {u.platform_role !== "super_admin" && (!u.has_clerk_identity || u.app_status !== "active") && (
+                  <p className="text-xs text-muted-foreground">An active account with a verified Clerk sign-in is required before granting access.</p>
+                )}
+              </div>
+            )}
             {u.platform_role === "super_admin" ? (
               <p className="text-xs text-muted-foreground">Super administrator accounts cannot be suspended from this console.</p>
             ) : (

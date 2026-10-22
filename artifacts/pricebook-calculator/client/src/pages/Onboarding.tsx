@@ -634,7 +634,7 @@ export default function Onboarding() {
               <div className="grid gap-5 sm:grid-cols-2">
                 <TextField label="Workspace name" value={workspaceName} onChange={setWorkspaceName} placeholder="e.g. Northside HVAC" />
                 <TextField label="Account email" value={user?.email || ""} readOnly hint="Managed by your sign-in provider. This does not grant access to other workspaces." />
-                {!isSuperAdmin && (
+                {!user?.platformAdminConfigured && !isSuperAdmin && (
                 <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:col-span-2">
                   <label htmlFor="onboarding-clerk-user-id" className="block text-sm font-semibold text-slate-900">
                     Clerk user ID (Account ID)

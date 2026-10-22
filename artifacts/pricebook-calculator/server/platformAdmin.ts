@@ -1,10 +1,12 @@
 import { Router, type Express, type Request } from "express";
 import { randomUUID } from "node:crypto";
+import { clerkClient } from "@clerk/express";
 import { z } from "zod";
 import { pool } from "./db";
 import { storage } from "./storage";
 import { ServiceTitanAPI } from "./servicetitan";
 import { audit, csrfToken, platformCsrf, requireRecentSignIn, requireSuperAdmin } from "./platformSecurity";
+import { changePlatformRole } from "./platformRoleManagement";
 
 const reasonSchema = z.string().trim().min(10).max(500);
 const idSchema = z.coerce.number().int().positive();
@@ -193,6 +195,8 @@ export function registerPlatformAdmin(app: Express) {
     const user=(await pool.query(`SELECT u.id,u.name,u.email,u.role,u.platform_role,u.app_status,
       greatest(u.last_login_at,(SELECT max(e.created_at) FROM login_events e WHERE e.user_id=u.id)) last_login_at,u.created_at,
       CASE WHEN u.clerk_user_id IS NOT NULL THEN 'Clerk' WHEN u.google_id IS NOT NULL THEN 'Legacy Google' ELSE 'Unknown' END auth_provider
+      , EXISTS(SELECT 1 FROM platform_bootstrap_grants g WHERE g.user_id=u.id) is_platform_owner,
+      (u.clerk_user_id IS NOT NULL) has_clerk_identity
       FROM users u WHERE id=$1`,[id])).rows[0];
     if(!user)return res.status(404).json({message:"User not found."});
     const [members,access,logs]=await Promise.all([
@@ -215,6 +219,18 @@ export function registerPlatformAdmin(app: Express) {
       return {ok:true};
     });
     if("error" in result)return res.status(result.status ?? 500).json({message:result.error});
+    res.json(result);
+  });
+  router.post("/users/:id/platform-role",requireRecentSignIn,async(req,res)=>{
+    const id=idSchema.parse(req.params.id), data=confirm(req,id);
+    const role=z.enum(["none","super_admin"]).parse(req.body.platformRole);
+    const result=await transaction(client=>changePlatformRole(client,req.user!.id,id,role,data.reason,async providerId=>{
+      try {
+        const identity=await clerkClient.users.getUser(providerId);
+        return identity.id===providerId && identity.primaryEmailAddress?.verification?.status==="verified";
+      } catch { return false; }
+    }));
+    if("error" in result)return res.status(result.status).json({message:result.error});
     res.json(result);
   });
   router.get("/connections",async(req,res)=>{
