@@ -23,6 +23,8 @@ the provider identity needed to activate platform access.
 
 **How to apply:** Keep the signed-in user's own stable identity accessible before
 ServiceTitan setup, without exposing other identities or granting privileges.
+Hide the identity display and copy control once that account has active Super
+Administrator access, as the user requested after bootstrap activation.
 
 Platform troubleshooting defaults to metadata. Customer-content access must be
 an explicit, reasoned, expiring, identity/session/workspace-bound support action,

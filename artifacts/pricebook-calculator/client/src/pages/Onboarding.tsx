@@ -146,7 +146,7 @@ function StatusPill({ status, children }: { status: "good" | "warning" | "muted"
 }
 
 export default function Onboarding() {
-  const { user } = useAuth();
+  const { user, isSuperAdmin } = useAuth();
   const { signOut } = useClerk();
   const [data, setData] = useState<OnboardingData | null>(null);
   const [step, setStep] = useState(1);
@@ -634,6 +634,7 @@ export default function Onboarding() {
               <div className="grid gap-5 sm:grid-cols-2">
                 <TextField label="Workspace name" value={workspaceName} onChange={setWorkspaceName} placeholder="e.g. Northside HVAC" />
                 <TextField label="Account email" value={user?.email || ""} readOnly hint="Managed by your sign-in provider. This does not grant access to other workspaces." />
+                {!isSuperAdmin && (
                 <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:col-span-2">
                   <label htmlFor="onboarding-clerk-user-id" className="block text-sm font-semibold text-slate-900">
                     Clerk user ID (Account ID)
@@ -663,6 +664,7 @@ export default function Onboarding() {
                   </p>
                   <span role="status" className="sr-only">{accountIdCopied ? "Account ID copied to clipboard." : ""}</span>
                 </div>
+                )}
                 <div className="sm:col-span-2 rounded-2xl border border-blue-100 bg-blue-50/70 p-4">
                   <div className="flex gap-3">
                     <LockKeyhole className="mt-0.5 h-5 w-5 shrink-0 text-blue-700" />
