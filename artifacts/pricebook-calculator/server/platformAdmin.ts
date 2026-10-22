@@ -11,9 +11,12 @@ import { changePlatformRole } from "./platformRoleManagement";
 const reasonSchema = z.string().trim().min(10).max(500);
 const idSchema = z.coerce.number().int().positive();
 const workspaceSelect = `SELECT w.id,w.name,w.owner_user_id,u.name owner_name,u.email owner_email,
- w.created_at,w.updated_at,w.status,w.onboarding_status,w.onboarding_step,w.tenant_count,
+ w.created_at,w.updated_at,w.status,w.onboarding_status,
+ CASE WHEN w.onboarding_sequence_version<2 THEN CASE w.onboarding_step WHEN 2 THEN 4 WHEN 3 THEN 2 WHEN 4 THEN 3 ELSE w.onboarding_step END ELSE w.onboarding_step END onboarding_step,
+ w.tenant_count,
  w.service_titan_scopes_acknowledged,
  (w.service_titan_app_key_encrypted IS NOT NULL) has_app_key,
+ (w.external_data_application_guid_encrypted IS NOT NULL) has_application_guid,
  (SELECT count(*)::int FROM workspace_memberships m WHERE m.workspace_id=w.id) user_count,
  (SELECT count(*)::int FROM tenants t WHERE t.workspace_id=w.id) tenant_connections,
  (SELECT count(*)::int FROM platform_connection_health h JOIN tenants t ON t.id=h.tenant_id WHERE t.workspace_id=w.id AND h.status NOT IN ('connected','not_tested')) failed_connections,
@@ -117,9 +120,9 @@ export function registerPlatformAdmin(app: Express) {
     const sources = workspace.onboarding_status === "complete" ? tenants.rows : drafts.rows;
     const steps = [
       { step:1, name:"Workspace Creation", complete:true },
-      { step:2, name:"Tenant Count Selection", complete:workspace.onboarding_step>2 || workspace.onboarding_status==="complete" },
-      { step:3, name:"Required ServiceTitan API Scopes", complete:workspace.service_titan_scopes_acknowledged },
-      { step:4, name:"Application Credentials", complete:workspace.has_app_key },
+      { step:2, name:"API Permissions", complete:workspace.service_titan_scopes_acknowledged },
+      { step:3, name:"Application Credentials", complete:workspace.has_app_key && workspace.has_application_guid },
+      { step:4, name:"Number of Tenants", complete:workspace.onboarding_step>4 || workspace.onboarding_status==="complete" },
       { step:5, name:"Tenant Configuration", complete:sources.length>=workspace.tenant_count && sources.every(t=>t.tenant_id && t.zip_code && t.has_client_id && t.has_client_secret) },
       { step:6, name:"ServiceTitan Connection Testing", complete:sources.length>=workspace.tenant_count && sources.every(t=>t.connection_status==="connected") },
       { step:7, name:"TaxJar Sales Tax Lookup", complete:sources.length>=workspace.tenant_count && sources.every(t=>["verified","manual"].includes(t.tax_status)) },

@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { clearAuthSessionMarker, useAuth } from "@/contexts/AuthContext";
 import { ServiceTitanPermissionsGuide } from "@/components/ServiceTitanPermissions";
+import { ONBOARDING_STEPS } from "@shared/onboarding";
 
 type ConnectionStatus =
   | "not_tested"
@@ -72,16 +73,7 @@ interface OnboardingData {
   tenants: TenantDraft[];
 }
 
-const steps = [
-  "Workspace",
-  "Tenants",
-  "API permissions",
-  "App credentials",
-  "Tenant details",
-  "Connection test",
-  "Sales tax",
-  "Review",
-];
+const steps = ONBOARDING_STEPS;
 
 const basePath = import.meta.env.BASE_URL.replace(/\/$/, "");
 
@@ -190,11 +182,7 @@ export default function Onboarding() {
     setData(result);
     setWorkspaceName(result.workspace.name);
     setTenantCount(result.workspace.tenantCount);
-    const previousStep = result.workspace.onboardingStep;
-    const stepWithPermissions = previousStep <= 2 ? previousStep : previousStep + 1;
-    setStep(result.workspace.serviceTitanScopesAcknowledged
-      ? Math.min(Math.max(stepWithPermissions, 1), 8)
-      : previousStep >= 3 ? 3 : Math.min(Math.max(previousStep, 1), 8));
+    setStep(result.workspace.onboardingStep);
     setScopeAcknowledged(result.workspace.serviceTitanScopesAcknowledged);
     setTenants(result.tenants);
   }
@@ -242,14 +230,14 @@ export default function Onboarding() {
     });
   }
 
-  async function saveProgress(nextStep = step, scopeReview = false) {
+  async function saveProgress(nextStep = step) {
     const result = await requestJson<OnboardingData["workspace"]>("/api/onboarding/progress", {
       method: "PATCH",
       body: JSON.stringify({
         name: workspaceName.trim(),
         tenantCount,
         onboardingStep: nextStep,
-        ...(scopeReview ? { serviceTitanScopesAcknowledged: true } : {}),
+        serviceTitanScopesAcknowledged: scopeAcknowledged,
       }),
     });
     setData((current) => current ? { ...current, workspace: { ...current.workspace, ...result } } : current);
@@ -312,12 +300,12 @@ export default function Onboarding() {
     setNotice(null);
     setBusy(true);
     try {
-      if (step === 3 && !scopeAcknowledged) {
+      if (step === 2 && !scopeAcknowledged) {
         throw new Error("Review and acknowledge the ServiceTitan API permissions before continuing.");
       }
-      if (step === 4) await saveSharedCredentials(true);
+      if (step === 3) await saveSharedCredentials(true);
       if (step === 5) await saveAllTenantDrafts();
-      await saveProgress(Math.min(step + 1, 8), step === 3);
+      await saveProgress(Math.min(step + 1, 8));
       setStep((current) => Math.min(current + 1, 8));
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : "Unable to save your progress.");
@@ -331,6 +319,8 @@ export default function Onboarding() {
     setNotice(null);
     setBusy(true);
     try {
+      if (step === 3) await saveSharedCredentials(false);
+      if (step === 5) await saveAllTenantDrafts();
       await saveProgress(Math.max(step - 1, 1));
       setStep((current) => Math.max(current - 1, 1));
     } catch (previousError) {
@@ -345,7 +335,7 @@ export default function Onboarding() {
     setNotice(null);
     setBusy(true);
     try {
-      if (step === 4) await saveSharedCredentials(false);
+      if (step === 3) await saveSharedCredentials(false);
       if (step === 5) await saveAllTenantDrafts();
       await saveProgress(step);
       clearAuthSessionMarker();
@@ -575,21 +565,21 @@ export default function Onboarding() {
                 <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">Your calculator settings, ServiceTitan connections, and saved quotes will be available only to accounts you authorize. Workspace sharing and billing are not enabled.</p>
               </>
             )}
-            {step === 2 && (
+            {step === 4 && (
               <>
                 <div className="mb-5 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-700"><Building2 className="h-6 w-6" /></div>
                 <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">How many ServiceTitan tenants?</h1>
                 <p className="mt-2 text-sm leading-6 text-slate-600">Choose how many tenant accounts to configure now. You can add more later; there are no subscription-based tenant limits.</p>
               </>
             )}
-            {step === 3 && (
+            {step === 2 && (
               <>
                 <div className="mb-5 flex h-12 w-12 items-center justify-center rounded-2xl bg-violet-50 text-violet-700"><ShieldCheck className="h-6 w-6" /></div>
                 <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">ServiceTitan API Permissions</h1>
-                <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">Review the requested API scopes before entering your integration credentials. Checking the acknowledgement records that you reviewed the list; it does not verify that the scopes are enabled.</p>
+                <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">Before generating your ServiceTitan Application Key, you must configure the required API permissions in ServiceTitan. Pricebook Calc requires both Read and Write scopes to support pricebook management, calculations, and technician wage-rate analysis.</p>
               </>
             )}
-            {step === 4 && (
+            {step === 3 && (
               <>
                 <div className="mb-5 flex h-12 w-12 items-center justify-center rounded-2xl bg-violet-50 text-violet-700"><KeyRound className="h-6 w-6" /></div>
                 <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Add the shared application credentials</h1>
@@ -677,7 +667,7 @@ export default function Onboarding() {
               </div>
             )}
 
-            {step === 2 && (
+            {step === 4 && (
               <div className="max-w-xl">
                 <div className="flex items-center gap-4 rounded-2xl border border-slate-200 p-4">
                   <button
@@ -703,14 +693,14 @@ export default function Onboarding() {
               </div>
             )}
 
-            {step === 3 && (
+            {step === 2 && (
               <ServiceTitanPermissionsGuide
                 acknowledged={scopeAcknowledged}
                 onAcknowledge={setScopeAcknowledged}
               />
             )}
 
-            {step === 4 && (
+            {step === 3 && (
               <div className="grid gap-5 sm:grid-cols-2">
                 <TextField
                   label="ServiceTitan application key"
@@ -901,7 +891,7 @@ export default function Onboarding() {
               <button
                 type="button"
                 onClick={nextStep}
-                disabled={busy}
+                disabled={busy || (step === 2 && !scopeAcknowledged)}
                 className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-700 px-5 py-3 text-sm font-semibold text-white shadow-sm hover:bg-blue-800 disabled:opacity-50"
               >
                 {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
@@ -911,7 +901,7 @@ export default function Onboarding() {
               <button
                 type="button"
                 onClick={finishOnboarding}
-                disabled={busy || !data.workspace.serviceTitanScopesAcknowledged || tenants.length !== tenantCount || tenants.some((tenant) =>
+                disabled={busy || !data.workspace.serviceTitanScopesAcknowledged || visibleTenants.length !== tenantCount || visibleTenants.some((tenant) =>
                   tenant.connectionStatus !== "connected" || !tenant.name.trim() ||
                   !tenant.tenantId.trim() || !tenant.clientId.trim() ||
                   !tenant.hasClientSecret || !/^\d{5}(-\d{4})?$/.test(tenant.zipCode)

@@ -118,7 +118,7 @@ export function ServiceTitanPermissionsGuide({ acknowledged, onAcknowledge }: {
   return (
     <div className="space-y-4">
       <p className="text-sm leading-6 text-muted-foreground">
-        Before connecting your ServiceTitan tenants, make sure your ServiceTitan API application has the following Read and Write permissions enabled. These permissions allow Pricebook Calc to retrieve pricing information, perform calculations, and support its existing pricebook management features.
+        Configure the following Read and Write permissions in ServiceTitan before generating your Application Key or configuring tenants. Reviewing this checklist is an acknowledgment only, not proof that these permissions have been enabled.
       </p>
       <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm leading-6 text-slate-700">
         <p><span className="font-semibold">Scope labels:</span> “Used by core pricebook workflows” marks existing pricebook reads/writes. “Required payroll read scope” marks the payroll permissions intentionally required for technician labor-rate calculations. “Used by an optional feature” marks GL-account and image-upload paths. The remaining listed scopes have no direct call in the current app.</p>
@@ -161,7 +161,7 @@ export function ServiceTitanPermissionsGuide({ acknowledged, onAcknowledge }: {
             onChange={(event) => onAcknowledge(event.target.checked)}
             className="mt-0.5 h-4 w-4 accent-blue-700"
           />
-          <span>I have reviewed the required ServiceTitan API permissions.</span>
+          <span>I have reviewed the required ServiceTitan API scopes.</span>
         </label>
       )}
     </div>

@@ -78,6 +78,7 @@ export const workspaces = pgTable("workspaces", {
   ownerUserId: integer("owner_user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
   onboardingStatus: text("onboarding_status", { enum: ["not_started", "in_progress", "complete"] }).notNull().default("in_progress"),
   onboardingStep: integer("onboarding_step").notNull().default(1),
+  onboardingSequenceVersion: integer("onboarding_sequence_version").notNull().default(1),
   serviceTitanScopesAcknowledged: boolean("service_titan_scopes_acknowledged").notNull().default(false),
   tenantCount: integer("tenant_count").notNull().default(1),
   serviceTitanAppKeyEncrypted: text("service_titan_app_key_encrypted"),

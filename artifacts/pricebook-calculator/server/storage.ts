@@ -43,7 +43,7 @@ export interface IStorage {
   ensureWorkspaceForUser(userId: number, displayName: string): Promise<Workspace>;
   getWorkspace(workspaceId: number): Promise<Workspace | undefined>;
   getWorkspaceForUser(userId: number): Promise<Workspace | undefined>;
-  updateWorkspace(workspaceId: number, updates: Partial<Pick<Workspace, "name" | "onboardingStep" | "tenantCount" | "serviceTitanScopesAcknowledged" | "serviceTitanAppKeyEncrypted" | "externalDataApplicationGuidEncrypted">>): Promise<Workspace>;
+  updateWorkspace(workspaceId: number, updates: Partial<Pick<Workspace, "name" | "onboardingStep" | "onboardingSequenceVersion" | "tenantCount" | "serviceTitanScopesAcknowledged" | "serviceTitanAppKeyEncrypted" | "externalDataApplicationGuidEncrypted">>): Promise<Workspace>;
   getWorkspaceTenantDrafts(workspaceId: number): Promise<WorkspaceTenantDraft[]>;
   saveWorkspaceTenantDraft(workspaceId: number, position: number, values: Partial<WorkspaceTenantDraft>): Promise<WorkspaceTenantDraft>;
   completeWorkspaceOnboarding(workspaceId: number): Promise<{ workspace: Workspace; tenantIds: number[] }>;
@@ -147,6 +147,7 @@ export class DatabaseStorage implements IStorage {
         name: `${displayName.trim() || "My"}'s Workspace`,
         onboardingStatus: "in_progress",
         onboardingStep: 1,
+        onboardingSequenceVersion: 2,
         tenantCount: 1,
       }).returning();
       await tx.insert(workspaceMemberships)
@@ -195,7 +196,7 @@ export class DatabaseStorage implements IStorage {
 
   async updateWorkspace(
     workspaceId: number,
-    updates: Partial<Pick<Workspace, "name" | "onboardingStep" | "tenantCount" | "serviceTitanScopesAcknowledged" | "serviceTitanAppKeyEncrypted" | "externalDataApplicationGuidEncrypted">>,
+    updates: Partial<Pick<Workspace, "name" | "onboardingStep" | "onboardingSequenceVersion" | "tenantCount" | "serviceTitanScopesAcknowledged" | "serviceTitanAppKeyEncrypted" | "externalDataApplicationGuidEncrypted">>,
   ): Promise<Workspace> {
     const [updated] = await db.update(workspaces)
       .set({ ...updates, updatedAt: new Date() })

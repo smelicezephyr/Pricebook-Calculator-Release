@@ -15,6 +15,18 @@ Treat ServiceTitan scope acknowledgement as user confirmation that they reviewed
 
 **How to apply:** Keep the complete requested scopes available to copy, identify restricted Opportunities access, and state the limits of what was actually tested.
 
+API Permissions must precede Application Credentials and Number of Tenants in
+the eight-step wizard. Users configure scopes in ServiceTitan before generating
+the Application Key, not after entering tenant credentials.
+
+**Why:** The user explicitly corrected this ServiceTitan setup dependency and
+asked to preserve saved onboarding data, all eight steps, existing scopes,
+authentication, and workspace ownership.
+
+**How to apply:** Preserve that dependency in navigation, persisted resume state,
+and server-side prerequisite checks. Returning to permissions must never erase
+previously entered credentials or tenant configuration.
+
 Payroll Read scopes are required business permissions; never introduce payroll Write scopes. Use the highest active technician hourly rate separately for each authorized tenant, preserving the existing labor pricing formula.
 
 **Why:** The user explicitly requires payroll compensation as the hourly labor baseline, and considers it sensitive.

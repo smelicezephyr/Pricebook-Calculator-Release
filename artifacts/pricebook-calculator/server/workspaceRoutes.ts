@@ -6,6 +6,7 @@ import { decryptCredential, encryptCredential } from "./credentialEncryption";
 import { ServiceTitanAPI } from "./servicetitan";
 import type { ServiceTitanTenant, WorkspaceTenantDraft } from "@shared/schema";
 import { verifyUsZip } from "./zipValidation";
+import { ONBOARDING_SEQUENCE_VERSION, ONBOARDING_STEPS, maxAccessibleOnboardingStep, resumableOnboardingStep } from "@shared/onboarding";
 
 const MAX_TENANTS_PER_WORKSPACE = 50;
 const TAXJAR_CACHE_TTL_MS = 60 * 60 * 1000;
@@ -75,14 +76,35 @@ function requireIncompleteWorkspace(req: Request, res: Response, next: NextFunct
 }
 
 export function registerWorkspaceRoutes(app: Express) {
+  function requireOnboardingStage(stage: number) {
+    return async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const workspace = await storage.getWorkspace(workspaceId(req));
+        if (!workspace) return res.status(404).json({ message: "Workspace not found." });
+        if (workspace.onboardingStatus === "complete") return next();
+        const drafts = await storage.getWorkspaceTenantDrafts(workspace.id);
+        if (resumableOnboardingStep(workspace, drafts) < stage) {
+          return res.status(400).json({ message: `Complete the required onboarding steps before ${ONBOARDING_STEPS[stage - 1]}. Your saved configuration has not been removed.` });
+        }
+        next();
+      } catch (error) { next(error); }
+    };
+  }
+
   app.get("/api/onboarding", requireWorkspaceOwner, async (req, res, next) => {
     try {
       const id = workspaceId(req);
-      const workspace = await storage.getWorkspace(id);
+      let workspace = await storage.getWorkspace(id);
       if (!workspace) return res.status(404).json({ message: "Workspace not found." });
       const savedDrafts = await storage.getWorkspaceTenantDrafts(id);
+      const resumeStep = workspace.onboardingStatus === "complete" ? 8 : resumableOnboardingStep(workspace, savedDrafts);
+      if (workspace.onboardingSequenceVersion !== ONBOARDING_SEQUENCE_VERSION || workspace.onboardingStep !== resumeStep) {
+        workspace = await storage.updateWorkspace(id, {
+          onboardingStep: resumeStep, onboardingSequenceVersion: ONBOARDING_SEQUENCE_VERSION,
+        });
+      }
       const byPosition = new Map(savedDrafts.map((draft) => [draft.position, draft]));
-      const drafts = Array.from({ length: workspace.tenantCount }, (_, position) => {
+      const drafts = Array.from({ length: Math.max(workspace.tenantCount, ...savedDrafts.map(d => d.position + 1)) }, (_, position) => {
         const saved = byPosition.get(position);
         if (saved) return safeDraft(saved);
         return {
@@ -141,7 +163,22 @@ export function registerWorkspaceRoutes(app: Express) {
         onboardingStep: z.number().int().min(1).max(8).optional(),
         serviceTitanScopesAcknowledged: z.boolean().optional(),
       }).parse(req.body);
-      const workspace = await storage.updateWorkspace(workspaceId(req), input);
+      const current = await storage.getWorkspace(workspaceId(req));
+      if (!current) return res.status(404).json({ message: "Workspace not found." });
+      const drafts = await storage.getWorkspaceTenantDrafts(current.id);
+      const currentStep = resumableOnboardingStep(current, drafts);
+      const proposed = { ...current, ...input };
+      const requestedStep = input.onboardingStep ?? currentStep;
+      const maxStep = maxAccessibleOnboardingStep(proposed, drafts);
+      if (input.tenantCount !== undefined && input.tenantCount !== current.tenantCount && currentStep < 4) {
+        return res.status(400).json({ message: "Review API Permissions and save Application Credentials before selecting the number of tenants." });
+      }
+      if (requestedStep > currentStep + 1 || requestedStep > maxStep) {
+        return res.status(400).json({ message: `Complete ${ONBOARDING_STEPS[Math.min(currentStep, maxStep) - 1]} before continuing. Required permissions, credentials, tenant details, connection tests, and sales tax cannot be skipped.` });
+      }
+      const workspace = await storage.updateWorkspace(workspaceId(req), {
+        ...input, onboardingStep: requestedStep, onboardingSequenceVersion: ONBOARDING_SEQUENCE_VERSION,
+      });
       res.json({
         id: workspace.id,
         name: workspace.name,
@@ -165,7 +202,7 @@ export function registerWorkspaceRoutes(app: Express) {
     });
   });
 
-  app.put(["/api/onboarding/servicetitan", "/api/workspace/servicetitan"], requireWorkspaceOwner, async (req, res, next) => {
+  app.put(["/api/onboarding/servicetitan", "/api/workspace/servicetitan"], requireWorkspaceOwner, requireOnboardingStage(3), async (req, res, next) => {
     try {
       const input = z.object({
         appKey: z.string().trim().max(500).optional(),
@@ -206,7 +243,7 @@ export function registerWorkspaceRoutes(app: Express) {
     }
   });
 
-  app.put("/api/onboarding/tenants/:position", requireWorkspaceOwner, requireIncompleteWorkspace, async (req, res, next) => {
+  app.put("/api/onboarding/tenants/:position", requireWorkspaceOwner, requireIncompleteWorkspace, requireOnboardingStage(5), async (req, res, next) => {
     try {
       const position = Number(req.params.position);
       if (!Number.isInteger(position) || position < 0 || position >= req.workspace!.tenantCount) {
@@ -284,7 +321,7 @@ export function registerWorkspaceRoutes(app: Express) {
     }
   });
 
-  app.post("/api/onboarding/tenants/:position/test-connection", requireWorkspaceOwner, requireIncompleteWorkspace, async (req, res, next) => {
+  app.post("/api/onboarding/tenants/:position/test-connection", requireWorkspaceOwner, requireIncompleteWorkspace, requireOnboardingStage(6), async (req, res, next) => {
     const position = Number(req.params.position);
     if (!Number.isInteger(position) || position < 0 || position >= req.workspace!.tenantCount) {
       return res.status(400).json({ success: false, message: "Invalid tenant position." });
@@ -359,7 +396,7 @@ export function registerWorkspaceRoutes(app: Express) {
     }
   });
 
-  app.post("/api/onboarding/tenants/:position/tax-lookup", requireWorkspaceOwner, requireIncompleteWorkspace, async (req, res, next) => {
+  app.post("/api/onboarding/tenants/:position/tax-lookup", requireWorkspaceOwner, requireIncompleteWorkspace, requireOnboardingStage(7), async (req, res, next) => {
     const position = Number(req.params.position);
     if (!Number.isInteger(position) || position < 0 || position >= req.workspace!.tenantCount) {
       return res.status(400).json({ message: "Invalid tenant position." });
@@ -457,7 +494,7 @@ export function registerWorkspaceRoutes(app: Express) {
     }
   });
 
-  app.post("/api/onboarding/tenants/:position/tax-confirm", requireWorkspaceOwner, requireIncompleteWorkspace, async (req, res, next) => {
+  app.post("/api/onboarding/tenants/:position/tax-confirm", requireWorkspaceOwner, requireIncompleteWorkspace, requireOnboardingStage(7), async (req, res, next) => {
     const position = Number(req.params.position);
     try {
       if (!Number.isInteger(position) || position < 0 || position >= req.workspace!.tenantCount) {
@@ -478,7 +515,7 @@ export function registerWorkspaceRoutes(app: Express) {
     }
   });
 
-  app.post("/api/onboarding/tenants/:position/tax-manual", requireWorkspaceOwner, requireIncompleteWorkspace, async (req, res, next) => {
+  app.post("/api/onboarding/tenants/:position/tax-manual", requireWorkspaceOwner, requireIncompleteWorkspace, requireOnboardingStage(7), async (req, res, next) => {
     const position = Number(req.params.position);
     try {
       if (!Number.isInteger(position) || position < 0 || position >= req.workspace!.tenantCount) {
@@ -506,7 +543,7 @@ export function registerWorkspaceRoutes(app: Express) {
     }
   });
 
-  app.post("/api/onboarding/complete", requireWorkspaceOwner, requireIncompleteWorkspace, async (req, res, next) => {
+  app.post("/api/onboarding/complete", requireWorkspaceOwner, requireIncompleteWorkspace, requireOnboardingStage(8), async (req, res, next) => {
     try {
       const id = workspaceId(req);
       const workspace = await storage.getWorkspace(id);
