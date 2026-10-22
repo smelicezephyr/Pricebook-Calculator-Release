@@ -15,6 +15,7 @@ import {
   getClerkProxyHost,
 } from "./middlewares/clerkProxyMiddleware";
 import { bridgeClerkUser } from "./clerkAuth";
+import { attachWorkspace } from "./workspaceAuth";
 
 const app = express();
 const httpServer = createServer(app);
@@ -69,10 +70,6 @@ app.use((req, res, next) => {
     const duration = Date.now() - start;
     if (path.startsWith("/api")) {
       let logLine = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
-        if (capturedJsonResponse && !path.startsWith("/api/auth")) {
-        logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
-      }
-
       log(logLine);
     }
   });
@@ -144,6 +141,18 @@ app.use((req, res, next) => {
     })),
   );
   app.use("/api", bridgeClerkUser);
+  app.use("/api", attachWorkspace);
+  app.use("/api", (req, res, next) => {
+    const publicApiPaths = new Set(["/version", "/config/smtp-status", "/auth/me"]);
+    if (publicApiPaths.has(req.path) || req.path.startsWith("/__clerk")) return next();
+    if (!req.isAuthenticated()) {
+      return res.status(401).json({ message: "Not authenticated" });
+    }
+    if (!req.workspace) {
+      return res.status(403).json({ message: "Workspace access is unavailable." });
+    }
+    next();
+  });
 
   await registerRoutes(httpServer, app);
 

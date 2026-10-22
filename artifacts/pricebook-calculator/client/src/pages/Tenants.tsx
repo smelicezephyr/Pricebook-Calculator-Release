@@ -10,11 +10,117 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { insertTenantSchema, updateTenantSchema } from "@shared/schema";
-import { Loader2, Plus, Trash2, Edit, Building2, ArrowLeft, Plug, CheckCircle2, XCircle, ChevronUp, ChevronDown, ChevronsUp, ChevronsDown, MapPin } from "lucide-react";
+
+const createTenantFormSchema = insertTenantSchema.and(
+  z.object({
+    name: z.string().trim().min(1, "Display name is required"),
+    tenantId: z.string().trim().min(1, "Tenant ID is required"),
+    clientId: z.string().trim().min(1, "Client ID is required"),
+    clientSecret: z.string().trim().min(1, "Client secret is required"),
+    zipCode: z.string().trim().regex(/^\d{5}$/, "Enter a 5-digit ZIP code"),
+  }),
+);
+
+const editTenantFormSchema = updateTenantSchema.and(
+  z.object({
+    zipCode: z.union([z.literal(""), z.string().trim().regex(/^\d{5}$/, "Enter a 5-digit ZIP code")]).optional(),
+  }),
+);
+
+interface SharedCredentialStatus {
+  hasServiceTitanAppKey: boolean;
+  hasExternalDataApplicationGuid: boolean;
+}
+
+function SharedCredentialsCard() {
+  const { data: status, isLoading, isError, refetch } = useQuery<SharedCredentialStatus>({ queryKey: ["/api/workspace/servicetitan"] });
+  const [appKeyInput, setAppKeyInput] = useState("");
+  const [guidInput, setGuidInput] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const save = async () => {
+    const appKey = appKeyInput.trim();
+    const externalDataApplicationGuid = guidInput.trim();
+    if (!appKey && !externalDataApplicationGuid) {
+      setMessage({ ok: false, text: "Enter a new application key or External Data Application GUID to replace the saved value." });
+      return;
+    }
+    setSaving(true);
+    setMessage(null);
+    try {
+      const response = await apiRequest("PUT", "/api/workspace/servicetitan", {
+        ...(appKey ? { appKey } : {}),
+        ...(externalDataApplicationGuid ? { externalDataApplicationGuid } : {}),
+      });
+      const result: SharedCredentialStatus = await response.json();
+      queryClient.setQueryData(["/api/workspace/servicetitan"], result);
+      setMessage({ ok: true, text: "Shared credentials updated. Saved values are encrypted and never shown." });
+    } catch (err: any) {
+      setMessage({ ok: false, text: err?.message || "Unable to update shared credentials." });
+    } finally {
+      setAppKeyInput("");
+      setGuidInput("");
+      setSaving(false);
+    }
+  };
+
+  const savedLabel = (saved?: boolean) => (saved ? "Saved securely" : "Not set");
+
+  return (
+    <Card data-testid="card-shared-credentials">
+      <CardHeader className="py-4">
+        <CardTitle className="text-lg flex items-center gap-2"><KeyRound size={18} />Shared application credentials</CardTitle>
+        <p className="text-sm text-muted-foreground">Used by every tenant in this workspace. Leave a field blank to keep the saved value.</p>
+      </CardHeader>
+      <CardContent className="pt-0 space-y-4">
+        {isLoading ? (
+          <div className="h-10 rounded-md bg-muted animate-pulse" />
+        ) : isError ? (
+          <div className="flex items-center justify-between gap-2 p-3 rounded-md text-sm bg-destructive/10 text-destructive">
+            <span>Unable to load shared credential status.</span>
+            <Button variant="outline" size="sm" onClick={() => refetch()} data-testid="button-retry-shared-credentials">Retry</Button>
+          </div>
+        ) : (
+          <div className="grid gap-4 md:grid-cols-2">
+            <div className="space-y-1.5">
+              <label className="text-sm font-medium flex items-center justify-between" htmlFor="shared-app-key">
+                Application key
+                <span className="text-xs text-muted-foreground" data-testid="status-app-key">{savedLabel(status?.hasServiceTitanAppKey)}</span>
+              </label>
+              <Input id="shared-app-key" type="password" autoComplete="off" value={appKeyInput} onChange={(e) => setAppKeyInput(e.target.value)} placeholder={status?.hasServiceTitanAppKey ? "Enter a new value to replace" : "ServiceTitan App Key"} data-testid="input-shared-app-key" />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-sm font-medium flex items-center justify-between" htmlFor="shared-guid">
+                External Data Application GUID
+                <span className="text-xs text-muted-foreground" data-testid="status-external-guid">{savedLabel(status?.hasExternalDataApplicationGuid)}</span>
+              </label>
+              <Input id="shared-guid" type="password" autoComplete="off" value={guidInput} onChange={(e) => setGuidInput(e.target.value)} placeholder={status?.hasExternalDataApplicationGuid ? "Enter a new value to replace" : "External Data GUID"} data-testid="input-shared-external-guid" />
+            </div>
+          </div>
+        )}
+        {message && (
+          <div className={`flex items-start gap-2 p-3 rounded-md text-sm ${message.ok ? "bg-emerald-500/10 text-emerald-700" : "bg-destructive/10 text-destructive"}`} data-testid="text-shared-credentials-result">
+            {message.ok ? <CheckCircle2 size={16} className="mt-0.5 flex-shrink-0" /> : <XCircle size={16} className="mt-0.5 flex-shrink-0" />}
+            <p>{message.text}</p>
+          </div>
+        )}
+        <div className="flex justify-end">
+          <Button onClick={save} disabled={saving || isLoading || isError} className="gap-2" data-testid="button-save-shared-credentials">
+            {saving && <Loader2 className="h-4 w-4 animate-spin" />}
+            Update credentials
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+import { Loader2, Plus, Trash2, Edit, Building2, ArrowLeft, Plug, CheckCircle2, XCircle, ChevronUp, ChevronDown, ChevronsUp, ChevronsDown, MapPin, KeyRound } from "lucide-react";
 import { useLocation } from "wouter";
 import { z } from "zod";
 import type { Tenant, Location } from "@shared/schema";
-import { apiRequest } from "@/lib/queryClient";
+import { ServiceTitanPermissionsGuide } from "@/components/ServiceTitanPermissions";
+import { apiRequest, queryClient } from "@/lib/queryClient";
 
 type CreateTenantFormValues = z.infer<typeof insertTenantSchema>;
 type UpdateTenantFormValues = z.infer<typeof updateTenantSchema>;
@@ -63,7 +169,7 @@ export default function Tenants() {
   const [testResults, setTestResults] = useState<Record<number, TestResult>>({});
 
   // Use different schema for create vs edit
-  const formSchema = editingTenant ? updateTenantSchema : insertTenantSchema;
+  const formSchema = editingTenant ? editTenantFormSchema : createTenantFormSchema;
 
   const form = useForm<CreateTenantFormValues | UpdateTenantFormValues>({
     resolver: zodResolver(formSchema),
@@ -73,8 +179,9 @@ export default function Tenants() {
       clientId: "",
       clientSecret: "",
       appKey: "",
+      zipCode: "",
       isActive: true,
-    },
+    } as any,
   });
 
   const openCreate = () => {
@@ -85,6 +192,7 @@ export default function Tenants() {
       clientId: "",
       clientSecret: "",
       appKey: "",
+      zipCode: "",
       locationId: null,
       isActive: true,
       afterHoursMultiplier: 1.5,
@@ -94,43 +202,17 @@ export default function Tenants() {
 
   const openEdit = async (tenant: Tenant) => {
     setEditingTenant(tenant);
-    try {
-      const response = await fetch(`/api/tenants/${tenant.id}/full`);
-      if (response.ok) {
-        const fullTenant = await response.json();
-        form.reset({
-          name: fullTenant.name,
-          tenantId: fullTenant.tenantId,
-          clientId: fullTenant.clientId,
-          clientSecret: fullTenant.clientSecret,
-          appKey: fullTenant.appKey,
-          locationId: fullTenant.locationId ?? null,
-          isActive: fullTenant.isActive,
-          afterHoursMultiplier: fullTenant.afterHoursMultiplier ?? 1.5,
-        } as any);
-      } else {
-        form.reset({
-          name: tenant.name,
-          tenantId: tenant.tenantId,
-          clientId: "",
-          clientSecret: "",
-          appKey: "",
-          locationId: tenant.locationId ?? null,
-          isActive: tenant.isActive,
-          afterHoursMultiplier: (tenant as any).afterHoursMultiplier ?? 1.5,
-        } as any);
-      }
-    } catch {
-      form.reset({
-        name: tenant.name,
-        tenantId: tenant.tenantId,
-        clientId: "",
-        clientSecret: "",
-        appKey: "",
-        locationId: tenant.locationId ?? null,
-        isActive: tenant.isActive,
-      });
-    }
+    form.reset({
+      name: tenant.name,
+      tenantId: tenant.tenantId,
+      clientId: "",
+      clientSecret: "",
+      appKey: "",
+      zipCode: (tenant as any).zipCode ?? "",
+      locationId: tenant.locationId ?? null,
+      isActive: tenant.isActive,
+      afterHoursMultiplier: (tenant as any).afterHoursMultiplier ?? 1.5,
+    } as any);
     setIsOpen(true);
   };
 
@@ -157,7 +239,12 @@ export default function Tenants() {
 
   const onSubmit = (data: CreateTenantFormValues | UpdateTenantFormValues) => {
     if (editingTenant) {
-      updateTenant({ id: editingTenant.id, data: data as UpdateTenantFormValues });
+      const changes: Record<string, unknown> = { ...data };
+      delete changes.appKey;
+      if (!changes.clientId) delete changes.clientId;
+      if (!changes.clientSecret) delete changes.clientSecret;
+      if (!changes.zipCode) delete changes.zipCode;
+      updateTenant({ id: editingTenant.id, data: changes as UpdateTenantFormValues });
     } else {
       createTenant(data as CreateTenantFormValues);
     }
@@ -176,7 +263,7 @@ export default function Tenants() {
     <div className="max-w-4xl mx-auto space-y-6 animate-in fade-in duration-500 pb-20">
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h1 className="text-3xl font-display font-bold text-foreground">ServiceTitan Tenants</h1>
+          <h1 className="text-3xl font-display font-bold text-foreground">ServiceTitan Connections</h1>
           <p className="text-muted-foreground mt-1">Manage your ServiceTitan API connections.</p>
         </div>
         <div className="flex gap-2">
@@ -194,6 +281,16 @@ export default function Tenants() {
           </Button>
         </div>
       </div>
+
+      <SharedCredentialsCard />
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-lg">Required API Permissions</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <ServiceTitanPermissionsGuide />
+        </CardContent>
+      </Card>
 
       {tenants.length === 0 ? (
         <Card className="border-dashed">
@@ -292,7 +389,7 @@ export default function Tenants() {
                 </div>
               </CardHeader>
               <CardContent className="pt-0 pb-4 space-y-3">
-                <div className="grid grid-cols-2 md:grid-cols-5 gap-4 text-sm">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
                   <div>
                     <p className="text-muted-foreground text-xs font-medium mb-1">Tenant ID</p>
                     <p className="font-mono">{tenant.tenantId}</p>
@@ -303,11 +400,7 @@ export default function Tenants() {
                   </div>
                   <div>
                     <p className="text-muted-foreground text-xs font-medium mb-1">Client Secret</p>
-                    <p className="font-mono">{tenant.clientSecret}</p>
-                  </div>
-                  <div>
-                    <p className="text-muted-foreground text-xs font-medium mb-1">App Key</p>
-                    <p className="font-mono truncate">{tenant.appKey}</p>
+                    <p className="font-mono text-muted-foreground">Saved securely</p>
                   </div>
                   <div>
                     <p className="text-muted-foreground text-xs font-medium mb-1">Location</p>
@@ -377,7 +470,7 @@ export default function Tenants() {
               />
               {editingTenant && (
                 <p className="text-sm text-muted-foreground bg-muted p-3 rounded-md">
-                  Credentials are pre-filled with existing values. Leave unchanged to keep current credentials, or update any field as needed.
+                  Saved credentials are never shown here. Leave Client ID and Client Secret blank to keep the saved values, or enter new values to replace them. The shared application key is managed at the workspace level.
                 </p>
               )}
               <FormField
@@ -408,12 +501,12 @@ export default function Tenants() {
               />
               <FormField
                 control={form.control}
-                name="appKey"
+                name={"zipCode" as any}
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>Application Key {editingTenant && <span className="text-muted-foreground font-normal">(optional)</span>}</FormLabel>
+                    <FormLabel>Business ZIP Code {editingTenant && <span className="text-muted-foreground font-normal">(optional)</span>}</FormLabel>
                     <FormControl>
-                      <Input {...field} placeholder={editingTenant ? "Leave blank to keep existing" : "ServiceTitan App Key"} data-testid="input-app-key" />
+                      <Input {...field} value={field.value ?? ""} inputMode="numeric" maxLength={5} placeholder={editingTenant ? "Leave blank to keep existing" : "5-digit ZIP code"} data-testid="input-tenant-zip" />
                     </FormControl>
                     <FormMessage />
                   </FormItem>

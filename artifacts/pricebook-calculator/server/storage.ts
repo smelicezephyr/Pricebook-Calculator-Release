@@ -7,6 +7,10 @@ import {
   pushHistory,
   users,
   userTenantAccess,
+  workspaces,
+  workspaceMemberships,
+  workspaceTenantDrafts,
+  tenantLaborRates,
   loginEvents,
   type Settings,
   type InsertSettings,
@@ -20,8 +24,12 @@ import {
   type InsertPushHistory,
   type User,
   type InsertUser,
+  type Workspace,
+  type WorkspaceTenantDraft,
+  type ServiceTitanTenant,
 } from "@shared/schema";
-import { eq, desc, asc, and, inArray, isNull, sql } from "drizzle-orm";
+import { eq, desc, asc, and, inArray, sql } from "drizzle-orm";
+import { decryptCredential } from "./credentialEncryption";
 
 export class AccountLinkRequiredError extends Error {
   constructor() {
@@ -31,30 +39,43 @@ export class AccountLinkRequiredError extends Error {
 }
 
 export interface IStorage {
-  getSettings(userId: number): Promise<Settings>;
-  updateSettings(userId: number, settings: InsertSettings): Promise<Settings>;
+  ensureWorkspaceForUser(userId: number, displayName: string): Promise<Workspace>;
+  getWorkspace(workspaceId: number): Promise<Workspace | undefined>;
+  getWorkspaceForUser(userId: number): Promise<Workspace | undefined>;
+  updateWorkspace(workspaceId: number, updates: Partial<Pick<Workspace, "name" | "onboardingStep" | "tenantCount" | "serviceTitanScopesAcknowledged" | "serviceTitanAppKeyEncrypted" | "externalDataApplicationGuidEncrypted">>): Promise<Workspace>;
+  getWorkspaceTenantDrafts(workspaceId: number): Promise<WorkspaceTenantDraft[]>;
+  saveWorkspaceTenantDraft(workspaceId: number, position: number, values: Partial<WorkspaceTenantDraft>): Promise<WorkspaceTenantDraft>;
+  completeWorkspaceOnboarding(workspaceId: number): Promise<{ workspace: Workspace; tenantIds: number[] }>;
+  getTenantIdsByWorkspace(workspaceId: number): Promise<number[]>;
+  getWorkspaceUserIds(workspaceId: number): Promise<number[]>;
+  getTenantWithCredentials(tenantId: number, workspaceId?: number): Promise<ServiceTitanTenant | undefined>;
+  getTenantLaborRate(workspaceId: number, tenantId: number): Promise<{ rate: string; updatedAt: Date } | undefined>;
+  saveTenantLaborRate(workspaceId: number, tenantId: number, rate: number): Promise<void>;
+
+  getSettings(workspaceId: number): Promise<Settings>;
+  updateSettings(workspaceId: number, settings: InsertSettings): Promise<Settings>;
   
-  createQuote(quote: InsertQuote, userId: number): Promise<Quote>;
-  getQuotes(userId: number, isAdmin: boolean): Promise<(Quote & { userName: string | null })[]>;
-  deleteQuote(id: number, userId: number, isAdmin: boolean): Promise<{ ok: boolean; forbidden?: boolean }>;
-  clearUserQuotes(userId: number): Promise<void>;
+  createQuote(quote: InsertQuote, userId: number, workspaceId: number): Promise<Quote>;
+  getQuotes(workspaceId: number): Promise<(Quote & { userName: string | null })[]>;
+  deleteQuote(id: number, workspaceId: number): Promise<{ ok: boolean; forbidden?: boolean }>;
+  clearWorkspaceQuotes(workspaceId: number): Promise<void>;
   clearAllQuotes(): Promise<void>;
   
-  getLocations(): Promise<Location[]>;
+  getLocations(workspaceId: number): Promise<Location[]>;
   getLocation(id: number): Promise<Location | undefined>;
   createLocation(location: InsertLocation): Promise<Location>;
   updateLocation(id: number, location: Partial<InsertLocation>): Promise<Location>;
   deleteLocation(id: number): Promise<void>;
   
-  getTenants(): Promise<Tenant[]>;
+  getTenants(workspaceId?: number): Promise<Tenant[]>;
   getTenant(id: number): Promise<Tenant | undefined>;
-  createTenant(tenant: InsertTenant): Promise<Tenant>;
+  createTenant(tenant: InsertTenant & { workspaceId: number; clientSecretEncrypted?: string; zipCode?: string | null }): Promise<Tenant>;
   updateTenant(id: number, tenant: Partial<InsertTenant>): Promise<Tenant>;
   deleteTenant(id: number): Promise<void>;
   reorderTenants(orderedIds: number[]): Promise<void>;
   
   // Push History
-  getPushHistory(tenantId?: number): Promise<PushHistory[]>;
+  getPushHistory(tenantId?: number, workspaceId?: number): Promise<PushHistory[]>;
   getPushHistoryItem(id: number): Promise<PushHistory | undefined>;
   createPushHistory(item: InsertPushHistory): Promise<PushHistory>;
   updatePushHistory(id: number, updates: Partial<PushHistory>): Promise<PushHistory>;
@@ -95,74 +116,341 @@ export interface IStorage {
 }
 
 export class DatabaseStorage implements IStorage {
-  async getSettings(userId: number): Promise<Settings> {
-    const [userRow] = await db.select().from(settings)
-      .where(eq(settings.userId, userId));
-    if (userRow) return userRow;
+  async ensureWorkspaceForUser(userId: number, displayName: string): Promise<Workspace> {
+    return db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(91741, ${userId})`);
+      const [ownedWorkspace] = await tx.select().from(workspaces)
+        .where(eq(workspaces.ownerUserId, userId))
+        .limit(1);
 
-    const [globalRow] = await db.select().from(settings)
-      .where(isNull(settings.userId));
-    if (globalRow) return globalRow;
+      if (ownedWorkspace) {
+        await tx.insert(workspaceMemberships)
+          .values({ workspaceId: ownedWorkspace.id, userId, role: "owner" })
+          .onConflictDoNothing();
+        await this.ensureWorkspaceSettings(tx, ownedWorkspace.id, userId);
+        return ownedWorkspace;
+      }
 
-    const [created] = await db.insert(settings).values({}).returning();
-    return created;
+      const [membership] = await tx.select({ workspace: workspaces })
+        .from(workspaceMemberships)
+        .innerJoin(workspaces, eq(workspaceMemberships.workspaceId, workspaces.id))
+        .where(eq(workspaceMemberships.userId, userId))
+        .limit(1);
+      if (membership?.workspace) {
+        await this.ensureWorkspaceSettings(tx, membership.workspace.id, userId);
+        return membership.workspace;
+      }
+
+      const [created] = await tx.insert(workspaces).values({
+        ownerUserId: userId,
+        name: `${displayName.trim() || "My"}'s Workspace`,
+        onboardingStatus: "in_progress",
+        onboardingStep: 1,
+        tenantCount: 1,
+      }).returning();
+      await tx.insert(workspaceMemberships)
+        .values({ workspaceId: created.id, userId, role: "owner" })
+        .onConflictDoNothing();
+      await this.ensureWorkspaceSettings(tx, created.id, userId);
+      return created;
+    });
   }
 
-  async updateSettings(userId: number, newSettings: InsertSettings): Promise<Settings> {
-    const [userRow] = await db.select().from(settings)
-      .where(eq(settings.userId, userId));
+  private async ensureWorkspaceSettings(tx: any, workspaceId: number, userId: number): Promise<void> {
+    const [existing] = await tx.select().from(settings)
+      .where(eq(settings.workspaceId, workspaceId))
+      .limit(1);
+    if (existing) return;
 
-    if (userRow) {
-      const [updated] = await db.update(settings)
-        .set({ ...newSettings, userId })
-        .where(eq(settings.id, userRow.id))
+    const [userSettings] = await tx.select().from(settings)
+      .where(eq(settings.userId, userId))
+      .limit(1);
+    if (userSettings) {
+      await tx.update(settings)
+        .set({ workspaceId })
+        .where(eq(settings.id, userSettings.id));
+    } else {
+      await tx.insert(settings).values({ workspaceId, userId });
+    }
+  }
+
+  async getWorkspace(workspaceId: number): Promise<Workspace | undefined> {
+    const [workspace] = await db.select().from(workspaces).where(eq(workspaces.id, workspaceId));
+    return workspace;
+  }
+
+  async getWorkspaceForUser(userId: number): Promise<Workspace | undefined> {
+    const [owned] = await db.select().from(workspaces)
+      .where(eq(workspaces.ownerUserId, userId))
+      .limit(1);
+    if (owned) return owned;
+    const [member] = await db.select({ workspace: workspaces })
+      .from(workspaceMemberships)
+      .innerJoin(workspaces, eq(workspaceMemberships.workspaceId, workspaces.id))
+      .where(eq(workspaceMemberships.userId, userId))
+      .limit(1);
+    return member?.workspace;
+  }
+
+  async updateWorkspace(
+    workspaceId: number,
+    updates: Partial<Pick<Workspace, "name" | "onboardingStep" | "tenantCount" | "serviceTitanScopesAcknowledged" | "serviceTitanAppKeyEncrypted" | "externalDataApplicationGuidEncrypted">>,
+  ): Promise<Workspace> {
+    const [updated] = await db.update(workspaces)
+      .set({ ...updates, updatedAt: new Date() })
+      .where(eq(workspaces.id, workspaceId))
+      .returning();
+    return updated;
+  }
+
+  async getWorkspaceTenantDrafts(workspaceId: number): Promise<WorkspaceTenantDraft[]> {
+    return db.select().from(workspaceTenantDrafts)
+      .where(eq(workspaceTenantDrafts.workspaceId, workspaceId))
+      .orderBy(asc(workspaceTenantDrafts.position));
+  }
+
+  async saveWorkspaceTenantDraft(
+    workspaceId: number,
+    position: number,
+    values: Partial<WorkspaceTenantDraft>,
+  ): Promise<WorkspaceTenantDraft> {
+    const {
+      id: _id,
+      workspaceId: _workspaceId,
+      position: _position,
+      createdAt: _createdAt,
+      updatedAt: _updatedAt,
+      ...safeValues
+    } = values;
+    const [existing] = await db.select().from(workspaceTenantDrafts)
+      .where(and(
+        eq(workspaceTenantDrafts.workspaceId, workspaceId),
+        eq(workspaceTenantDrafts.position, position),
+      ))
+      .limit(1);
+
+    if (existing) {
+      const [updated] = await db.update(workspaceTenantDrafts)
+        .set({ ...safeValues, updatedAt: new Date() })
+        .where(eq(workspaceTenantDrafts.id, existing.id))
         .returning();
       return updated;
     }
 
-    const [created] = await db.insert(settings)
-      .values({ ...newSettings, userId })
+    const [created] = await db.insert(workspaceTenantDrafts)
+      .values({ ...safeValues, workspaceId, position })
       .returning();
     return created;
   }
 
-  async createQuote(quote: InsertQuote, userId: number): Promise<Quote> {
-    const [created] = await db.insert(quotes).values({ ...quote, userId }).returning();
+  async completeWorkspaceOnboarding(workspaceId: number): Promise<{ workspace: Workspace; tenantIds: number[] }> {
+    return db.transaction(async (tx) => {
+      const [workspace] = await tx.select().from(workspaces)
+        .where(eq(workspaces.id, workspaceId))
+        .limit(1).for("update");
+      if (!workspace) throw new Error("Workspace not found.");
+
+      const existingTenants = await tx.select({ id: tenants.id }).from(tenants)
+        .where(eq(tenants.workspaceId, workspaceId));
+      if (workspace.onboardingStatus === "complete") {
+        return { workspace, tenantIds: existingTenants.map((tenant) => tenant.id) };
+      }
+
+      const drafts = await tx.select().from(workspaceTenantDrafts)
+        .where(eq(workspaceTenantDrafts.workspaceId, workspaceId))
+        .orderBy(asc(workspaceTenantDrafts.position));
+      const selectedDrafts = drafts.filter((draft) => draft.position < workspace.tenantCount);
+      if (selectedDrafts.length !== workspace.tenantCount) {
+        throw new Error("Finish setting up each ServiceTitan tenant before completing onboarding.");
+      }
+
+      const tenantIds: number[] = [];
+      for (const draft of selectedDrafts) {
+        if (!draft.name.trim() || !draft.tenantId.trim() || !draft.clientId.trim() || !draft.clientSecretEncrypted) {
+          throw new Error("Each tenant needs a name, tenant ID, client ID, and client secret.");
+        }
+        const [created] = await tx.insert(tenants).values({
+          workspaceId,
+          name: draft.name.trim(),
+          tenantId: draft.tenantId.trim(),
+          clientId: draft.clientId.trim(),
+          clientSecret: "",
+          clientSecretEncrypted: draft.clientSecretEncrypted,
+          appKey: "",
+          zipCode: draft.zipCode || null,
+          taxJurisdiction: draft.taxJurisdiction,
+          taxCity: draft.taxCity,
+          taxState: draft.taxState,
+          taxCounty: draft.taxCounty,
+          taxStateRate: draft.taxStateRate,
+          taxCountyRate: draft.taxCountyRate,
+          taxCityRate: draft.taxCityRate,
+          taxDistrictRate: draft.taxDistrictRate,
+          combinedTaxRate: draft.combinedTaxRate,
+          taxRateSource: draft.taxRateSource,
+          taxStatus: draft.taxStatus,
+          taxRetrievedAt: draft.taxRetrievedAt,
+          taxEffectiveDate: draft.taxEffectiveDate,
+          taxManualOverride: draft.taxManualOverride,
+          taxLastVerifiedAt: draft.taxLastVerifiedAt,
+          isActive: true,
+          sortOrder: draft.position,
+        }).returning({ id: tenants.id });
+        tenantIds.push(created.id);
+        await tx.insert(userTenantAccess).values({
+          userId: workspace.ownerUserId,
+          tenantId: created.id,
+        }).onConflictDoNothing();
+      }
+
+      await tx.update(settings)
+        .set({ defaultTenantId: tenantIds[0] ?? null })
+        .where(eq(settings.workspaceId, workspaceId));
+      await tx.delete(workspaceTenantDrafts)
+        .where(eq(workspaceTenantDrafts.workspaceId, workspaceId));
+      const [completed] = await tx.update(workspaces)
+        .set({ onboardingStatus: "complete", onboardingStep: 8, updatedAt: new Date() })
+        .where(eq(workspaces.id, workspaceId))
+        .returning();
+      return { workspace: completed, tenantIds };
+    });
+  }
+
+  async getTenantIdsByWorkspace(workspaceId: number): Promise<number[]> {
+    const rows = await db.select({ id: tenants.id }).from(tenants)
+      .where(eq(tenants.workspaceId, workspaceId))
+      .orderBy(asc(tenants.sortOrder), asc(tenants.id));
+    return rows.map((row) => row.id);
+  }
+
+  async getWorkspaceUserIds(workspaceId: number): Promise<number[]> {
+    const members = await db.select({ id: workspaceMemberships.userId }).from(workspaceMemberships)
+      .where(eq(workspaceMemberships.workspaceId, workspaceId));
+    return members.map((member) => member.id);
+  }
+
+  async getTenantWithCredentials(tenantId: number, workspaceId?: number): Promise<ServiceTitanTenant | undefined> {
+    const tenant = await this.getTenant(tenantId);
+    if (!tenant || !tenant.workspaceId || (workspaceId !== undefined && tenant.workspaceId !== workspaceId)) {
+      return undefined;
+    }
+    const workspace = await this.getWorkspace(tenant.workspaceId);
+    if (!workspace) return undefined;
+    const clientSecret = decryptCredential(tenant.clientSecretEncrypted);
+    const appKey = decryptCredential(workspace.serviceTitanAppKeyEncrypted);
+    if (!tenant.clientId || !clientSecret || !appKey) {
+      throw new Error("ServiceTitan credentials are incomplete. Re-enter them in workspace settings.");
+    }
+    return { ...tenant, clientSecret, appKey };
+  }
+
+  async getTenantLaborRate(workspaceId: number, tenantId: number): Promise<{ rate: string; updatedAt: Date } | undefined> {
+    const [row] = await db.select({
+      rate: tenantLaborRates.highestTechRate,
+      updatedAt: tenantLaborRates.updatedAt,
+    }).from(tenantLaborRates)
+      .where(and(
+        eq(tenantLaborRates.workspaceId, workspaceId),
+        eq(tenantLaborRates.tenantId, tenantId),
+      ))
+      .limit(1);
+    return row;
+  }
+
+  async saveTenantLaborRate(workspaceId: number, tenantId: number, rate: number): Promise<void> {
+    const [tenant] = await db.select({ id: tenants.id }).from(tenants)
+      .where(and(
+        eq(tenants.id, tenantId),
+        eq(tenants.workspaceId, workspaceId),
+      ))
+      .limit(1);
+    if (!tenant) throw new Error("Tenant not found in this workspace.");
+
+    await db.insert(tenantLaborRates)
+      .values({
+        workspaceId,
+        tenantId,
+        highestTechRate: String(rate),
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: [tenantLaborRates.workspaceId, tenantLaborRates.tenantId],
+        set: { highestTechRate: String(rate), updatedAt: new Date() },
+      });
+  }
+
+  async getSettings(workspaceId: number): Promise<Settings> {
+    const [workspaceSettings] = await db.select().from(settings)
+      .where(eq(settings.workspaceId, workspaceId))
+      .limit(1);
+    if (workspaceSettings) return workspaceSettings;
+    const [workspace] = await db.select({ ownerUserId: workspaces.ownerUserId })
+      .from(workspaces)
+      .where(eq(workspaces.id, workspaceId))
+      .limit(1);
+    if (!workspace) throw new Error("Workspace not found.");
+    const [created] = await db.insert(settings)
+      .values({ workspaceId, userId: workspace.ownerUserId })
+      .returning();
     return created;
   }
 
-  async getQuotes(userId: number, isAdmin: boolean): Promise<(Quote & { userName: string | null })[]> {
-    const query = db.select({
+  async updateSettings(workspaceId: number, newSettings: InsertSettings): Promise<Settings> {
+    const current = await this.getSettings(workspaceId);
+    const [updated] = await db.update(settings)
+      .set({ ...newSettings, workspaceId })
+      .where(eq(settings.id, current.id))
+      .returning();
+    return updated;
+  }
+
+  async createQuote(quote: InsertQuote, userId: number, workspaceId: number): Promise<Quote> {
+    const currentSettings = await this.getSettings(workspaceId);
+    const tenant = quote.tenantId ? await this.getTenant(quote.tenantId) : undefined;
+    const taxAssumptions = JSON.stringify({
+      calculatorSalesTaxPercent: quote.taxRateUsedPercent ?? currentSettings.salesTaxPercent,
+      rateSource: quote.taxRateUsedPercent == null ? "settings_default_legacy_client" : "calculation_input",
+      method: "existing_calculator_settings",
+      tenantReferenceOnly: true,
+      tenantZip: tenant?.zipCode ?? null,
+      tenantReferenceRate: tenant?.combinedTaxRate ?? null,
+      tenantReferenceSource: tenant?.taxRateSource ?? null,
+      tenantReferenceStatus: tenant?.taxStatus ?? "pending",
+      note: "Tenant tax reference does not change existing calculator taxability or formulas.",
+    });
+    const [created] = await db.insert(quotes).values({ ...quote, userId, workspaceId, taxAssumptions }).returning();
+    return created;
+  }
+
+  async getQuotes(workspaceId: number): Promise<(Quote & { userName: string | null })[]> {
+    const rows = await db.select({
       quote: quotes,
       userName: users.name,
     }).from(quotes)
-      .leftJoin(users, eq(quotes.userId, users.id));
-
-    const rows = isAdmin
-      ? await query.orderBy(desc(quotes.createdAt))
-      : await query.where(eq(quotes.userId, userId)).orderBy(desc(quotes.createdAt));
-
+      .leftJoin(users, eq(quotes.userId, users.id))
+      .where(eq(quotes.workspaceId, workspaceId))
+      .orderBy(desc(quotes.createdAt));
     return rows.map(({ quote, userName }) => ({ ...quote, userName: userName ?? null }));
   }
 
-  async deleteQuote(id: number, userId: number, isAdmin: boolean): Promise<{ ok: boolean; forbidden?: boolean }> {
+  async deleteQuote(id: number, workspaceId: number): Promise<{ ok: boolean; forbidden?: boolean }> {
     const [item] = await db.select().from(quotes).where(eq(quotes.id, id));
     if (!item) return { ok: false };
-    if (!isAdmin && item.userId !== userId) return { ok: false, forbidden: true };
-    await db.delete(quotes).where(eq(quotes.id, id));
+    if (item.workspaceId !== workspaceId) return { ok: false, forbidden: true };
+    await db.delete(quotes).where(and(eq(quotes.id, id), eq(quotes.workspaceId, workspaceId)));
     return { ok: true };
   }
 
-  async clearUserQuotes(userId: number): Promise<void> {
-    await db.delete(quotes).where(eq(quotes.userId, userId));
+  async clearWorkspaceQuotes(workspaceId: number): Promise<void> {
+    await db.delete(quotes).where(eq(quotes.workspaceId, workspaceId));
   }
 
   async clearAllQuotes(): Promise<void> {
     await db.delete(quotes);
   }
 
-  async getLocations(): Promise<Location[]> {
-    return await db.select().from(locations).orderBy(asc(locations.name));
+  async getLocations(workspaceId: number): Promise<Location[]> {
+    return await db.select().from(locations).where(eq(locations.workspaceId, workspaceId)).orderBy(asc(locations.name));
   }
 
   async getLocation(id: number): Promise<Location | undefined> {
@@ -189,7 +477,12 @@ export class DatabaseStorage implements IStorage {
     await db.delete(locations).where(eq(locations.id, id));
   }
 
-  async getTenants(): Promise<Tenant[]> {
+  async getTenants(workspaceId?: number): Promise<Tenant[]> {
+    if (workspaceId !== undefined) {
+      return await db.select().from(tenants)
+        .where(eq(tenants.workspaceId, workspaceId))
+        .orderBy(asc(tenants.sortOrder), asc(tenants.id));
+    }
     return await db.select().from(tenants).orderBy(asc(tenants.sortOrder), asc(tenants.id));
   }
 
@@ -198,9 +491,16 @@ export class DatabaseStorage implements IStorage {
     return tenant;
   }
 
-  async createTenant(tenant: InsertTenant): Promise<Tenant> {
-    const [created] = await db.insert(tenants).values(tenant).returning();
-    return created;
+  async createTenant(tenant: InsertTenant & { workspaceId: number; clientSecretEncrypted?: string; zipCode?: string | null }): Promise<Tenant> {
+    return db.transaction(async (tx) => {
+      const [workspace] = await tx.select().from(workspaces).where(eq(workspaces.id, tenant.workspaceId));
+      if (!workspace) throw new Error("Workspace not found.");
+      const [created] = await tx.insert(tenants).values(tenant).returning();
+      await tx.insert(userTenantAccess).values({
+        userId: workspace.ownerUserId, tenantId: created.id,
+      }).onConflictDoNothing();
+      return created;
+    });
   }
 
   async updateTenant(id: number, tenant: Partial<InsertTenant>): Promise<Tenant> {
@@ -225,13 +525,14 @@ export class DatabaseStorage implements IStorage {
     }
   }
 
-  async getPushHistory(tenantId?: number): Promise<PushHistory[]> {
-    if (tenantId !== undefined) {
-      return await db.select().from(pushHistory)
-        .where(eq(pushHistory.tenantId, tenantId))
-        .orderBy(desc(pushHistory.createdAt));
-    }
-    return await db.select().from(pushHistory).orderBy(desc(pushHistory.createdAt));
+  async getPushHistory(tenantId?: number, workspaceId?: number): Promise<PushHistory[]> {
+    const filters = [];
+    if (tenantId !== undefined) filters.push(eq(pushHistory.tenantId, tenantId));
+    if (workspaceId !== undefined) filters.push(eq(pushHistory.workspaceId, workspaceId));
+    const query = db.select().from(pushHistory);
+    return filters.length
+      ? await query.where(and(...filters)).orderBy(desc(pushHistory.createdAt))
+      : await query.orderBy(desc(pushHistory.createdAt));
   }
 
   async getPushHistoryItem(id: number): Promise<PushHistory | undefined> {
@@ -240,7 +541,13 @@ export class DatabaseStorage implements IStorage {
   }
 
   async createPushHistory(item: InsertPushHistory): Promise<PushHistory> {
-    const [created] = await db.insert(pushHistory).values(item).returning();
+    const [tenant] = await db.select({ workspaceId: tenants.workspaceId })
+      .from(tenants)
+      .where(eq(tenants.id, item.tenantId))
+      .limit(1);
+    const [created] = await db.insert(pushHistory)
+      .values({ ...item, workspaceId: tenant?.workspaceId ?? null })
+      .returning();
     return created;
   }
 

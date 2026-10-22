@@ -11,7 +11,10 @@ import { pushQueue, withRetry, MAX_CONCURRENT_PUSHES } from "./pushQueue";
 import { processPush, processRepairPush, pendingPushExtras } from "./pushProcessor";
 import type { PushHistory } from "@shared/schema";
 import { sendPushCompleteNotification } from "./email";
-import { getCachedTechRate, setCachedTechRate } from "./techRateCache";
+import { getCachedTechRate, setCachedTechRate, TECH_RATE_CACHE_TTL_MS } from "./techRateCache";
+import { registerWorkspaceRoutes } from "./workspaceRoutes";
+import { encryptCredential } from "./credentialEncryption";
+import { requireWorkspaceOwner } from "./workspaceAuth";
 
 export async function registerRoutes(
   httpServer: Server,
@@ -45,6 +48,8 @@ export async function registerRoutes(
     res.status(200).json({ status: "ok" });
   });
 
+  registerWorkspaceRoutes(app);
+
   // ── Auth Middleware ────────────────────────────────────────────────────────
 
   function requireAuth(req: Request, res: Response, next: NextFunction) {
@@ -75,11 +80,36 @@ export async function registerRoutes(
 
   async function canAccessTenant(req: Request, tenantId: number): Promise<boolean> {
     const role = req.user!.role;
-    if (role === "admin") return true;
-    if (role !== "user" && role !== "manager") return false;
-    const allowedIds = await storage.getUserTenantIds(req.user!.id);
-    return allowedIds.includes(tenantId);
+    if (role !== "admin" && role !== "user" && role !== "manager") return false;
+    if (!req.workspace) return false;
+    const tenant = await storage.getTenant(tenantId);
+    return tenant?.workspaceId === req.workspace.id;
   }
+
+  async function canAccessPayrollTenant(req: Request, tenantId: number): Promise<boolean> {
+    if (!req.workspace || !req.user) return false;
+    const tenant = await storage.getTenant(tenantId);
+    if (!tenant || tenant.workspaceId !== req.workspace.id) return false;
+    if (req.user.role === "admin") return true;
+    return (await storage.getUserTenantIds(req.user.id)).includes(tenantId);
+  }
+
+  // Legacy administration is limited to members and tenants of this workspace.
+  app.use("/api/admin", async (req, res, next) => {
+    if (!req.workspace) return res.status(403).json({ message: "Workspace access required." });
+    const targetUser = req.path.match(/^\/users\/(\d+)(?:\/|$)/);
+    if (targetUser && !(await storage.getWorkspaceUserIds(req.workspace.id)).includes(Number(targetUser[1]))) {
+      return res.status(404).json({ message: "Workspace member not found." });
+    }
+    if (Array.isArray(req.body?.tenantIds)) {
+      const allowed = await storage.getTenantIdsByWorkspace(req.workspace.id);
+      if (!req.body.tenantIds.every((id: number) => allowed.includes(id))) {
+        return res.status(403).json({ message: "Tenant access must stay within this workspace." });
+      }
+    }
+    if (req.path.includes("backfill")) return res.status(410).json({ message: "Legacy global backfills are not available in private workspaces." });
+    next();
+  });
 
   // ── Google OAuth ────────────────────────────────────────────────────────────
 
@@ -108,14 +138,24 @@ export async function registerRoutes(
   // Current user
   app.get("/api/auth/me", (req, res) => {
     if (!req.isAuthenticated()) return res.status(401).json({ message: "Not authenticated" });
-    res.json(req.user);
+    res.json({
+      ...req.user,
+      workspace: req.workspace ? {
+        id: req.workspace.id,
+        name: req.workspace.name,
+        onboardingStatus: req.workspace.onboardingStatus,
+        onboardingStep: req.workspace.onboardingStep,
+        tenantCount: req.workspace.tenantCount,
+      } : null,
+    });
   });
 
   // ── Admin: User management ──────────────────────────────────────────────────
 
-  app.get("/api/admin/users", requireAdmin, async (_req, res) => {
+  app.get("/api/admin/users", requireAdmin, async (req, res) => {
     const allUsers = await storage.listUsers();
-    res.json(allUsers);
+    const memberIds = await storage.getWorkspaceUserIds(req.workspace!.id);
+    res.json(allUsers.filter((user) => memberIds.includes(user.id)));
   });
 
   app.patch("/api/admin/users/:id/role", requireAdmin, async (req, res) => {
@@ -142,14 +182,15 @@ export async function registerRoutes(
     res.json(updated);
   });
 
-  app.get("/api/admin/online-users", requireAdmin, async (_req, res) => {
+  app.get("/api/admin/online-users", requireAdmin, async (req, res) => {
     const result = await pool.query<{ user_id: number }>(`
       SELECT DISTINCT (sess->'passport'->>'user')::int AS user_id
       FROM session
       WHERE expire > NOW()
         AND sess->>'passport' IS NOT NULL
     `);
-    res.json(result.rows.map(r => r.user_id));
+    const memberIds = await storage.getWorkspaceUserIds(req.workspace!.id);
+    res.json(result.rows.map((r: { user_id: number }) => r.user_id).filter((id: number) => memberIds.includes(id)));
   });
 
   app.get("/api/admin/users/:id/tenants", requireAdmin, async (req, res) => {
@@ -194,15 +235,15 @@ export async function registerRoutes(
       }
 
       // Build date filter clauses
-      const dateParams: string[] = [];
-      const dateConditions: string[] = ["status NOT IN ('pending','in_progress')"];
+      const dateParams: string[] = [String(req.workspace!.id)];
+      const dateConditions: string[] = ["workspace_id = $1", "status NOT IN ('pending','in_progress')"];
       if (startDate) { dateConditions.push(`created_at >= $${dateParams.push(startDate)}`); }
       if (endDate)   { dateConditions.push(`created_at <= ($${dateParams.push(endDate)}::date + INTERVAL '1 day')`); }
       if (tenantFilterId !== undefined) { dateConditions.push(`tenant_id = $${dateParams.push(String(tenantFilterId))}`); }
       const dateWhere = dateConditions.join(" AND ");
 
       // For tenant join, build separate param sets
-      const tenantParams: string[] = [];
+      const tenantParams: string[] = [String(req.workspace!.id)];
       const tenantDateConds: string[] = ["ph.status NOT IN ('pending','in_progress')"];
       if (startDate) { tenantDateConds.push(`ph.created_at >= $${tenantParams.push(startDate)}`); }
       if (endDate)   { tenantDateConds.push(`ph.created_at <= ($${tenantParams.push(endDate)}::date + INTERVAL '1 day')`); }
@@ -212,13 +253,13 @@ export async function registerRoutes(
       if (startDate) { quoteTenantDateConds.push(`q.created_at >= $${tenantParams.push(startDate)}`); }
       if (endDate)   { quoteTenantDateConds.push(`q.created_at <= ($${tenantParams.push(endDate)}::date + INTERVAL '1 day')`); }
       const quoteTenantDateWhere = quoteTenantDateConds.length ? `AND ${quoteTenantDateConds.join(" AND ")}` : "";
-      const tenantRowFilter = tenantFilterId !== undefined ? `WHERE t.id = $${tenantParams.push(String(tenantFilterId))}` : "";
+      const tenantRowFilter = tenantFilterId !== undefined ? `WHERE t.workspace_id = $1 AND t.id = $${tenantParams.push(String(tenantFilterId))}` : "WHERE t.workspace_id = $1";
 
       // Monthly chart: use the date range if provided, else last 6 months
-      const monthlyParams: string[] = [];
+      const monthlyParams: string[] = [String(req.workspace!.id)];
       const monthlyStart = startDate || null;
       const monthlyEnd   = endDate   || null;
-      const monthlyConds: string[] = ["status NOT IN ('pending','in_progress')"];
+      const monthlyConds: string[] = ["workspace_id = $1", "status NOT IN ('pending','in_progress')"];
       if (monthlyStart) { monthlyConds.push(`created_at >= $${monthlyParams.push(monthlyStart)}`); }
       else               { monthlyConds.push(`created_at >= NOW() - INTERVAL '6 months'`); }
       if (monthlyEnd)   { monthlyConds.push(`created_at <= ($${monthlyParams.push(monthlyEnd)}::date + INTERVAL '1 day')`); }
@@ -226,8 +267,8 @@ export async function registerRoutes(
       const monthlyWhere = monthlyConds.join(" AND ");
 
       // Monthly quotes (separate params)
-      const monthlyQuoteParams: string[] = [];
-      const monthlyQuoteConds: string[] = [];
+      const monthlyQuoteParams: string[] = [String(req.workspace!.id)];
+      const monthlyQuoteConds: string[] = ["workspace_id = $1"];
       if (monthlyStart) { monthlyQuoteConds.push(`created_at >= $${monthlyQuoteParams.push(monthlyStart)}`); }
       else               { monthlyQuoteConds.push(`created_at >= NOW() - INTERVAL '6 months'`); }
       if (monthlyEnd)   { monthlyQuoteConds.push(`created_at <= ($${monthlyQuoteParams.push(monthlyEnd)}::date + INTERVAL '1 day')`); }
@@ -235,16 +276,16 @@ export async function registerRoutes(
       const monthlyQuoteWhere = monthlyQuoteConds.join(" AND ");
 
       // Overall quote count params
-      const quoteParams: string[] = [];
-      const quoteConds: string[] = [];
+      const quoteParams: string[] = [String(req.workspace!.id)];
+      const quoteConds: string[] = ["workspace_id = $1"];
       if (startDate) { quoteConds.push(`created_at >= $${quoteParams.push(startDate)}`); }
       if (endDate)   { quoteConds.push(`created_at <= ($${quoteParams.push(endDate)}::date + INTERVAL '1 day')`); }
       if (tenantFilterId !== undefined) { quoteConds.push(`tenant_id = $${quoteParams.push(String(tenantFilterId))}`); }
       const quoteWhere = quoteConds.length ? quoteConds.join(" AND ") : "TRUE";
 
       // Build login date conditions (login_events uses created_at), scoped to tenant's users when filtering
-      const loginParams: string[] = [];
-      const loginConds: string[] = [];
+      const loginParams: string[] = [String(req.workspace!.id)];
+      const loginConds: string[] = ["le.user_id IN (SELECT user_id FROM workspace_memberships WHERE workspace_id = $1)"];
       if (startDate) { loginConds.push(`le.created_at >= $${loginParams.push(startDate)}`); }
       if (endDate)   { loginConds.push(`le.created_at <= ($${loginParams.push(endDate)}::date + INTERVAL '1 day')`); }
       if (tenantFilterId !== undefined) {
@@ -303,7 +344,7 @@ export async function registerRoutes(
                WHERE u.role != 'everyone' AND uta.tenant_id = $1`,
               [String(tenantFilterId)],
             )
-          : pool.query(`SELECT COUNT(*) AS active_users FROM users WHERE role != 'everyone'`),
+          : pool.query(`SELECT COUNT(*) AS active_users FROM users WHERE role != 'everyone' AND id IN (SELECT user_id FROM workspace_memberships WHERE workspace_id = $1)`, [req.workspace!.id]),
         pool.query(
           `SELECT COALESCE(push_type, 'update') AS push_type, COUNT(*) AS cnt
            FROM push_history WHERE ${dateWhere}
@@ -421,7 +462,8 @@ export async function registerRoutes(
 
   app.get("/api/admin/history/logins", requireReporting, async (req, res) => {
     const limit = Math.min(Number(req.query.limit) || 200, 500);
-    const events = await storage.listLoginEvents(limit);
+    const members = await storage.getWorkspaceUserIds(req.workspace!.id);
+    const events = (await storage.listLoginEvents(limit)).filter((event) => event.userId !== null && members.includes(event.userId));
 
     const tenantId = req.query.tenantId ? Number(req.query.tenantId) : undefined;
 
@@ -481,9 +523,9 @@ export async function registerRoutes(
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
       const teamUsers = await storage.getUsersByTenant(tenantId);
-      const quotes = await storage.getQuotesByUserIds(teamUsers.map(u => u.id));
+      const quotes = (await storage.getQuotes(req.workspace!.id)).filter((quote) => quote.tenantId === tenantId);
       const userMap = new Map(teamUsers.map(u => [u.id, u.name]));
-      res.json(quotes.map(q => ({ ...q, userName: userMap.get(q.userId) ?? "Unknown" })));
+      res.json(quotes.map(q => ({ ...q, userName: q.userId === null ? "Unknown" : userMap.get(q.userId) ?? "Unknown" })));
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -507,9 +549,9 @@ export async function registerRoutes(
     res.json({ success: true });
   });
 
-  app.delete("/api/admin/clear-history", requireAdmin, async (_req, res) => {
+  app.delete("/api/admin/clear-history", requireAdmin, async (req, res) => {
     try {
-      await storage.clearAllQuotes();
+      await storage.clearWorkspaceQuotes(req.workspace!.id);
       res.json({ success: true });
     } catch {
       res.status(500).json({ success: false, error: "Failed to clear history" });
@@ -599,27 +641,38 @@ export async function registerRoutes(
 
   // My accessible tenant IDs (used by frontend to filter dropdowns)
   app.get("/api/my/tenant-ids", requireUserOrAdmin, async (req, res) => {
-    const user = req.user!;
-    if (user.role === "admin") {
-      const all = await storage.getTenants();
-      return res.json(all.map((t: any) => t.id));
-    }
-    const ids = await storage.getUserTenantIds(user.id);
+    const ids = await storage.getTenantIdsByWorkspace(req.workspace!.id);
     res.json(ids);
   });
 
   // ── Settings Routes ─────────────────────────────────────────────────────────
 
   app.get(api.settings.get.path, requireAuth, async (req, res) => {
-    const settings = await storage.getSettings(req.user!.id);
-    res.json(settings);
+    const settings = await storage.getSettings(req.workspace!.id);
+    res.json({ ...settings, highestTechRate: "0.00" });
   });
 
   app.put(api.settings.update.path, requireAuth, async (req, res) => {
     try {
       const input = api.settings.update.input.parse(req.body);
-      const updated = await storage.updateSettings(req.user!.id, input);
-      res.json(updated);
+      const workspaceId = req.workspace!.id;
+      const currentSettings = await storage.getSettings(workspaceId);
+      if (req.query.tenantId !== undefined) {
+        const tenantId = Number(req.query.tenantId);
+        const rate = Number(input.highestTechRate);
+        if (!Number.isInteger(tenantId) || !(await canAccessPayrollTenant(req, tenantId))) {
+          return res.status(403).json({ message: "You don't have access to this tenant's labor rate." });
+        }
+        if (!Number.isFinite(rate) || rate <= 0) {
+          return res.status(400).json({ message: "Enter a valid positive technician hourly rate." });
+        }
+        await storage.saveTenantLaborRate(workspaceId, tenantId, rate);
+      }
+      const updated = await storage.updateSettings(workspaceId, {
+        ...input,
+        highestTechRate: currentSettings.highestTechRate,
+      });
+      res.json({ ...updated, highestTechRate: "0.00" });
     } catch (err) {
       if (err instanceof z.ZodError) {
         res.status(400).json({
@@ -633,7 +686,7 @@ export async function registerRoutes(
   // ── Quotes Routes ──────────────────────────────────────────────────────────
 
   app.get(api.quotes.list.path, requireAuth, async (req, res) => {
-    const quotes = await storage.getQuotes(req.user!.id, req.user!.role === "admin");
+    const quotes = await storage.getQuotes(req.workspace!.id);
     res.json(quotes);
   });
 
@@ -642,11 +695,13 @@ export async function registerRoutes(
       const input = api.quotes.create.input.parse(req.body);
       // If the frontend didn't send a tenantId (e.g. tenant selector wasn't visible),
       // auto-assign from the user's access when they have exactly one tenant.
+      const workspaceTenantIds = await storage.getTenantIdsByWorkspace(req.workspace!.id);
       if (input.tenantId == null) {
-        const allowedIds = await storage.getUserTenantIds(req.user!.id);
-        if (allowedIds.length === 1) input.tenantId = allowedIds[0];
+        if (workspaceTenantIds.length === 1) input.tenantId = workspaceTenantIds[0];
+      } else if (!workspaceTenantIds.includes(input.tenantId)) {
+        return res.status(403).json({ message: "That tenant is not part of your workspace." });
       }
-      const quote = await storage.createQuote(input, req.user!.id);
+      const quote = await storage.createQuote(input, req.user!.id, req.workspace!.id);
       res.status(201).json(quote);
     } catch (err) {
       if (err instanceof z.ZodError) {
@@ -663,69 +718,105 @@ export async function registerRoutes(
     if (isNaN(id)) {
       return res.status(400).json({ message: "Invalid ID" });
     }
-    const result = await storage.deleteQuote(id, req.user!.id, req.user!.role === "admin");
+    const result = await storage.deleteQuote(id, req.workspace!.id);
     if (result.forbidden) return res.status(403).json({ message: "Not your quote" });
     res.status(204).send();
   });
 
   app.delete("/api/quotes", requireAuth, async (req, res) => {
-    if (req.user!.role === "admin") {
-      await storage.clearAllQuotes();
-    } else {
-      await storage.clearUserQuotes(req.user!.id);
-    }
+    await storage.clearWorkspaceQuotes(req.workspace!.id);
     res.status(204).send();
   });
 
-  // Helper to sanitize tenant data (mask secrets)
+  // Tenant API responses only expose whether credentials are saved, never their values.
   const sanitizeTenant = (tenant: any) => ({
     id: tenant.id,
+    workspaceId: tenant.workspaceId,
     name: tenant.name,
     tenantId: tenant.tenantId,
-    clientId: tenant.clientId.substring(0, 8) + "...",
-    clientSecret: "••••••••",
-    appKey: tenant.appKey.substring(0, 8) + "...",
+    clientId: "",
+    clientIdHint: tenant.clientId ? `••••${String(tenant.clientId).slice(-4)}` : "",
+    clientSecret: "",
+    appKey: "",
+    hasClientId: !!tenant.clientId,
+    hasClientSecret: !!tenant.clientSecretEncrypted,
     locationId: tenant.locationId,
+    zipCode: tenant.zipCode ?? "",
+    taxJurisdiction: tenant.taxJurisdiction,
+    taxCity: tenant.taxCity,
+    taxState: tenant.taxState,
+    taxCounty: tenant.taxCounty,
+    taxStateRate: tenant.taxStateRate,
+    taxCountyRate: tenant.taxCountyRate,
+    taxCityRate: tenant.taxCityRate,
+    taxDistrictRate: tenant.taxDistrictRate,
+    combinedTaxRate: tenant.combinedTaxRate,
+    taxRateSource: tenant.taxRateSource,
+    taxStatus: tenant.taxStatus,
+    taxRetrievedAt: tenant.taxRetrievedAt,
+    taxEffectiveDate: tenant.taxEffectiveDate,
+    taxManualOverride: tenant.taxManualOverride,
+    taxLastVerifiedAt: tenant.taxLastVerifiedAt,
     isActive: tenant.isActive,
     sortOrder: tenant.sortOrder,
     afterHoursMultiplier: tenant.afterHoursMultiplier ?? 1.5,
     createdAt: tenant.createdAt,
   });
 
-  // Tax rate lookup proxy (no API key needed — salestaxzip.com free tier)
-  app.get("/api/tax-rate/:zip", requireAdmin, async (req, res) => {
-    const zip = req.params.zip.trim();
+  // Official TaxJar rate lookup. When no server token is configured, clients
+  // can continue with manual entry and the public TaxJar calculator.
+  app.get("/api/tax-rate/:zip", requireUserOrAdmin, async (req, res) => {
+    const zip = String(req.params.zip).trim();
     if (!/^\d{5}$/.test(zip)) {
-      return res.status(400).json({ message: "Enter a valid 5-digit zip code" });
+      return res.status(400).json({ message: "Enter a valid 5-digit ZIP code." });
+    }
+    const token = process.env.TAXJAR_API_KEY;
+    if (!token) {
+      return res.status(503).json({
+        code: "taxjar_not_configured",
+        message: "TaxJar lookups are not enabled for this app. Use manual entry or the public calculator.",
+      });
     }
     try {
-      const upstream = await fetch(`https://salestaxzip.com/api/v1/rate/${zip}`);
+      const upstream = await fetch(`https://api.taxjar.com/v2/rates/${encodeURIComponent(zip)}`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+        signal: AbortSignal.timeout(10_000),
+      });
       if (!upstream.ok) {
-        return res.status(502).json({ message: "Tax rate lookup failed" });
+        return res.status(502).json({
+          message: upstream.status === 401
+            ? "TaxJar rejected the configured API token."
+            : "TaxJar could not return a rate for that ZIP code.",
+        });
       }
-      const data = await upstream.json() as any;
-      if (!data.success) {
-        return res.status(404).json({ message: "No tax data found for that zip code" });
+      const payload = await upstream.json() as { rate?: Record<string, unknown> };
+      const rate = payload.rate;
+      const combined = Number(rate?.combined_rate);
+      if (!rate || !Number.isFinite(combined) || combined < 0 || combined > 1) {
+        return res.status(502).json({ message: "TaxJar did not return a valid combined rate." });
       }
-      const combined = data.data.rates.combined as number;
       res.json({
         zip,
-        city: data.data.city,
-        state: data.data.state,
-        combinedRate: parseFloat((combined * 100).toFixed(4)),
+        city: rate.city ?? null,
+        state: rate.state ?? null,
+        county: rate.county ?? null,
+        combinedRate: Number((combined * 100).toFixed(4)),
+        source: "taxjar",
+        status: "ambiguous",
+        note: "ZIP-based reference only. Confirm the exact business address and jurisdiction before using this rate.",
       });
     } catch {
-      res.status(502).json({ message: "Tax rate lookup failed" });
+      res.status(502).json({ message: "TaxJar rate lookup failed." });
     }
   });
 
   // Location Routes
-  app.get("/api/locations", requireUserOrAdmin, async (_req, res) => {
-    const allLocations = await storage.getLocations();
+  app.get("/api/locations", requireUserOrAdmin, async (req, res) => {
+    const allLocations = await storage.getLocations(req.workspace!.id);
     res.json(allLocations);
   });
 
-  app.post("/api/locations", requireAdmin, async (req, res) => {
+  app.post("/api/locations", requireWorkspaceOwner, async (req, res) => {
     try {
       const { name, salesTaxPercent } = req.body;
       if (!name || !name.trim()) {
@@ -738,6 +829,7 @@ export async function registerRoutes(
       const location = await storage.createLocation({
         name: name.trim(),
         salesTaxPercent: String(taxVal),
+        workspaceId: req.workspace!.id,
       });
       res.status(201).json(location);
     } catch (err: any) {
@@ -745,12 +837,14 @@ export async function registerRoutes(
     }
   });
 
-  app.put("/api/locations/:id", requireAdmin, async (req, res) => {
+  app.put("/api/locations/:id", requireWorkspaceOwner, async (req, res) => {
     const id = Number(req.params.id);
     if (isNaN(id)) {
       return res.status(400).json({ message: "Invalid ID" });
     }
     try {
+      const existing = await storage.getLocation(id);
+      if (!existing || existing.workspaceId !== req.workspace!.id) return res.status(404).json({ message: "Location not found" });
       const { name, salesTaxPercent } = req.body;
       const updates: any = {};
       if (name !== undefined) updates.name = name.trim();
@@ -768,12 +862,14 @@ export async function registerRoutes(
     }
   });
 
-  app.delete("/api/locations/:id", requireAdmin, async (req, res) => {
+  app.delete("/api/locations/:id", requireWorkspaceOwner, async (req, res) => {
     const id = Number(req.params.id);
     if (isNaN(id)) {
       return res.status(400).json({ message: "Invalid ID" });
     }
     try {
+      const existing = await storage.getLocation(id);
+      if (!existing || existing.workspaceId !== req.workspace!.id) return res.status(404).json({ message: "Location not found" });
       await storage.deleteLocation(id);
       res.status(204).end();
     } catch (err: any) {
@@ -786,14 +882,8 @@ export async function registerRoutes(
   // see their assigned tenants — this populates the tenant selector on calculators
   // and ensures saved quotes carry the correct tenant_id.
   app.get(api.tenants.list.path, requireAuth, async (req, res) => {
-    const allTenants = await storage.getTenants();
-    const user = req.user!;
-    if (user.role === "admin") {
-      return res.json(allTenants.map(sanitizeTenant));
-    }
-    // All non-admin roles: return only tenants the user is assigned to
-    const allowedIds = await storage.getUserTenantIds(user.id);
-    res.json(allTenants.filter(t => allowedIds.includes(t.id)).map(sanitizeTenant));
+    const tenants = await storage.getTenants(req.workspace!.id);
+    res.json(tenants.map(sanitizeTenant));
   });
 
   app.get(api.tenants.get.path, requireUserOrAdmin, async (req, res) => {
@@ -811,61 +901,116 @@ export async function registerRoutes(
     res.json(sanitizeTenant(tenant));
   });
 
-  app.post(api.tenants.create.path, requireAdmin, async (req, res) => {
+  app.post(api.tenants.create.path, requireWorkspaceOwner, async (req, res) => {
     try {
       const input = api.tenants.create.input.parse(req.body);
-      const tenant = await storage.createTenant(input);
-      res.status(201).json(tenant);
+      if (!input.name.trim() || !/^\d+$/.test(input.tenantId) || !input.clientId.trim() || !input.clientSecret) {
+        return res.status(400).json({ message: "Name, numeric tenant ID, client ID, and client secret are required." });
+      }
+      if (input.locationId != null && (await storage.getLocation(input.locationId))?.workspaceId !== req.workspace!.id) {
+        return res.status(403).json({ message: "That location is not part of your workspace." });
+      }
+      const zipCode = z.string().trim().regex(/^\d{5}(-\d{4})?$/, "Enter a valid ZIP code.").parse(req.body?.zipCode).slice(0, 5);
+      const existing = await storage.getTenants(req.workspace!.id);
+      if (existing.some((tenant) => tenant.tenantId === input.tenantId)) {
+        return res.status(409).json({ message: "That ServiceTitan tenant ID is already connected to this workspace." });
+      }
+      const tenant = await storage.createTenant({
+        ...input,
+        workspaceId: req.workspace!.id,
+        clientSecret: "",
+        clientSecretEncrypted: encryptCredential(input.clientSecret),
+        appKey: "",
+        zipCode,
+      });
+      res.status(201).json(sanitizeTenant(tenant));
     } catch (err) {
       if (err instanceof z.ZodError) {
         res.status(400).json({
           message: err.errors[0].message,
           field: err.errors[0].path.join('.'),
         });
+      } else {
+        res.status(503).json({ message: "Unable to securely save tenant credentials. Check the server encryption configuration." });
       }
     }
   });
 
-  app.put(api.tenants.update.path, requireAdmin, async (req, res) => {
+  app.put(api.tenants.update.path, requireWorkspaceOwner, async (req, res) => {
     const id = Number(req.params.id);
     if (isNaN(id)) {
       return res.status(400).json({ message: "Invalid ID" });
     }
+    if (!(await canAccessTenant(req, id))) {
+      return res.status(404).json({ message: "Tenant not found." });
+    }
     try {
       const input = api.tenants.update.input.parse(req.body);
+      if (input.locationId != null && (await storage.getLocation(input.locationId))?.workspaceId !== req.workspace!.id) {
+        return res.status(403).json({ message: "That location is not part of your workspace." });
+      }
       
       // If credentials are empty strings, remove them to preserve existing
       const updateData: Record<string, any> = { ...input };
+      if (req.body.zipCode !== undefined && req.body.zipCode !== "") {
+        updateData.zipCode = z.string().trim().regex(/^\d{5}(-\d{4})?$/, "Enter a valid ZIP code.").parse(req.body.zipCode).slice(0, 5);
+        const current = await storage.getTenant(id);
+        if (current?.zipCode !== updateData.zipCode) {
+          Object.assign(updateData, {
+            taxStatus: "pending", combinedTaxRate: null, taxRateSource: null,
+            taxJurisdiction: null, taxStateRate: null, taxCountyRate: null,
+            taxCityRate: null, taxDistrictRate: null, taxManualOverride: false,
+            taxLastVerifiedAt: null, taxRetrievedAt: null,
+          });
+        }
+      }
       if (updateData.clientId === '') delete updateData.clientId;
-      if (updateData.clientSecret === '') delete updateData.clientSecret;
-      if (updateData.appKey === '') delete updateData.appKey;
+      if (updateData.clientId?.startsWith("••••")) delete updateData.clientId;
+      if (updateData.clientSecret) {
+        updateData.clientSecretEncrypted = encryptCredential(updateData.clientSecret);
+        updateData.clientSecret = "";
+      } else {
+        delete updateData.clientSecret;
+      }
+      delete updateData.appKey;
+      const tenantId = String(updateData.tenantId ?? "").trim();
+      if (tenantId) {
+        const duplicate = (await storage.getTenants(req.workspace!.id))
+          .some((tenant) => tenant.id !== id && tenant.tenantId === tenantId);
+        if (duplicate) return res.status(409).json({ message: "That ServiceTitan tenant ID is already connected to this workspace." });
+      }
       
       const tenant = await storage.updateTenant(id, updateData);
       if (!tenant) {
         return res.status(404).json({ message: "Tenant not found" });
       }
-      res.json(tenant);
+      res.json(sanitizeTenant(tenant));
     } catch (err) {
       if (err instanceof z.ZodError) {
         res.status(400).json({
           message: err.errors[0].message,
           field: err.errors[0].path.join('.'),
         });
+      } else {
+        res.status(503).json({ message: "Unable to securely update tenant credentials. Check the server encryption configuration." });
       }
     }
   });
 
-  app.delete(api.tenants.delete.path, requireAdmin, async (req, res) => {
+  app.delete(api.tenants.delete.path, requireWorkspaceOwner, async (req, res) => {
     const id = Number(req.params.id);
     if (isNaN(id)) {
       return res.status(400).json({ message: "Invalid ID" });
+    }
+    if (!(await canAccessTenant(req, id))) {
+      return res.status(404).json({ message: "Tenant not found." });
     }
     await storage.deleteTenant(id);
     res.status(204).send();
   });
 
   // Reorder tenants
-  app.post("/api/tenants/reorder", requireAdmin, async (req, res) => {
+  app.post("/api/tenants/reorder", requireWorkspaceOwner, async (req, res) => {
     try {
       const { orderedIds } = req.body;
       if (!Array.isArray(orderedIds) || !orderedIds.every(id => typeof id === 'number')) {
@@ -873,7 +1018,7 @@ export async function registerRoutes(
       }
       
       // Validate that orderedIds matches all existing tenant IDs
-      const existingTenants = await storage.getTenants();
+      const existingTenants = await storage.getTenants(req.workspace!.id);
       const existingIds = new Set(existingTenants.map(t => t.id));
       const submittedIds = new Set(orderedIds);
       
@@ -899,18 +1044,20 @@ export async function registerRoutes(
     }
   });
 
-  // Get full tenant data (unmasked) for editing
-  app.get("/api/tenants/:id/full", requireAdmin, async (req, res) => {
+  // Credential values are never returned; the UI can rotate them by supplying a new value.
+  app.get("/api/tenants/:id/full", requireWorkspaceOwner, async (req, res) => {
     const id = Number(req.params.id);
     if (isNaN(id)) {
       return res.status(400).json({ message: "Invalid ID" });
+    }
+    if (!(await canAccessTenant(req, id))) {
+      return res.status(404).json({ message: "Tenant not found." });
     }
     const tenant = await storage.getTenant(id);
     if (!tenant) {
       return res.status(404).json({ message: "Tenant not found" });
     }
-    // Return full unmasked data since this is in a password-protected section
-    res.json(tenant);
+    res.json(sanitizeTenant(tenant));
   });
 
   // ServiceTitan API Routes
@@ -919,7 +1066,7 @@ export async function registerRoutes(
     if (isNaN(tenantId)) {
       return res.status(400).json({ success: false, message: "Invalid tenant ID" });
     }
-    const tenant = await storage.getTenant(tenantId);
+    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
       return res.status(404).json({ success: false, message: "Tenant not found" });
     }
@@ -953,7 +1100,7 @@ export async function registerRoutes(
     let tenantIds: number[];
     try {
       if (user.role === "admin") {
-        const all = await storage.getTenants();
+        const all = await storage.getTenants(req.workspace!.id);
         tenantIds = all.filter((t) => t.isActive).map((t) => t.id);
       } else {
         tenantIds = await storage.getUserTenantIds(user.id);
@@ -965,14 +1112,18 @@ export async function registerRoutes(
     for (const id of tenantIds) {
       const cached = getCachedTechRate(id);
       if (cached) continue; // already warm
-      storage.getTenant(id).then((tenant) => {
+      storage.getTenantWithCredentials(id, req.workspace!.id).then((tenant) => {
         if (!tenant) return;
-        const api = new ServiceTitanAPI(tenant);
-        api.getHighestTechnicianRate()
-          .then(({ rate, technicianName, technicianCount }) => {
-            setCachedTechRate(id, rate, technicianName, technicianCount);
-          })
-          .catch(() => {});
+        return storage.getTenantLaborRate(req.workspace!.id, id).then(async (storedRate) => {
+          if (storedRate && Date.now() - storedRate.updatedAt.getTime() <= TECH_RATE_CACHE_TTL_MS) {
+            setCachedTechRate(id, Number(storedRate.rate));
+            return;
+          }
+          const api = new ServiceTitanAPI(tenant);
+          const { rate } = await api.getHighestTechnicianRate();
+          setCachedTechRate(id, rate);
+          await storage.saveTenantLaborRate(req.workspace!.id, id, rate);
+        });
       }).catch(() => {});
     }
   });
@@ -984,23 +1135,30 @@ export async function registerRoutes(
     if (isNaN(tenantId)) {
       return res.status(400).json({ message: "Invalid tenant ID" });
     }
-    const tenant = await storage.getTenant(tenantId);
+    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
       return res.status(404).json({ message: "Tenant not found" });
     }
-    if (!(await canAccessTenant(req, tenantId))) {
+    if (!(await canAccessPayrollTenant(req, tenantId))) {
       return res.status(403).json({ message: "You don't have access to this tenant" });
     }
     // Serve from cache if available
     const cached = getCachedTechRate(tenantId);
     if (cached) {
-      return res.json({ rate: cached.rate, technicianName: cached.technicianName, technicianCount: cached.technicianCount });
+      return res.json({ rate: cached.rate });
     }
     try {
+      const storedRate = await storage.getTenantLaborRate(req.workspace!.id, tenantId);
+      if (storedRate && Date.now() - storedRate.updatedAt.getTime() <= TECH_RATE_CACHE_TTL_MS) {
+        const rate = Number(storedRate.rate);
+        setCachedTechRate(tenantId, rate);
+        return res.json({ rate });
+      }
       const api = new ServiceTitanAPI(tenant);
-      const result = await api.getHighestTechnicianRate();
-      setCachedTechRate(tenantId, result.rate, result.technicianName, result.technicianCount);
-      res.json(result);
+      const { rate } = await api.getHighestTechnicianRate();
+      setCachedTechRate(tenantId, rate);
+      await storage.saveTenantLaborRate(req.workspace!.id, tenantId, rate);
+      res.json({ rate });
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -1011,7 +1169,7 @@ export async function registerRoutes(
     if (isNaN(tenantId)) {
       return res.status(400).json({ message: "Invalid tenant ID" });
     }
-    const tenant = await storage.getTenant(tenantId);
+    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
       return res.status(404).json({ message: "Tenant not found" });
     }
@@ -1033,7 +1191,7 @@ export async function registerRoutes(
     if (isNaN(tenantId)) {
       return res.status(400).json({ message: "Invalid tenant ID" });
     }
-    const tenant = await storage.getTenant(tenantId);
+    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
       return res.status(404).json({ message: "Tenant not found" });
     }
@@ -1055,7 +1213,7 @@ export async function registerRoutes(
     if (isNaN(tenantId) || isNaN(serviceId)) {
       return res.status(400).json({ message: "Invalid ID" });
     }
-    const tenant = await storage.getTenant(tenantId);
+    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
       return res.status(404).json({ message: "Tenant not found" });
     }
@@ -1076,7 +1234,7 @@ export async function registerRoutes(
     if (isNaN(tenantId)) {
       return res.status(400).json({ message: "Invalid tenant ID" });
     }
-    const tenant = await storage.getTenant(tenantId);
+    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
       return res.status(404).json({ message: "Tenant not found" });
     }
@@ -1100,7 +1258,7 @@ export async function registerRoutes(
     if (isNaN(tenantId) || isNaN(serviceId)) {
       return res.status(400).json({ message: "Invalid tenant ID or service ID" });
     }
-    const tenant = await storage.getTenant(tenantId);
+    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
       return res.status(404).json({ message: "Tenant not found" });
     }
@@ -1138,7 +1296,7 @@ export async function registerRoutes(
     if (isNaN(tenantId)) {
       return res.status(400).json({ message: "Invalid tenant ID" });
     }
-    const tenant = await storage.getTenant(tenantId);
+    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
       return res.status(404).json({ message: "Tenant not found" });
     }
@@ -1177,7 +1335,7 @@ export async function registerRoutes(
     if (isNaN(tenantId) || isNaN(serviceId)) {
       return res.status(400).json({ message: "Invalid ID" });
     }
-    const tenant = await storage.getTenant(tenantId);
+    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
       return res.status(404).json({ message: "Tenant not found" });
     }
@@ -1209,7 +1367,7 @@ export async function registerRoutes(
     if (isNaN(tenantId) || isNaN(serviceId)) {
       return res.status(400).json({ message: "Invalid ID" });
     }
-    const tenant = await storage.getTenant(tenantId);
+    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
       return res.status(404).json({ message: "Tenant not found" });
     }
@@ -1234,7 +1392,7 @@ export async function registerRoutes(
     if (isNaN(tenantId) || isNaN(materialId)) {
       return res.status(400).json({ message: "Invalid ID" });
     }
-    const tenant = await storage.getTenant(tenantId);
+    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
       return res.status(404).json({ message: "Tenant not found" });
     }
@@ -1259,14 +1417,14 @@ export async function registerRoutes(
     if (isNaN(tenantId) || isNaN(serviceId)) {
       return res.status(400).json({ message: "Invalid ID" });
     }
-    const tenant = await storage.getTenant(tenantId);
+    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
       return res.status(404).json({ message: "Tenant not found" });
     }
     if (!(await canAccessTenant(req, tenantId))) {
       return res.status(403).json({ message: "You don't have access to this tenant" });
     }
-    const settings = await storage.getSettings(req.user!.id);
+    const settings = await storage.getSettings(req.workspace!.id);
     const targetMePercent = parseFloat(settings.targetMePercent);
     
     try {
@@ -1371,7 +1529,7 @@ export async function registerRoutes(
       return res.status(400).json({ message: "Invalid ID" });
     }
     
-    const tenant = await storage.getTenant(tenantId);
+    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
       return res.status(404).json({ message: "Tenant not found" });
     }
@@ -1582,15 +1740,18 @@ export async function registerRoutes(
   });
 
   // Get push queue status (admin-only — exposes cross-tenant operational data)
-  app.get("/api/servicetitan/push-queue/status", requireAdmin, async (_req, res) => {
+  app.get("/api/servicetitan/push-queue/status", requireAdmin, async (req, res) => {
     const status = pushQueue.getStatus();
+    const tenantIds = await storage.getTenantIdsByWorkspace(req.workspace!.id);
+    const active = status.active.filter((item) => tenantIds.includes(item.tenantId));
+    const queued = status.queued.filter((item) => tenantIds.includes(item.tenantId));
     res.json({
-      activeCount: status.active.length,
-      queueLength: status.queued.length,
+      activeCount: active.length,
+      queueLength: queued.length,
       maxConcurrent: MAX_CONCURRENT_PUSHES,
       canStart: pushQueue.canStart(),
-      active: status.active,
-      queued: status.queued
+      active,
+      queued,
     });
   });
 
@@ -1630,7 +1791,7 @@ export async function registerRoutes(
     
     const shouldRoundUp = Boolean(roundUp);
     
-    const tenant = await storage.getTenant(tenantId);
+    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
       return res.status(404).json({ message: "Tenant not found" });
     }
@@ -1855,7 +2016,7 @@ export async function registerRoutes(
       return res.status(400).json({ message: "Invalid material markup percent" });
     }
 
-    const tenant = await storage.getTenant(tenantId);
+    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
       return res.status(404).json({ message: "Tenant not found" });
     }
@@ -1977,25 +2138,11 @@ export async function registerRoutes(
   // Push History API endpoints
   app.get("/api/push-history", requireUserOrAdmin, async (req, res) => {
     try {
-      const user = req.user!;
       const tenantId = req.query.tenantId ? Number(req.query.tenantId) : undefined;
-
-      if (user.role !== "admin") {
-        // Only show history for tenants the user has access to
-        const allowedIds = await storage.getUserTenantIds(user.id);
-        if (tenantId !== undefined) {
-          if (!allowedIds.includes(tenantId)) {
-            return res.status(403).json({ message: "You don't have access to this tenant" });
-          }
-        }
-        const history = await storage.getPushHistory(tenantId);
-        return res.json(history.filter(h =>
-          allowedIds.includes(h.tenantId) &&
-          (h.pushedByUserId === null || h.pushedByUserId === user.id)
-        ));
+      if (tenantId !== undefined && (!Number.isInteger(tenantId) || !(await canAccessTenant(req, tenantId)))) {
+        return res.status(403).json({ message: "You don't have access to this tenant" });
       }
-
-      const history = await storage.getPushHistory(tenantId);
+      const history = await storage.getPushHistory(tenantId, req.workspace!.id);
       res.json(history);
     } catch (err: any) {
       res.status(500).json({ message: err.message });
@@ -2191,7 +2338,7 @@ export async function registerRoutes(
       }
 
       // Get the tenant for API access
-      const tenant = await storage.getTenant(historyItem.tenantId);
+      const tenant = await storage.getTenantWithCredentials(historyItem.tenantId, req.workspace!.id);
       if (!tenant) {
         return res.status(404).json({ message: "Tenant not found" });
       }
@@ -2258,7 +2405,7 @@ export async function registerRoutes(
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
 
-      const tenant = await storage.getTenant(historyItem.tenantId);
+      const tenant = await storage.getTenantWithCredentials(historyItem.tenantId, req.workspace!.id);
       if (!tenant) {
         return res.status(404).json({ message: "Tenant not found" });
       }

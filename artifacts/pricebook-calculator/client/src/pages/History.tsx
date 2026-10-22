@@ -242,6 +242,12 @@ export default function History() {
                     </span>
                   </div>
 
+                  {quote.taxRateUsedPercent != null && (
+                    <div className="flex items-center justify-between p-2 text-sm text-muted-foreground">
+                      <span>Sales tax used (saved)</span>
+                      <span className="font-mono">{Number(quote.taxRateUsedPercent).toFixed(2)}%</span>
+                    </div>
+                  )}
                   <div className="flex items-center justify-between p-2 bg-emerald-500/5 rounded-lg">
                     <span className="text-sm font-medium text-muted-foreground flex items-center gap-2">
                       <Users className="w-4 h-4 text-emerald-600" />

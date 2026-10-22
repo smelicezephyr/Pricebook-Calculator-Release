@@ -1,0 +1,2 @@
+- [Private workspace boundary](private-workspace-boundary.md) — Clerk is identity-only; Pricebook Calc owns private workspaces, tenant access, permissions, and onboarding. No billing.
+- [Credential key lifecycle](credential-key-lifecycle.md) — Keep encryption keys stable; session-secret rotation may require re-encryption. Separate ServiceTitan token caches by credentials.

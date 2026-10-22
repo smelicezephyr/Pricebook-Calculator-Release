@@ -1,6 +1,7 @@
 import { Switch, Route, useLocation, Redirect } from "wouter";
 import { Router as WouterRouter } from "wouter";
-import { ClerkProvider, SignIn, SignUp } from "@clerk/react";
+import { ClerkProvider, SignIn, SignUp, useAuth as useClerkAuth } from "@clerk/react";
+import { useEffect, useState } from "react";
 import { publishableKeyFromHost } from "@clerk/react/internal";
 import { shadcn } from "@clerk/themes";
 import { queryClient } from "./lib/queryClient";
@@ -30,6 +31,7 @@ import AdminUsers from "@/pages/AdminUsers";
 import AdminHistory from "@/pages/AdminHistory";
 import AdminDashboard from "@/pages/AdminDashboard";
 import Login from "@/pages/Login";
+import Onboarding from "@/pages/Onboarding";
 
 const basePath = import.meta.env.BASE_URL.replace(/\/$/, "");
 const clerkPubKey = publishableKeyFromHost(
@@ -117,7 +119,9 @@ function SignUpPage() {
 }
 
 function AppRouter() {
-  const { isAdmin, isUserOrAdmin, isReporting, isEveryone } = useAuth();
+  const { user, isAdmin, isUserOrAdmin, isReporting, isEveryone } = useAuth();
+  // Every signed-in user owns their private workspace, so owners can manage its tenants.
+  const canManageTenants = isAdmin || Boolean(user?.workspace);
 
   return (
     <div className="flex flex-col lg:flex-row min-h-screen bg-background text-foreground font-body">
@@ -148,7 +152,7 @@ function AppRouter() {
 
           {/* Admin-only pages */}
           <Route path="/tenants">
-            {isAdmin ? <Tenants /> : <NotFound />}
+            {canManageTenants ? <Tenants /> : <NotFound />}
           </Route>
           <Route path="/locations">
             {isAdmin ? <Locations /> : <NotFound />}
@@ -177,6 +181,7 @@ function AppRouter() {
 
 function Router() {
   const { user, isLoading, authCheckFailed, authErrorMessage } = useAuth();
+  const [location] = useLocation();
   usePrefetchTechRates(user?.id);
 
   if (isLoading) {
@@ -202,6 +207,13 @@ function Router() {
     );
   }
 
+  if (user.workspace?.onboardingStatus !== "complete") {
+    return location === "/onboarding" ? <Onboarding /> : <Redirect to="/onboarding" />;
+  }
+  if (location === "/onboarding") {
+    return <Redirect to="/" />;
+  }
+
   return (
     <Switch>
       <Route path="/sign-in/*?">
@@ -215,6 +227,36 @@ function Router() {
       </Route>
       <Route component={AppRouter} />
     </Switch>
+  );
+}
+
+function SessionProviders() {
+  const { userId, isLoaded } = useClerkAuth();
+  const identity = userId ?? null;
+  const [readyIdentity, setReadyIdentity] = useState<string | null | undefined>(undefined);
+
+  useEffect(() => {
+    if (!isLoaded) return;
+    // No cached workspace data or calculator state survives an identity change.
+    queryClient.clear();
+    setReadyIdentity(identity);
+  }, [identity, isLoaded]);
+
+  if (!isLoaded || readyIdentity !== identity) {
+    return <div className="flex min-h-screen items-center justify-center"><Loader2 className="h-8 w-8 animate-spin" /></div>;
+  }
+  return (
+    <QueryClientProvider client={queryClient}>
+      <TooltipProvider>
+        <AuthProvider key={identity ?? "signed-out"}>
+          <CalculatorProvider>
+            <VersionCheck />
+            <Toaster />
+            <Router />
+          </CalculatorProvider>
+        </AuthProvider>
+      </TooltipProvider>
+    </QueryClientProvider>
   );
 }
 
@@ -232,30 +274,20 @@ function ClerkApp() {
         signIn: {
           start: {
             title: "Welcome back",
-            subtitle: "Sign in to access your private pricing workspace",
+            subtitle: "Sign in to access Pricebook Calc",
           },
         },
         signUp: {
           start: {
-            title: "Create your private workspace",
-            subtitle: "Save your pricing settings and quotes in your own account",
+            title: "Create a Pricebook Calc account",
+            subtitle: "Your workspace setup starts after you sign in",
           },
         },
       }}
       routerPush={(to) => setLocation(stripBase(to))}
       routerReplace={(to) => setLocation(stripBase(to), { replace: true })}
     >
-      <QueryClientProvider client={queryClient}>
-        <TooltipProvider>
-          <AuthProvider>
-            <CalculatorProvider>
-              <VersionCheck />
-              <Toaster />
-              <Router />
-            </CalculatorProvider>
-          </AuthProvider>
-        </TooltipProvider>
-      </QueryClientProvider>
+      <SessionProviders />
     </ClerkProvider>
   );
 }

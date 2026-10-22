@@ -17,7 +17,6 @@ import { toPng } from "html-to-image";
 import { useToast } from "@/hooks/use-toast";
 
 export default function Calculator() {
-  const { settings, isLoading: settingsLoading } = useSettings();
   const createQuote = useCreateQuote();
   const { toast } = useToast();
   const { isPriceGated } = useAuth();
@@ -26,6 +25,7 @@ export default function Calculator() {
   const [hasInitialized, setHasInitialized] = useState(false);
   const [selectedTenantId, setSelectedTenantId] = useState<number | null>(null);
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
+  const { settings, isLoading: settingsLoading } = useSettings(selectedTenantId);
 
   // Destructure calculator state for easier access
   const { materials, equipment, salesTaxPercent, laborMode, laborHours, numTechs, laborPercent, targetMe, discount, discountMode, subcontractor, crane, permit, roundUp, oemRebate, utilityRebate } = calcState;
@@ -232,6 +232,7 @@ export default function Calculator() {
     if (!settings) return;
 
     createQuote.mutate({
+      taxRateUsedPercent: salesTaxPercent,
       title: quoteTitle || "Untitled Quote",
       tenantId: selectedTenantId,
       materialsCost: matVal.toString(),
@@ -282,6 +283,7 @@ export default function Calculator() {
 
   const handleReveal = async (jobNumber: string, customerName: string) => {
     await createQuote.mutateAsync({
+      taxRateUsedPercent: salesTaxPercent,
       title: jobNumber,
       customerName: customerName || null,
       tenantId: selectedTenantId,

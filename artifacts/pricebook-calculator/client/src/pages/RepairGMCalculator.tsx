@@ -46,7 +46,6 @@ function computeRecommendedLaborRate(s: Settings): number {
 }
 
 export default function RepairGMCalculator() {
-  const { settings, isLoading: settingsLoading } = useSettings();
   const { toast } = useToast();
   const { isPriceGated, isReporting } = useAuth();
   const createQuote = useCreateQuote();
@@ -70,6 +69,7 @@ export default function RepairGMCalculator() {
   const [targetGm, setTargetGm] = useState("");
   const [roundUp, setRoundUp] = useState(false);
   const [hasInitialized, setHasInitialized] = useState(false);
+  const { settings, isLoading: settingsLoading } = useSettings(selectedTenantId);
 
   useEffect(() => {
     if (settings && !hasInitialized) {
@@ -270,6 +270,7 @@ export default function RepairGMCalculator() {
 
   const handleSave = () => {
     createQuote.mutate({
+      taxRateUsedPercent: salesTaxPercent,
       title: quoteTitle || "Untitled Repair GM Quote",
       tenantId: selectedTenantId,
       materialsCost: partsVal.toString(),
@@ -306,6 +307,7 @@ export default function RepairGMCalculator() {
 
   const handleReveal = async (jobNumber: string, customerName: string) => {
     await createQuote.mutateAsync({
+      taxRateUsedPercent: salesTaxPercent,
       title: jobNumber,
       customerName: customerName || null,
       tenantId: selectedTenantId,

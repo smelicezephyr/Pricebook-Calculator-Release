@@ -852,7 +852,7 @@ export async function processQueuedPush(historyId: number): Promise<void> {
     return;
   }
 
-  const tenant = await storage.getTenant(historyItem.tenantId);
+  const tenant = await storage.getTenantWithCredentials(historyItem.tenantId, historyItem.workspaceId ?? undefined);
   if (!tenant) {
     console.log(`[PushQueue] Tenant ${historyItem.tenantId} not found`);
     await storage.updatePushHistory(historyId, {

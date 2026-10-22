@@ -21,6 +21,13 @@ export interface CurrentUser {
   pushPermission: "both" | "reprice_only" | "add_new_only";
   emailNotifications: boolean;
   createdAt: string | null;
+  workspace: {
+    id: number;
+    name: string;
+    onboardingStatus: "not_started" | "in_progress" | "complete";
+    onboardingStep: number;
+    tenantCount: number;
+  } | null;
 }
 
 interface AuthContextType {

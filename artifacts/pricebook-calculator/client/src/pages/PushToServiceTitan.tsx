@@ -137,7 +137,6 @@ interface Category {
 
 export default function PushToServiceTitan() {
   const { tenants, isLoading: isTenantsLoading } = useTenants();
-  const { settings } = useSettings();
   const { user, isAdmin } = useAuth();
   const pushPermission = isAdmin ? "both" : (user?.pushPermission ?? "both");
   const [, setLocation] = useLocation();
@@ -226,6 +225,7 @@ export default function PushToServiceTitan() {
   };
 
   const [selectedTenantId, setSelectedTenantId] = useState<number | null>(null);
+  const { settings } = useSettings(selectedTenantId);
   const [connectionStatus, setConnectionStatus] = useState<'idle' | 'testing' | 'connected' | 'failed'>('idle');
   const [categories, setCategories] = useState<Category[]>([]);
   const [selectedCategories, setSelectedCategories] = useState<Set<number>>(new Set());

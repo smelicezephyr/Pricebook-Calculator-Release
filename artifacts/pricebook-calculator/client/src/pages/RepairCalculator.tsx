@@ -46,7 +46,6 @@ function computeRecommendedLaborRate(s: Settings): number {
 }
 
 export default function RepairCalculator() {
-  const { settings, isLoading: settingsLoading } = useSettings();
   const { setRepairState } = useCalculatorState();
   const createQuote = useCreateQuote();
   const { toast } = useToast();
@@ -71,6 +70,7 @@ export default function RepairCalculator() {
   const [roundUp, setRoundUp] = useState(false);
   const [selectedTenantId, setSelectedTenantId] = useState<number | null>(null);
   const [laborMode, setLaborMode] = useState<"dollars" | "percent">("dollars");
+  const { settings, isLoading: settingsLoading } = useSettings(selectedTenantId);
 
   const markupOptions = Array.from({ length: 30 }, (_, i) => 300 - i * 10);
 
@@ -236,6 +236,7 @@ export default function RepairCalculator() {
 
   const handleSave = () => {
     createQuote.mutate({
+      taxRateUsedPercent: salesTaxPercent,
       title: quoteTitle || "Untitled Repair Quote",
       tenantId: selectedTenantId,
       materialsCost: partsTotal.toString(),
@@ -267,6 +268,7 @@ export default function RepairCalculator() {
 
   const handleReveal = async (jobNumber: string, customerName: string) => {
     await createQuote.mutateAsync({
+      taxRateUsedPercent: salesTaxPercent,
       title: jobNumber,
       customerName: customerName || null,
       tenantId: selectedTenantId,

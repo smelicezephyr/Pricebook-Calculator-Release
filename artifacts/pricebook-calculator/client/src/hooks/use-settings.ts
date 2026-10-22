@@ -2,23 +2,47 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@shared/routes";
 import type { InsertSettings } from "@shared/schema";
 import { useToast } from "@/hooks/use-toast";
+import { computeTenantRecommendedLaborRate } from "@/lib/labor-rate";
 
-export function useSettings() {
+export function useSettings(tenantId?: number | null) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
   const settingsQuery = useQuery({
-    queryKey: [api.settings.get.path],
+    queryKey: [api.settings.get.path, tenantId ?? null],
     queryFn: async () => {
       const res = await fetch(api.settings.get.path, { credentials: "include" });
       if (!res.ok) throw new Error("Failed to fetch settings");
-      return api.settings.get.responses[200].parse(await res.json());
+      const settings = api.settings.get.responses[200].parse(await res.json());
+      if (tenantId == null) return settings;
+
+      let rate = 0;
+      try {
+        const rateResponse = await fetch(`/api/servicetitan/${tenantId}/highest-tech-rate`, { credentials: "include" });
+        if (rateResponse.ok) {
+          const result = await rateResponse.json() as { rate?: number };
+          if (typeof result.rate === "number" && Number.isFinite(result.rate) && result.rate > 0) {
+            rate = result.rate;
+          }
+        }
+      } catch {
+        // Keep calculations tenant-scoped when payroll is unavailable; never fall back to another tenant's rate.
+      }
+
+      return {
+        ...settings,
+        highestTechRate: rate > 0 ? String(rate) : "0.00",
+        laborHourlyRate: String(computeTenantRecommendedLaborRate(rate, settings)),
+      };
     },
   });
 
   const updateSettingsMutation = useMutation({
-    mutationFn: async (data: InsertSettings) => {
-      const res = await fetch(api.settings.update.path, {
+    mutationFn: async ({ data, tenantId }: { data: InsertSettings; tenantId?: number }) => {
+      const url = tenantId == null
+        ? api.settings.update.path
+        : `${api.settings.update.path}?tenantId=${encodeURIComponent(tenantId)}`;
+      const res = await fetch(url, {
         method: api.settings.update.method,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(data),
@@ -73,7 +97,8 @@ export function useSettings() {
     settings: settingsQuery.data,
     isLoading: settingsQuery.isLoading,
     isError: settingsQuery.isError,
-    updateSettings: updateSettingsMutation.mutate,
+    updateSettings: (data: InsertSettings, selectedTenantId?: number | null) =>
+      updateSettingsMutation.mutate({ data, ...(selectedTenantId != null ? { tenantId: selectedTenantId } : {}) }),
     isUpdating: updateSettingsMutation.isPending,
     silentUpdateSettings: silentUpdateSettingsMutation.mutate,
   };

@@ -257,6 +257,9 @@ export function Navigation() {
               </div>
             )}
 
+            {/* Workspace owner tenant management (admins see it under Admin) */}
+            {!isAdmin && user?.workspace && navLink("/tenants", "ServiceTitan Connections", Building2)}
+
             {/* Admin section */}
             {isAdmin && (
               <div className="pt-2">

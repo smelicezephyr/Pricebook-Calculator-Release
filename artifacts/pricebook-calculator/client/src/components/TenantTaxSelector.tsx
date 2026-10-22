@@ -1,37 +1,14 @@
 import { useEffect, useRef } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { useTenants } from "@/hooks/use-tenants";
 import { useSettings } from "@/hooks/use-settings";
 import { useAuth } from "@/contexts/AuthContext";
-import { apiRequest } from "@/lib/queryClient";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Building2 } from "lucide-react";
-import { ZEPHYR_STANDARDS } from "@shared/schema";
-import type { Tenant, Location, Settings } from "@shared/schema";
+import type { Tenant, Location } from "@shared/schema";
 
 const LAST_TENANT_KEY = "pbc_last_active_tenant_id";
-
-/** Mirrors the formula in Settings.tsx — computes the recommended billing labor rate
- *  from the highest tech pay rate and the user's overhead / profit targets. */
-function computeRecommendedLaborRate(techRate: number, s: Settings): number {
-  const burdenPct = parseFloat(s.laborBurdenPercent) / 100 || 0;
-  const overheadPct = ZEPHYR_STANDARDS.TARGET_OVERHEAD_PCT / 100;
-  const opProfitPct = ZEPHYR_STANDARDS.TARGET_OPERATING_PROFIT_PCT / 100;
-  const billableUtil = ZEPHYR_STANDARDS.BILLABLE_UTILIZATION_PCT / 100;
-  const annualPaidHours = ZEPHYR_STANDARDS.ANNUAL_PAID_HOURS;
-  const annualBillableHours = annualPaidHours * billableUtil;
-  const truckCost = ZEPHYR_STANDARDS.ANNUAL_TRUCK_FIELD_COST;
-  const rounding = ZEPHYR_STANDARDS.ROUNDING_INCREMENT;
-
-  const burdenedWage = techRate * (1 + burdenPct);
-  const laborCostPerBillHr = billableUtil > 0 ? burdenedWage / billableUtil : 0;
-  const truckCostPerBillHr = annualBillableHours > 0 ? truckCost / annualBillableHours : 0;
-  const directCost = laborCostPerBillHr + truckCostPerBillHr;
-  const recoveryMargin = 1 - overheadPct - opProfitPct;
-  const raw = recoveryMargin > 0 ? directCost / recoveryMargin : 0;
-  return rounding > 0 ? Math.ceil(raw / rounding) * rounding : raw;
-}
 
 function normalize(s: string) {
   return s.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -78,21 +55,9 @@ export function TenantTaxSelector({
 }: TenantTaxSelectorProps) {
   const { tenants } = useTenants();
   const { user } = useAuth();
-  const { settings } = useSettings();
+  const { settings } = useSettings(selectedTenantId);
   const { data: locations = [] } = useQuery<Location[]>({ queryKey: ["/api/locations"] });
-  const queryClient = useQueryClient();
   const autoAppliedRef = useRef(false);
-
-  // React Query caches the rate per tenant — switching back to a previously-seen
-  // tenant is instant (no network round-trip). staleTime matches the server-side
-  // cache TTL so we don't over-fetch.
-  const { data: rateData } = useQuery<{ rate: number; technicianName?: string; technicianCount?: number }>({
-    queryKey: ["/api/servicetitan", selectedTenantId, "highest-tech-rate"],
-    enabled: !!selectedTenantId,
-    staleTime: 60 * 60 * 1000,  // 1 hour — matches server cache TTL
-    gcTime: 2 * 60 * 60 * 1000,
-    retry: false,
-  });
 
   const applyTenantTax = (tenant: Tenant | undefined) => {
     if (!tenant) return;
@@ -135,26 +100,6 @@ export function TenantTaxSelector({
     applyTenantTax(tenant);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedTenantId, locations]);
-
-  // When the rate arrives (from React Query cache instantly, or network on first
-  // fetch), persist it to settings so all calculator pages reflect the new value.
-  // The equality guard prevents an infinite PUT loop when settings already match.
-  useEffect(() => {
-    if (!rateData || !settings || !selectedTenantId) return;
-    const rate = rateData.rate;
-    if (typeof rate !== "number" || rate <= 0) return;
-    if (parseFloat(settings.highestTechRate || "0") === rate) return; // already up-to-date
-
-    const { id: _id, ...settingsForUpdate } = settings as any;
-    const recommendedRate = computeRecommendedLaborRate(rate, settings!);
-    const updates: Record<string, string> = { highestTechRate: String(rate) };
-    if (recommendedRate > 0) updates.laborHourlyRate = String(recommendedRate);
-
-    apiRequest("PUT", "/api/settings", { ...settingsForUpdate, ...updates })
-      .then(() => queryClient.invalidateQueries({ queryKey: ["/api/settings"] }))
-      .catch(() => {}); // Silent fail — never blocks the calculator UI
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rateData, selectedTenantId]);
 
   if (tenants.length === 0) return null;
 

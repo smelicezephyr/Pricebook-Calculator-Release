@@ -1,7 +1,7 @@
 import passport from "passport";
 import { Strategy as GoogleStrategy } from "passport-google-oauth20";
 import { storage } from "./storage";
-import type { User } from "@shared/schema";
+import type { User, Workspace } from "@shared/schema";
 
 declare global {
   namespace Express {
@@ -15,6 +15,9 @@ declare global {
       pushPermission: "both" | "reprice_only" | "add_new_only";
       emailNotifications: boolean;
       createdAt: Date | null;
+    }
+    interface Request {
+      workspace?: Workspace;
     }
   }
 }

@@ -23,7 +23,6 @@ const formatPercent = (val: number) =>
 type ReverseMode = "system" | "repair";
 
 export default function ReverseCalculator() {
-  const { settings, isLoading: settingsLoading } = useSettings();
   const { state: calcState, repairState } = useCalculatorState();
   const { toast } = useToast();
 
@@ -70,6 +69,8 @@ export default function ReverseCalculator() {
   const [repairSelectedTenantId, setRepairSelectedTenantId] = useState<number | null>(null);
 
   const [hasInitialized, setHasInitialized] = useState(false);
+  const activeTenantId = mode === "system" ? selectedTenantId : repairSelectedTenantId;
+  const { settings, isLoading: settingsLoading } = useSettings(activeTenantId);
 
   useEffect(() => {
     if (settings && !hasInitialized) {

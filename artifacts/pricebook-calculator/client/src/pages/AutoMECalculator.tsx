@@ -19,7 +19,6 @@ const formatCurrency = (val: number) =>
 const formatPercent = (val: number) => `${val.toFixed(2)}%`;
 
 export default function AutoMECalculator() {
-  const { settings, isLoading: settingsLoading } = useSettings();
   const { isPriceGated, isReporting } = useAuth();
   const createQuote = useCreateQuote();
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
@@ -30,6 +29,7 @@ export default function AutoMECalculator() {
   const [equipment, setEquipment] = useState("");
   const [salesTaxPercent, setSalesTaxPercent] = useState("6.35");
   const [selectedTenantId, setSelectedTenantId] = useState<number | null>(null);
+  const { settings, isLoading: settingsLoading } = useSettings(selectedTenantId);
   const [laborMode, setLaborMode] = useState<"hours" | "percent">("percent");
   const [laborHours, setLaborHours] = useState("");
   const [numTechs, setNumTechs] = useState("1");
@@ -206,6 +206,7 @@ export default function AutoMECalculator() {
 
   const handleReveal = async (jobNumber: string, customerName: string) => {
     await createQuote.mutateAsync({
+      taxRateUsedPercent: salesTaxPercent,
       title: jobNumber,
       customerName: customerName || null,
       tenantId: selectedTenantId,
@@ -226,6 +227,7 @@ export default function AutoMECalculator() {
 
   const handleSave = () => {
     createQuote.mutate({
+      taxRateUsedPercent: salesTaxPercent,
       title: quoteTitle || "Untitled System Quote",
       tenantId: selectedTenantId,
       materialsCost: matVal.toString(),

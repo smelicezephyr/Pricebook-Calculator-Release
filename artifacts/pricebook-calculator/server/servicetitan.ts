@@ -1,4 +1,5 @@
 import type { Tenant } from "@shared/schema";
+import { createHash } from "node:crypto";
 
 interface TokenResponse {
   access_token: string;
@@ -96,7 +97,7 @@ interface PricebookEquipment {
   materials?: Array<{ id: number; name?: string; cost: number; quantity: number }>;
 }
 
-const tokenCache: Map<number, { token: string; expiresAt: number }> = new Map();
+const tokenCache: Map<string, { token: string; expiresAt: number }> = new Map();
 
 const serviceTitanFieldLabels: Record<string, string> = {
   account: "General ledger account",
@@ -160,13 +161,18 @@ export class ServiceTitanAPI {
   }
 
   async getAccessToken(): Promise<string> {
-    const cached = tokenCache.get(this.tenant.id);
+    const cacheKey = createHash("sha256").update(JSON.stringify([
+      this.tenant.workspaceId, this.tenant.tenantId, this.tenant.clientId,
+      this.tenant.clientSecret, this.tenant.appKey,
+    ])).digest("hex");
+    const cached = tokenCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       return cached.token;
     }
 
     const response = await fetch(this.authUrl, {
       method: "POST",
+      signal: AbortSignal.timeout(15000),
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
       },
@@ -178,14 +184,14 @@ export class ServiceTitanAPI {
     });
 
     if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Failed to authenticate with ServiceTitan: ${error}`);
+      throw new Error(`Failed to authenticate with ServiceTitan (HTTP ${response.status}).`);
     }
 
     const data: TokenResponse = await response.json();
     const expiresAt = Date.now() + (data.expires_in - 60) * 1000;
     
-    tokenCache.set(this.tenant.id, {
+    if (tokenCache.size > 1000) tokenCache.clear();
+    tokenCache.set(cacheKey, {
       token: data.access_token,
       expiresAt,
     });
@@ -249,7 +255,7 @@ export class ServiceTitanAPI {
             friendlyMessage += `: ${errorText}`;
           }
         }
-        console.error(`[ServiceTitan] API error ${response.status} on ${endpoint}: ${errorText.substring(0, 500)}`);
+        console.error(`[ServiceTitan] API error ${response.status} on ${endpoint}`);
         throw new Error(friendlyMessage);
       }
 
@@ -574,11 +580,10 @@ export class ServiceTitanAPI {
    */
   async getHighestTechnicianRate(): Promise<{
     rate: number;
-    technicianName: string;
-    technicianCount: number;
   }> {
-    // id → { name, hourlyRate (if available directly from the list endpoint) }
-    const techMap = new Map<number, { name: string; rate: number | null }>();
+    // Keep only technician IDs needed for fallback lookups and their rates in memory.
+    // Names and per-technician compensation are never logged, returned, or persisted.
+    const techMap = new Map<number, number | null>();
 
     // Try list endpoints in priority order. Settings v2 technicians is the confirmed
     // working path and returns hourlyRate directly on each record.
@@ -594,7 +599,6 @@ export class ServiceTitanAPI {
     for (const source of listEndpoints) {
       if (techMap.size > 0) break;
       try {
-        console.log(`[ServiceTitan] Fetching technician list from: ${source}`);
         let page = 1;
         let hasMore = true;
         while (hasMore && page <= 20) {
@@ -607,89 +611,70 @@ export class ServiceTitanAPI {
           for (const rec of items) {
             const id: number | undefined =
               rec.id ?? rec.technicianId ?? rec.technician?.id ?? rec.employeeId;
-            const name: string =
-              rec.name ?? rec.displayName ?? rec.fullName ??
-              rec.technicianName ?? rec.technician?.name ??
-              `Technician ${id}`;
             // Skip inactive technicians — only price off active employees
             if (rec.active === false) continue;
             // hourlyRate is often embedded directly on the technician record
             const rate: number | null =
               rec.hourlyRate != null ? Number(rec.hourlyRate) : null;
-            if (id != null) techMap.set(id, { name, rate });
+            if (id != null) techMap.set(id, rate !== null && Number.isFinite(rate) && rate >= 0 ? rate : null);
           }
           hasMore = resp?.hasMore ?? resp?.more ?? false;
           page++;
         }
-        console.log(`[ServiceTitan] Found ${techMap.size} technicians from ${source}`);
-      } catch (err: any) {
-        console.log(`[ServiceTitan] ${source} failed: ${err?.message}`);
+      } catch {
+        // Try the next supported technician-list endpoint without logging API payloads.
       }
     }
 
     if (techMap.size === 0) {
       throw new Error(
-        "Could not retrieve a technician list from ServiceTitan. " +
-        "Enable the 'Settings' module (Technicians scope) on your API app at " +
-        "developer.servicetitan.io, then save."
+        "Could not retrieve technicians. Enable the Technicians read permission and check the tenant connection."
       );
     }
 
     // If all records already have hourlyRate, use them directly (fast path).
-    const allHaveRate = [...techMap.values()].every((t) => t.rate !== null);
-    const results: Array<{ rate: number; name: string }> = [];
+    const allHaveRate = [...techMap.values()].every((rate) => rate !== null);
+    const rates: number[] = [];
 
     if (allHaveRate) {
-      console.log("[ServiceTitan] Using hourlyRate embedded in technician records (no extra API calls needed)");
-      for (const { name, rate } of techMap.values()) {
-        results.push({ name, rate: rate! });
-      }
+      for (const rate of techMap.values()) rates.push(rate!);
     } else {
-      // Fall back: fetch per-tech payroll-settings for the rate
-      console.log("[ServiceTitan] Fetching payroll-settings per technician for hourlyRate");
+      // Fall back to per-technician payroll settings without retaining employee identities.
       const BATCH = 5;
-      const techEntries = [...techMap.entries()];
+      const techEntries = [...techMap.keys()];
       for (let i = 0; i < techEntries.length; i += BATCH) {
         const batch = techEntries.slice(i, i + BATCH);
         const settled = await Promise.allSettled(
-          batch.map(async ([techId, { name }]) => {
+          batch.map(async (techId) => {
             const settings = await this.request<any>(
               `/payroll/v2/tenant/${this.tenant.tenantId}/technicians/${techId}/payroll-settings`
             );
-            return { rate: Number(settings.hourlyRate ?? 0), name };
+            const rate = Number(settings.hourlyRate ?? 0);
+            if (!Number.isFinite(rate) || rate < 0) return null;
+            return rate;
           })
         );
         for (const r of settled) {
-          if (r.status === "fulfilled") results.push(r.value);
-          else console.warn("[ServiceTitan] payroll-settings fetch failed:", r.reason?.message ?? r.reason);
+          if (r.status === "fulfilled" && r.value !== null) rates.push(r.value);
         }
       }
     }
 
-    if (results.length === 0) {
+    if (rates.length === 0) {
       throw new Error(
-        `Found ${techMap.size} technician(s) but could not retrieve any hourlyRate values. ` +
-        "Ensure the Payroll Settings scope is enabled and technicians have pay rates configured."
+        "Could not retrieve technician pay rates. Enable the Payroll Settings read permission and confirm pay rates are configured."
       );
     }
 
-    const highest = results.reduce(
-      (best, cur) => (cur.rate > best.rate ? cur : best),
-      { rate: 0, name: "Unknown" }
-    );
+    const highestRate = Math.max(...rates);
 
-    if (highest.rate <= 0) {
+    if (highestRate <= 0) {
       throw new Error(
-        `Found ${techMap.size} technician(s) but all hourlyRate values are $0. ` +
-        "Ensure technician pay rates are entered in ServiceTitan."
+        "ServiceTitan returned no positive technician pay rate. Confirm pay rates are configured for the tenant."
       );
     }
 
-    return {
-      rate: highest.rate,
-      technicianName: highest.name,
-      technicianCount: techMap.size,
-    };
+    return { rate: highestRate };
   }
 
   async uploadServiceImage(serviceId: number, imageBuffer: Buffer, filename: string, mimeType: string): Promise<any> {

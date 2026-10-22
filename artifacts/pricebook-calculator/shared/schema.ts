@@ -1,10 +1,18 @@
-import { pgTable, text, serial, numeric, real, timestamp, boolean, integer, uniqueIndex } from "drizzle-orm/pg-core";
+import { pgTable, text, serial, numeric, real, timestamp, boolean, integer, uniqueIndex, varchar, json } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
+
+// Existing Passport sessions remain intact when applying schema changes.
+export const sessions = pgTable("session", {
+  sid: varchar("sid").primaryKey(),
+  sess: json("sess").notNull(),
+  expire: timestamp("expire", { precision: 6 }).notNull(),
+});
 
 // Locations (reference library for sales tax rates)
 export const locations = pgTable("locations", {
   id: serial("id").primaryKey(),
+  workspaceId: integer("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
   name: text("name").notNull(),
   salesTaxPercent: numeric("sales_tax_percent").notNull().default("0.00"),
   createdAt: timestamp("created_at").defaultNow(),
@@ -13,11 +21,29 @@ export const locations = pgTable("locations", {
 // ServiceTitan Tenants
 export const tenants = pgTable("tenants", {
   id: serial("id").primaryKey(),
+  workspaceId: integer("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
   name: text("name").notNull(),
   tenantId: text("tenant_id").notNull(),
   clientId: text("client_id").notNull(),
   clientSecret: text("client_secret").notNull(),
-  appKey: text("app_key").notNull(),
+  clientSecretEncrypted: text("client_secret_encrypted"),
+  appKey: text("app_key").notNull().default(""),
+  zipCode: text("zip_code"),
+  taxJurisdiction: text("tax_jurisdiction"),
+  taxCity: text("tax_city"),
+  taxState: text("tax_state"),
+  taxCounty: text("tax_county"),
+  taxStateRate: numeric("tax_state_rate"),
+  taxCountyRate: numeric("tax_county_rate"),
+  taxCityRate: numeric("tax_city_rate"),
+  taxDistrictRate: numeric("tax_district_rate"),
+  combinedTaxRate: numeric("combined_tax_rate"),
+  taxRateSource: text("tax_rate_source", { enum: ["taxjar", "manual", "servicetitan"] }),
+  taxStatus: text("tax_status", { enum: ["pending", "verified", "manual", "ambiguous", "unavailable"] }).notNull().default("pending"),
+  taxRetrievedAt: timestamp("tax_retrieved_at"),
+  taxEffectiveDate: text("tax_effective_date"),
+  taxManualOverride: boolean("tax_manual_override").notNull().default(false),
+  taxLastVerifiedAt: timestamp("tax_last_verified_at"),
   locationId: integer("location_id"),
   isActive: boolean("is_active").notNull().default(true),
   sortOrder: integer("sort_order").notNull().default(0),
@@ -40,6 +66,81 @@ export const users = pgTable("users", {
   createdAt: timestamp("created_at").defaultNow(),
 });
 
+// Private workspace owned by a Pricebook Calc account. Memberships support
+// future collaboration without implementing invitations or billing now.
+export const workspaces = pgTable("workspaces", {
+  id: serial("id").primaryKey(),
+  name: text("name").notNull(),
+  ownerUserId: integer("owner_user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  onboardingStatus: text("onboarding_status", { enum: ["not_started", "in_progress", "complete"] }).notNull().default("in_progress"),
+  onboardingStep: integer("onboarding_step").notNull().default(1),
+  serviceTitanScopesAcknowledged: boolean("service_titan_scopes_acknowledged").notNull().default(false),
+  tenantCount: integer("tenant_count").notNull().default(1),
+  serviceTitanAppKeyEncrypted: text("service_titan_app_key_encrypted"),
+  externalDataApplicationGuidEncrypted: text("external_data_application_guid_encrypted"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+}, (table) => ({
+  uniqueWorkspaceOwner: uniqueIndex("unique_workspace_owner").on(table.ownerUserId),
+}));
+
+export const workspaceMemberships = pgTable("workspace_memberships", {
+  id: serial("id").primaryKey(),
+  workspaceId: integer("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
+  userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  role: text("role", { enum: ["owner", "admin", "member"] }).notNull().default("owner"),
+  createdAt: timestamp("created_at").defaultNow(),
+}, (table) => ({
+  uniqueWorkspaceUser: uniqueIndex("unique_workspace_user").on(table.workspaceId, table.userId),
+}));
+
+// Draft credentials remain encrypted while onboarding is incomplete; completed
+// drafts are moved into the workspace-scoped tenants table.
+export const workspaceTenantDrafts = pgTable("workspace_tenant_drafts", {
+  id: serial("id").primaryKey(),
+  workspaceId: integer("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
+  position: integer("position").notNull().default(0),
+  name: text("name").notNull().default(""),
+  tenantId: text("tenant_id").notNull().default(""),
+  zipCode: text("zip_code").notNull().default(""),
+  clientId: text("client_id").notNull().default(""),
+  clientSecretEncrypted: text("client_secret_encrypted"),
+  connectionStatus: text("connection_status", { enum: ["not_tested", "connected", "invalid_credentials", "tenant_mismatch", "missing_information", "insufficient_permissions", "unavailable"] }).notNull().default("not_tested"),
+  connectionMessage: text("connection_message"),
+  taxStreet: text("tax_street"),
+  taxCity: text("tax_city"),
+  taxState: text("tax_state"),
+  taxCounty: text("tax_county"),
+  taxJurisdiction: text("tax_jurisdiction"),
+  taxStateRate: numeric("tax_state_rate"),
+  taxCountyRate: numeric("tax_county_rate"),
+  taxCityRate: numeric("tax_city_rate"),
+  taxDistrictRate: numeric("tax_district_rate"),
+  combinedTaxRate: numeric("combined_tax_rate"),
+  taxRateSource: text("tax_rate_source", { enum: ["taxjar", "manual", "servicetitan"] }),
+  taxStatus: text("tax_status", { enum: ["pending", "verified", "manual", "ambiguous", "unavailable"] }).notNull().default("pending"),
+  taxRetrievedAt: timestamp("tax_retrieved_at"),
+  taxEffectiveDate: text("tax_effective_date"),
+  taxManualOverride: boolean("tax_manual_override").notNull().default(false),
+  taxLastVerifiedAt: timestamp("tax_last_verified_at"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+}, (table) => ({
+  uniqueWorkspacePosition: uniqueIndex("unique_workspace_tenant_draft_position").on(table.workspaceId, table.position),
+}));
+
+// Stores only the highest technician hourly rate needed by the calculator,
+// isolated to its owning workspace and ServiceTitan tenant.
+export const tenantLaborRates = pgTable("tenant_labor_rates", {
+  id: serial("id").primaryKey(),
+  workspaceId: integer("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
+  tenantId: integer("tenant_id").notNull().references(() => tenants.id, { onDelete: "cascade" }),
+  highestTechRate: numeric("highest_tech_rate").notNull(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+}, (table) => ({
+  uniqueWorkspaceTenantRate: uniqueIndex("unique_workspace_tenant_labor_rate").on(table.workspaceId, table.tenantId),
+}));
+
 // Which tenants a "user"-role account can access
 export const userTenantAccess = pgTable("user_tenant_access", {
   id: serial("id").primaryKey(),
@@ -53,6 +154,7 @@ export const userTenantAccess = pgTable("user_tenant_access", {
 export const settings = pgTable("settings", {
   id: serial("id").primaryKey(),
   userId: integer("user_id").references(() => users.id, { onDelete: "cascade" }),
+  workspaceId: integer("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
   targetMePercent: numeric("target_me_percent").notNull().default("23.00"),
   salesTaxPercent: numeric("sales_tax_percent").notNull().default("6.35"),
   defaultTenantId: integer("default_tenant_id"),
@@ -87,11 +189,14 @@ export const settings = pgTable("settings", {
   targetOverheadPercent: numeric("target_overhead_percent").notNull().default("35.00"),
   targetOperatingProfitPercent: numeric("target_operating_profit_percent").notNull().default("14.00"),
   laborRateRoundingIncrement: numeric("labor_rate_rounding_increment").notNull().default("5"),
-});
+}, (table) => ({
+  uniqueWorkspaceSettings: uniqueIndex("unique_workspace_settings").on(table.workspaceId),
+}));
 
 // Push History for ServiceTitan
 export const pushHistory = pgTable("push_history", {
   id: serial("id").primaryKey(),
+  workspaceId: integer("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
   tenantId: integer("tenant_id").notNull(),
   status: text("status", { enum: ["pending", "in_progress", "completed", "failed", "cancelled", "reverted"] }).notNull().default("pending"),
   
@@ -137,6 +242,7 @@ export const pushHistory = pgTable("push_history", {
 export const quotes = pgTable("quotes", {
   id: serial("id").primaryKey(),
   userId: integer("user_id").references(() => users.id, { onDelete: "set null" }),
+  workspaceId: integer("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
   tenantId: integer("tenant_id").references(() => tenants.id, { onDelete: "set null" }),
   title: text("title").notNull().default("Untitled Quote"),
   customerName: text("customer_name"),
@@ -150,6 +256,8 @@ export const quotes = pgTable("quotes", {
   calculatedEstimatedLabor: numeric("calculated_estimated_labor").notNull(),
   calculatedMePercent: numeric("calculated_me_percent").notNull(),
   calculatedLaborRate: numeric("calculated_labor_rate"),
+  taxRateUsedPercent: numeric("tax_rate_used_percent"),
+  taxAssumptions: text("tax_assumptions"),
   
   // Other COGS
   subcontractorCost: numeric("subcontractor_cost").notNull().default("0.00"),
@@ -179,7 +287,11 @@ export const ZEPHYR_STANDARDS = {
   LABOR_BURDEN_PCT: 20,           // percentage (20 = 20%)
 } as const;
 
-export const insertSettingsSchema = createInsertSchema(settings).superRefine((data, ctx) => {
+export const insertSettingsSchema = createInsertSchema(settings).omit({
+  id: true,
+  userId: true,
+  workspaceId: true,
+}).superRefine((data, ctx) => {
   const toNum = (v: unknown, fallback = 0) => {
     const n = parseFloat(String(v ?? ""));
     return Number.isNaN(n) ? fallback : n;
@@ -200,10 +312,30 @@ export const insertSettingsSchema = createInsertSchema(settings).superRefine((da
 export const insertQuoteSchema = createInsertSchema(quotes).omit({ 
   id: true,
   userId: true,
+  workspaceId: true,
+  taxAssumptions: true,
   createdAt: true 
 });
 export const insertTenantSchema = createInsertSchema(tenants).omit({
   id: true,
+  workspaceId: true,
+  clientSecretEncrypted: true,
+  zipCode: true,
+  taxJurisdiction: true,
+  taxCity: true,
+  taxState: true,
+  taxCounty: true,
+  taxStateRate: true,
+  taxCountyRate: true,
+  taxCityRate: true,
+  taxDistrictRate: true,
+  combinedTaxRate: true,
+  taxRateSource: true,
+  taxStatus: true,
+  taxRetrievedAt: true,
+  taxEffectiveDate: true,
+  taxManualOverride: true,
+  taxLastVerifiedAt: true,
   createdAt: true,
   updatedAt: true,
 });
@@ -211,6 +343,24 @@ export const insertTenantSchema = createInsertSchema(tenants).omit({
 // Update schema makes credentials optional (keep existing if not provided)
 export const updateTenantSchema = createInsertSchema(tenants).omit({
   id: true,
+  workspaceId: true,
+  clientSecretEncrypted: true,
+  zipCode: true,
+  taxJurisdiction: true,
+  taxCity: true,
+  taxState: true,
+  taxCounty: true,
+  taxStateRate: true,
+  taxCountyRate: true,
+  taxCityRate: true,
+  taxDistrictRate: true,
+  combinedTaxRate: true,
+  taxRateSource: true,
+  taxStatus: true,
+  taxRetrievedAt: true,
+  taxEffectiveDate: true,
+  taxManualOverride: true,
+  taxLastVerifiedAt: true,
   createdAt: true,
   updatedAt: true,
 }).partial({
@@ -221,6 +371,7 @@ export const updateTenantSchema = createInsertSchema(tenants).omit({
 
 export const insertPushHistorySchema = createInsertSchema(pushHistory).omit({
   id: true,
+  workspaceId: true,
   createdAt: true,
   startedAt: true,
   completedAt: true,
@@ -250,6 +401,13 @@ export type InsertPushHistory = z.infer<typeof insertPushHistorySchema>;
 export type User = typeof users.$inferSelect;
 export type InsertUser = z.infer<typeof insertUserSchema>;
 export type UserTenantAccess = typeof userTenantAccess.$inferSelect;
+export type Workspace = typeof workspaces.$inferSelect;
+export type WorkspaceMembership = typeof workspaceMemberships.$inferSelect;
+export type WorkspaceTenantDraft = typeof workspaceTenantDrafts.$inferSelect;
+export type ServiceTitanTenant = Omit<Tenant, "clientSecret" | "appKey"> & {
+  clientSecret: string;
+  appKey: string;
+};
 
 // Login event log
 export const loginEvents = pgTable("login_events", {

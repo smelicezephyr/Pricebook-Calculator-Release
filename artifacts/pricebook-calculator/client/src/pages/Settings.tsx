@@ -17,6 +17,7 @@ import { useEffect, useState } from "react";
 import { useLocation } from "wouter";
 import { apiRequest } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
+import { ServiceTitanPermissionsGuide } from "@/components/ServiceTitanPermissions";
 import type { z } from "zod";
 
 type SettingsFormValues = z.infer<typeof insertSettingsSchema>;
@@ -64,7 +65,7 @@ const ZEPHYR_FORM_DEFAULTS = {
 };
 
 export default function Settings() {
-  const { settings, isLoading, updateSettings, isUpdating, silentUpdateSettings } = useSettings();
+  const { settings, isLoading, updateSettings, isUpdating } = useSettings();
   const { tenants } = useTenants();
   const { data: locations = [] } = useQuery<Location[]>({ queryKey: ["/api/locations"] });
   const queryClient = useQueryClient();
@@ -96,6 +97,7 @@ export default function Settings() {
 
   useEffect(() => {
     if (settings) {
+      const selectedTenantRate = form.getValues("highestTechRate");
       form.reset({
         targetMePercent: settings.targetMePercent,
         salesTaxPercent: settings.salesTaxPercent,
@@ -104,7 +106,7 @@ export default function Settings() {
         laborHourlyRate: settings.laborHourlyRate,
         laborPercent: settings.laborPercent,
         laborBurdenPercent: settings.laborBurdenPercent,
-        highestTechRate: settings.highestTechRate,
+        highestTechRate: selectedTenantRate,
         commissionPercent: settings.commissionPercent,
         commissionBurdenPercent: settings.commissionBurdenPercent,
         financingFeePercent: settings.financingFeePercent,
@@ -144,14 +146,14 @@ export default function Settings() {
     setIsFetchingRate(true);
     try {
       const res = await apiRequest("GET", `/api/servicetitan/${tenantId}/highest-tech-rate`);
-      const data = await res.json() as { rate: number; technicianName: string; technicianCount: number };
+      const data = await res.json() as { rate: number };
       if (typeof data.rate !== "number" || data.rate <= 0) {
         throw new Error("ServiceTitan returned an unexpected pay rate value. Please enter the rate manually.");
       }
       form.setValue("highestTechRate", String(data.rate), { shouldDirty: true, shouldValidate: true });
       toast({
         title: "Rate fetched",
-        description: `$${data.rate}/hr — ${data.technicianName} (${data.technicianCount} tech${data.technicianCount !== 1 ? "s" : ""} scanned)`,
+        description: `The selected tenant's highest hourly rate is $${data.rate}/hr.`,
       });
     } catch (err: any) {
       toast({
@@ -164,8 +166,8 @@ export default function Settings() {
     }
   }
 
-  // Auto-fetch whenever the page loads and a tenant is available — silently pre-fills the field
-  // and persists the new rate to the database so calculators always reflect the latest value
+  // Auto-fetch whenever the page loads and a tenant is available. The server stores
+  // this rate only for that tenant, never in workspace-wide settings.
   useEffect(() => {
     if (!settings || !tenants.length) return;
     const tenantId = settings.defaultTenantId ?? tenants[0]?.id;
@@ -175,9 +177,6 @@ export default function Settings() {
       .then((data: { rate: number }) => {
         if (typeof data.rate === "number" && data.rate > 0) {
           form.setValue("highestTechRate", String(data.rate), { shouldDirty: true, shouldValidate: true });
-          // Silently persist so calculator pages always load the latest rate
-          const currentValues = form.getValues();
-          silentUpdateSettings({ ...currentValues, ...ZEPHYR_FORM_DEFAULTS, highestTechRate: String(data.rate) });
         }
       })
       .catch(() => {}); // Silent fail — user can still type manually
@@ -187,7 +186,7 @@ export default function Settings() {
 
   const onSubmit = (data: SettingsFormValues) => {
     // Ensure Zephyr constants are always submitted, regardless of any form state
-    updateSettings({ ...data, ...ZEPHYR_FORM_DEFAULTS });
+    updateSettings({ ...data, ...ZEPHYR_FORM_DEFAULTS }, getActiveTenantId());
   };
 
   const formatCurrency = (val: number) =>
@@ -678,6 +677,14 @@ export default function Settings() {
           </form>
         </Form>
       </div>
+
+      <section id="servicetitan-connections" className="space-y-4 rounded-2xl border border-border bg-card p-6 shadow-sm">
+        <div>
+          <h2 className="text-lg font-semibold text-primary">ServiceTitan Connections</h2>
+          <p className="mt-1 text-sm text-muted-foreground">Required API Permissions</p>
+        </div>
+        <ServiceTitanPermissionsGuide />
+      </section>
 
     </div>
   );
