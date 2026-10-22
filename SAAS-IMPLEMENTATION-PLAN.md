@@ -13,7 +13,13 @@ Super Admin pricing console are implemented in development:
 - Administrator pricing controls, customer workspace/billing status, and closed
   public-registration, Checkout and live-launch controls.
 
-Stripe is not connected. Customer Checkout, provider reconciliation, paid
+Stripe's API connection is connected and a read-only balance request verified
+test mode. Its generic API connector provides proxy access, not the direct server
+credential required by stripe-replit-sync. The direct SDK/webhook setup is
+blocked pending an authorized test server key through Replit Secrets. No Stripe
+products, prices, customers, subscriptions or charges have been created.
+
+Customer Checkout, provider reconciliation, paid
 subscription changes, invitations, complete licensing enforcement and the
 remaining launch-readiness work below are not complete. No live charges,
 publication or production-enforcement activation is authorized.

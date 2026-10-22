@@ -2,3 +2,4 @@
 - [Credential key lifecycle](credential-key-lifecycle.md) — Keep encryption keys stable; session-secret rotation may require re-encryption. Separate ServiceTitan token caches by credentials.
 - [Platform administration](platform-administration.md) — Global role needs explicit stable-ID bootstrap; support is metadata-first, expiring, and audited. Never infer owner identity.
 - [Pre-launch SaaS scope](prelaunch-saas.md) — Stripe test-mode commercialization is authorized; prices are admin-configured and live billing/publication require explicit approval.
+- [Stripe connector boundary](stripe-connector-boundary.md) — Proxy API access is not direct SDK authentication; do not treat missing native credentials as a broken connection.
