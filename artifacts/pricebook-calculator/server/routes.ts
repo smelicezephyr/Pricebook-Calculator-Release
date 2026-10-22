@@ -141,6 +141,8 @@ export async function registerRoutes(
     res.setHeader("Cache-Control", "no-store");
     res.json({
       ...req.user,
+      entitlements: req.entitlements ?? null,
+      workspaceRole: req.workspaceRole ?? null,
       workspace: req.workspace ? {
         id: req.workspace.id,
         name: req.workspace.name,
@@ -156,8 +158,12 @@ export async function registerRoutes(
 
   app.get("/api/admin/users", requireAdmin, async (req, res) => {
     const allUsers = await storage.listUsers();
-    const memberIds = await storage.getWorkspaceUserIds(req.workspace!.id);
-    res.json(allUsers.filter((user) => memberIds.includes(user.id)));
+    const {rows:members}=await pool.query("SELECT user_id,role,app_role,push_permission FROM workspace_memberships WHERE workspace_id=$1",[req.workspace!.id]);
+    res.json(allUsers.filter(user=>members.some(m=>m.user_id===user.id)).map(user=>{
+      const member=members.find(m=>m.user_id===user.id)!;
+      return {...user,role:["owner","admin"].includes(member.role)?"admin":member.app_role??"user",
+        pushPermission:["owner","admin"].includes(member.role)?"both":member.push_permission};
+    }));
   });
 
   app.patch("/api/admin/users/:id/role", requireAdmin, async (req, res) => {
@@ -168,8 +174,12 @@ export async function registerRoutes(
       return res.status(400).json({ message: "Invalid role" });
     }
     const validRole = role as "everyone" | "user" | "manager" | "admin";
-    const updated = await storage.updateUserRole(id, validRole);
-    res.json(updated);
+    const {rows:[membership]}=await pool.query("SELECT role FROM workspace_memberships WHERE user_id=$1 AND workspace_id=$2",[id,req.workspace!.id]);
+    if(!membership)return res.status(403).json({message:"User is not a member of the selected workspace."});
+    if(membership.role==="owner"&&validRole!=="admin")return res.status(409).json({message:"Transfer workspace ownership before reducing its owner's administrative access."});
+    await pool.query("UPDATE workspace_memberships SET role=$3,app_role=$4 WHERE user_id=$1 AND workspace_id=$2",
+      [id,req.workspace!.id,membership.role==="owner"?"owner":validRole==="admin"?"admin":"member",validRole]);
+    res.json({...await storage.getUserById(id),role:validRole});
   });
 
   app.patch("/api/admin/users/:id/push-permission", requireAdmin, async (req, res) => {
@@ -180,8 +190,10 @@ export async function registerRoutes(
       return res.status(400).json({ message: "Invalid push permission" });
     }
     const validPermission = pushPermission as "both" | "reprice_only" | "add_new_only";
-    const updated = await storage.updateUserPushPermission(id, validPermission);
-    res.json(updated);
+    const {rows:[membership]}=await pool.query("UPDATE workspace_memberships SET push_permission=$3 WHERE user_id=$1 AND workspace_id=$2 RETURNING role,app_role",
+      [id,req.workspace!.id,validPermission]);
+    if(!membership)return res.status(403).json({message:"User is not a member of the selected workspace."});
+    res.json({...await storage.getUserById(id),role:["owner","admin"].includes(membership.role)?"admin":membership.app_role??"user",pushPermission:validPermission});
   });
 
   app.get("/api/admin/online-users", requireAdmin, async (req, res) => {

@@ -2,6 +2,7 @@ import { clerkClient, getAuth } from "@clerk/express";
 import type { RequestHandler } from "express";
 import { AccountLinkRequiredError, storage } from "./storage";
 import type { User } from "@shared/schema";
+import { pool } from "./db";
 
 function toRequestUser(user: User): Express.User {
   return {
@@ -43,6 +44,11 @@ export const bridgeClerkUser: RequestHandler = async (req, res, next) => {
     const googleAccount = clerkUser.externalAccounts.find(
       (account) => account.provider === "google",
     );
+    const {rows:[launch]}=await pool.query("SELECT public_registration_open FROM billing_launch_state WHERE id=1");
+    if(!launch?.public_registration_open){
+      const {rows:[legacy]}=await pool.query("SELECT id FROM users WHERE lower(email)=lower($1)",[primaryEmail.emailAddress]);
+      if(!legacy)return res.status(403).json({code:"registration_closed",message:"Pricebook Calc is preparing for launch. New workspace registration is not open yet. Existing accounts can still sign in."});
+    }
     const localUser = await storage.upsertClerkUser({
       clerkUserId,
       googleId: googleAccount?.providerUserId ?? null,

@@ -29,7 +29,7 @@ import {
   type WorkspaceTenantDraft,
   type ServiceTitanTenant,
 } from "@shared/schema";
-import { eq, desc, asc, and, inArray, sql } from "drizzle-orm";
+import { eq, desc, asc, and, inArray, sql, isNull } from "drizzle-orm";
 import { decryptCredential } from "./credentialEncryption";
 
 export class AccountLinkRequiredError extends Error {
@@ -165,7 +165,7 @@ export class DatabaseStorage implements IStorage {
     if (existing) return;
 
     const [userSettings] = await tx.select().from(settings)
-      .where(eq(settings.userId, userId))
+      .where(and(eq(settings.userId, userId), isNull(settings.workspaceId)))
       .limit(1);
     if (userSettings) {
       await tx.update(settings)

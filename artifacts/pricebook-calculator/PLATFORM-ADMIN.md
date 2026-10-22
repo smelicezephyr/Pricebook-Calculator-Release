@@ -51,8 +51,9 @@ Ownership transfers, suspension/reactivation, credential replacement, platform
 settings, and support activation require a Clerk verification within ten minutes.
 If session verification-age claims are unavailable, the server fails closed:
 reauthenticate using Clerk before retrying. Ownership transfers require an active
-existing account that does not own another workspace (the existing data model's
-one-owner-workspace constraint). Existing data is neither merged nor deleted.
+existing account. An account may own multiple workspaces, each independently
+billed; transfers do not merge settings, ServiceTitan connections, subscriptions
+or pricing agreements. Existing data is neither merged nor deleted.
 All mutation requests require a session-bound CSRF token and same-origin request.
 Application-key replacement applies to the workspace's shared application key,
 not just the selected ServiceTitan tenant; it invalidates all peer connection and

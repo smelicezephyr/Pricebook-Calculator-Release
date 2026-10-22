@@ -19,6 +19,8 @@ import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/contexts/AuthContext";
 import { paGet, paSend, qs, errorText, fmtDate, PlatformApiError, type ListEnvelope } from "@/lib/platformAdmin";
 import clsx from "clsx";
+import BillingAdminPanel from "@/components/billing/BillingAdminPanel";
+import { customerBillingRequest } from "@/lib/billing";
 
 /* ---------- types ---------- */
 type Overview = Record<string, number | unknown> & { definitions?: Record<string, string> };
@@ -67,6 +69,7 @@ const SECTIONS = [
   { id: "onboarding", label: "Onboarding", icon: ListChecks },
   { id: "audit", label: "Audit Logs", icon: ScrollText },
   { id: "settings", label: "Platform Settings", icon: SlidersHorizontal },
+  { id: "billing", label: "Billing", icon: ShieldCheck },
 ] as const;
 type SectionId = (typeof SECTIONS)[number]["id"];
 
@@ -872,6 +875,11 @@ export default function PlatformAdmin() {
           <span className="font-display font-bold tracking-tight">Platform Administration</span>
           <span className="hidden sm:inline text-xs text-slate-400 border-l border-slate-700 pl-3">Pricebook Calc · {user?.email}</span>
           <div className="ml-auto flex items-center gap-2">
+            <a href={`${import.meta.env.BASE_URL.replace(/\/$/,"")}/subscription`} className="text-sm text-slate-300 hover:text-white">Workspaces & Billing</a>
+            <Button size="sm" variant="ghost" className="text-slate-300 hover:text-white hover:bg-white/10" onClick={async()=>{
+              try{await customerBillingRequest("/preview",{enabled:true});window.location.assign(import.meta.env.BASE_URL);}
+              catch(error){window.alert(errorText(error));}
+            }}>Preview as customer</Button>
             <Button size="sm" variant="ghost" className="text-slate-300 hover:text-white hover:bg-white/10 h-8 w-8 p-0" onClick={() => qc.invalidateQueries({ queryKey: ["platform-admin"] })} data-testid="button-refresh-all"><RefreshCw size={15} /></Button>
             {canUseApp && (
               <Link href="/" className="inline-flex items-center gap-1.5 text-sm text-slate-300 hover:text-white" data-testid="link-back-to-app">
@@ -901,6 +909,7 @@ export default function PlatformAdmin() {
         {section === "onboarding" && <WorkspacesSection onOpen={setWsId} onboardingMode />}
         {section === "audit" && <AuditSection />}
         {section === "settings" && <SettingsSection confirm={setSpec} />}
+        {section === "billing" && <BillingAdminPanel />}
       </main>
 
       <WorkspaceSheet id={wsId} onClose={() => setWsId(null)} confirm={setSpec} support={session} />

@@ -2,9 +2,28 @@
 
 ## Status and authority
 
-Architecture assessment and proposed implementation plan. No subscription schema,
-billing enforcement, customer pricing, Stripe resources, or launch controls have
-been implemented by this assessment.
+Architecture assessment is complete. The workspace billing foundation and initial
+Super Admin pricing console are implemented in development:
+
+- Multiple independently owned workspaces, validated switching, selected-workspace
+  permissions and independently allocated settings.
+- Workspace-owned subscription/contract records, immutable pricing versions,
+  negotiated agreement drafts, audited Enterprise/complimentary authorization,
+  unpaid-access enforcement and explicit customer-preview mode.
+- Administrator pricing controls, customer workspace/billing status, and closed
+  public-registration, Checkout and live-launch controls.
+
+Stripe is not connected. Customer Checkout, provider reconciliation, paid
+subscription changes, invitations, complete licensing enforcement and the
+remaining launch-readiness work below are not complete. No live charges,
+publication or production-enforcement activation is authorized.
+
+Verification: all 16 backend tests and the production build pass. Changed modules
+have no TypeScript errors; the repository's pre-existing TypeScript errors remain.
+The signed-out registration gate and clean-session sign-in form were checked in
+the browser. Authenticated browser switching could not be checked because no
+existing normal test identity was available; the isolated HTTP tests exercise
+switching, membership/role isolation and independent subscription access.
 
 The Pre-Launch SaaS Implementation Clarification takes precedence over the earlier
 complete SaaS specification where they differ. This is an unpublished product
@@ -47,8 +66,8 @@ subscription-enforcement activation is authorized.
   currently chooses an owned/first membership workspace implicitly. It must resolve
   a validated, explicit active workspace for every workspace-scoped operation.
 - A unique owner constraint currently allows one owned workspace per account.
-  Whether to retain that constraint or permit several separately billed owned
-  workspaces is an open product decision.
+  The owner approved multiple separately billed owned workspaces. Remove only this
+  uniqueness constraint; preserve ownership of every existing workspace.
 - Some existing administrative routes still use legacy user-level roles. Before
   collaboration opens, authorization must resolve the active workspace's role and
   tenant permissions; legacy admin status must not confer authority in a newly
@@ -270,9 +289,7 @@ credentials, connecting Stripe, or returning from Checkout.
 
 ## Open architecture decision
 
-Can one account own multiple independently billed workspaces, or retain one owned
-workspace while joining other Business/Enterprise workspaces?
-
-Both designs support the required multi-workspace membership and avoid charging
-invited members for an unnecessary personal subscription. This decision affects
-ownership constraints and workspace-creation UI, not ownership of existing records.
+Resolved: a user may own multiple workspaces and join additional workspaces.
+Every workspace has independent billing/subscription configuration, entitlements,
+ServiceTitan connections, negotiated prices and permissions, all resolved against
+the selected workspace. Existing ownership records remain unchanged.

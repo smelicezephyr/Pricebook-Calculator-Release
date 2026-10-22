@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
+import type { Entitlements } from "@shared/billing";
 
 const AUTH_MARKER_KEY = "pricebookcalc.authenticated";
 
@@ -12,6 +13,8 @@ export function clearAuthSessionMarker() {
 }
 
 export interface CurrentUser {
+  entitlements?: Entitlements | null;
+  workspaceRole?: "owner" | "admin" | "member" | null;
   id: number;
   googleId: string | null;
   email: string;
@@ -57,6 +60,7 @@ const AuthContext = createContext<AuthContextType | null>(null);
 export function AuthProvider({ children }: { children: ReactNode }) {
   const { data: user, isLoading, error } = useQuery<CurrentUser | null>({
     queryKey: ["/api/auth/me"],
+    refetchInterval: 30_000,
     queryFn: async () => {
       const res = await fetch("/api/auth/me", { credentials: "include" });
       if (res.status === 401) return null;

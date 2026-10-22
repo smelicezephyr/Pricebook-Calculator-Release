@@ -166,8 +166,6 @@ export function registerPlatformAdmin(app: Express) {
       const owner=(await client.query("SELECT id FROM users WHERE id=$1 AND app_status='active' FOR UPDATE",[ownerId])).rows[0];
       if (!owner) return {error:"Choose an existing active account.",status:400};
       if (workspace.owner_user_id===ownerId) return {error:"This account already owns the workspace.",status:409};
-      const other=(await client.query("SELECT id FROM workspaces WHERE owner_user_id=$1 AND id!=$2",[ownerId,id])).rows[0];
-      if (other) return {error:"The selected account already owns another workspace. Ownership is limited to one workspace per account; no data was moved.",status:409};
       await client.query("UPDATE workspaces SET owner_user_id=$1,updated_at=now() WHERE id=$2",[ownerId,id]);
       await client.query("UPDATE workspace_memberships SET role='admin' WHERE workspace_id=$1 AND user_id=$2",[id,workspace.owner_user_id]);
       await client.query(`INSERT INTO workspace_memberships(workspace_id,user_id,role) VALUES($1,$2,'owner')

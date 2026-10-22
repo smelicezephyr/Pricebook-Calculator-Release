@@ -29,6 +29,17 @@ eight-step ServiceTitan wizard. Invited members use their inviting workspace's
 subscription. The Super Admin is exempt, while customer-preview mode must enforce
 normal customer restrictions.
 
+A user may own multiple separately billed workspaces and be a member of additional
+workspaces. Switching, entitlements, ServiceTitan connections, pricing overrides,
+and permissions must all be scoped to the selected workspace, even with a shared owner.
+
+**Why:** The user explicitly selected multiple owned workspaces and clarified that
+subscriptions and billing configurations must be independent.
+
+**How to apply:** Never share a subscription, contract, administrator permission,
+settings record or tenant access merely because workspaces have the same owner.
+Preserve ownership of existing workspaces when expanding the creation model.
+
 Do not publish, activate live Stripe billing, or enable production subscription
 enforcement without explicit owner approval after launch-readiness checks.
 

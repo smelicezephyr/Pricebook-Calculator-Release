@@ -18,6 +18,8 @@ import { bridgeClerkUser } from "./clerkAuth";
 import { attachWorkspace } from "./workspaceAuth";
 import { refreshPlatformIdentity } from "./platformSecurity";
 import { registerPlatformAdmin } from "./platformAdmin";
+import { initializeBillingFoundation, enforceWorkspaceSubscription } from "./billingState";
+import { registerBillingAdmin, registerCustomerBilling } from "./billingRoutes";
 
 const app = express();
 const httpServer = createServer(app);
@@ -128,6 +130,13 @@ app.use((req, res, next) => {
     })
   );
 
+  await initializeBillingFoundation();
+  app.get("/api/launch-status",async(_req,res)=>{
+    res.setHeader("Cache-Control","no-store");
+    const {rows:[state]}=await pool.query("SELECT public_registration_open FROM billing_launch_state WHERE id=1");
+    res.json({publicRegistrationOpen:state?.public_registration_open===true});
+  });
+
   // Passport auth
   configurePassport();
   app.use(passport.initialize());
@@ -145,6 +154,7 @@ app.use((req, res, next) => {
   app.use("/api", bridgeClerkUser);
   app.use("/api", refreshPlatformIdentity);
   // Platform authorization is independent of workspace membership and setup.
+  registerBillingAdmin(app);
   registerPlatformAdmin(app);
   app.use("/api", attachWorkspace);
   app.use("/api", (req, res, next) => {
@@ -159,12 +169,14 @@ app.use((req, res, next) => {
     if (!req.workspace) {
       return res.status(403).json({ message: "Workspace access is unavailable." });
     }
-    if (req.workspace.status === "suspended") {
+    if (req.workspace.status === "suspended" && !req.path.startsWith("/billing")) {
       return res.status(403).json({ message: "Workspace access has been suspended. Customer data has not been deleted." });
     }
     next();
   });
 
+  app.use("/api",enforceWorkspaceSubscription);
+  registerCustomerBilling(app);
   await registerRoutes(httpServer, app);
 
   app.use((err: any, _req: Request, res: Response, next: NextFunction) => {

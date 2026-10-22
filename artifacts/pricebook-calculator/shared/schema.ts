@@ -85,15 +85,15 @@ export const workspaces = pgTable("workspaces", {
   externalDataApplicationGuidEncrypted: text("external_data_application_guid_encrypted"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
-}, (table) => ({
-  uniqueWorkspaceOwner: uniqueIndex("unique_workspace_owner").on(table.ownerUserId),
-}));
+});
 
 export const workspaceMemberships = pgTable("workspace_memberships", {
   id: serial("id").primaryKey(),
   workspaceId: integer("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
   userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
   role: text("role", { enum: ["owner", "admin", "member"] }).notNull().default("owner"),
+  appRole: text("app_role", { enum: ["everyone", "user", "manager", "admin"] }),
+  pushPermission: text("push_permission", { enum: ["both", "reprice_only", "add_new_only"] }).notNull().default("reprice_only"),
   createdAt: timestamp("created_at").defaultNow(),
 }, (table) => ({
   uniqueWorkspaceUser: uniqueIndex("unique_workspace_user").on(table.workspaceId, table.userId),

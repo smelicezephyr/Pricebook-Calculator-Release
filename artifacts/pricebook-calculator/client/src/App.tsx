@@ -5,7 +5,9 @@ import { useEffect, useState } from "react";
 import { publishableKeyFromHost } from "@clerk/react/internal";
 import { shadcn } from "@clerk/themes";
 import { queryClient } from "./lib/queryClient";
-import { QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider, useQuery } from "@tanstack/react-query";
+import SubscriptionAccess from "@/pages/SubscriptionAccess";
+import { customerBillingRequest } from "@/lib/billing";
 import { Toaster } from "@/components/ui/toaster";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Navigation } from "@/components/Navigation";
@@ -108,7 +110,36 @@ function SignInPage() {
   );
 }
 
+function CustomerPreviewIndicator(){
+  const {user}=useAuth();
+  const [failure,setFailure]=useState("");
+  if(!user?.entitlements?.customerPreview||user.platformRole!=="super_admin")return null;
+  return <aside className="fixed bottom-4 right-4 z-50 max-w-sm rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm shadow-lg" role="status">
+    <p className="font-semibold text-amber-950">Customer preview active</p>
+    <p className="mt-1 text-amber-900">Subscription restrictions apply only to the selected workspace.</p>
+    <button className="mt-2 font-semibold underline" onClick={async()=>{
+      try{await customerBillingRequest("/preview",{enabled:false});window.location.assign(basePath||"/");}
+      catch(error){setFailure(error instanceof Error?error.message:"Could not end preview.");}
+    }}>End customer preview</button>
+    {failure&&<p role="alert">{failure}</p>}
+  </aside>;
+}
+
 function SignUpPage() {
+  const launch=useQuery<{publicRegistrationOpen:boolean}>({
+    queryKey:["/api/launch-status"],
+    queryFn:async()=>{const r=await fetch(`${basePath}/api/launch-status`);if(!r.ok)throw new Error("Registration status unavailable.");return r.json();},
+  });
+  if(launch.isLoading)return <div className="min-h-screen grid place-items-center"><Loader2 className="animate-spin" /></div>;
+  if(!launch.data?.publicRegistrationOpen)return (
+    <div className="min-h-screen grid place-items-center bg-slate-50 p-6">
+      <div className="max-w-md rounded-2xl border bg-white p-8 shadow-sm space-y-4">
+        <h1 className="text-2xl font-semibold">Pricebook Calc is preparing for launch</h1>
+        <p className="text-slate-600">New registration is not open yet. Existing accounts can still sign in. Live billing and public launch require the platform owner's approval.</p>
+        <a className="inline-block font-semibold text-blue-700" href={`${basePath}/sign-in`}>Sign in to an existing account</a>
+      </div>
+    </div>
+  );
   return (
     <div className="flex min-h-[100dvh] items-center justify-center bg-slate-50 px-4 py-10">
       <SignUp
@@ -184,7 +215,7 @@ function AppRouter() {
 function Router() {
   const { user, isLoading, authCheckFailed, authErrorMessage } = useAuth();
   const [location] = useLocation();
-  usePrefetchTechRates(user?.id);
+  usePrefetchTechRates(user?.entitlements?.hasAccess ? user.id : undefined);
 
   if (isLoading) {
     return (
@@ -217,7 +248,22 @@ function Router() {
     return <AccountBlocked kind="account" />;
   }
   if (user.workspace?.status === "suspended") {
-    return <AccountBlocked kind="workspace" />;
+    if(location!=="/subscription")return <AccountBlocked kind="workspace" />;
+  }
+
+  if(location==="/subscription"||!user.entitlements?.hasAccess){
+    return <div>
+      {user.entitlements?.customerPreview&&isSuperAdmin&&(
+        <div className="bg-amber-100 p-3 text-center text-sm">
+          Customer preview is enforcing this workspace's normal subscription restrictions.{" "}
+          <button className="font-semibold underline" onClick={async()=>{
+            await customerBillingRequest("/preview",{enabled:false});
+            window.location.assign(basePath||"/");
+          }}>End customer preview</button>
+        </div>
+      )}
+      <SubscriptionAccess />
+    </div>;
   }
 
   if (user.workspace?.onboardingStatus !== "complete") {
@@ -264,6 +310,7 @@ function SessionProviders() {
         <AuthProvider key={identity ?? "signed-out"}>
           <CalculatorProvider>
             <VersionCheck />
+            <CustomerPreviewIndicator />
             <Toaster />
             <Router />
           </CalculatorProvider>

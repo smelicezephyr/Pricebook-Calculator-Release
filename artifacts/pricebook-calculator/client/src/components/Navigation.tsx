@@ -359,6 +359,14 @@ export function Navigation() {
             </div>
           )}
 
+          {user && (
+            <Link href="/subscription">
+              <div className="flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium text-muted-foreground hover:bg-muted hover:text-foreground" onClick={close} data-testid="link-workspace-billing">
+                <ShieldCheck size={20} />
+                Workspaces & Billing
+              </div>
+            </Link>
+          )}
           {/* User identity + sign-out */}
           {user && (
             <div className="pt-4 border-t border-border mt-4 space-y-3">

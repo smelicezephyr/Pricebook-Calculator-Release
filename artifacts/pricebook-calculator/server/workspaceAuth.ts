@@ -1,11 +1,29 @@
 import type { NextFunction, Request, RequestHandler, Response } from "express";
 import { storage } from "./storage";
+import { pool } from "./db";
 
 export const attachWorkspace: RequestHandler = async (req, _res, next) => {
   if (!req.isAuthenticated() || !req.user) return next();
 
   try {
-    req.workspace = await storage.ensureWorkspaceForUser(req.user.id, req.user.name);
+    if(req.session.activeWorkspaceId){
+      const {rows}=await pool.query(`SELECT w.id FROM workspaces w
+        WHERE w.id=$1 AND (w.owner_user_id=$2 OR EXISTS(SELECT 1 FROM workspace_memberships m WHERE m.workspace_id=w.id AND m.user_id=$2))`,
+        [req.session.activeWorkspaceId,req.user.id]);
+      if(!rows.length){
+        delete req.session.activeWorkspaceId;
+        return _res.status(403).json({code:"workspace_access_changed",message:"Access to the selected workspace has changed. Choose an authorized workspace again."});
+      }
+      req.workspace=await storage.getWorkspace(rows[0].id);
+    }else{
+      req.workspace = await storage.ensureWorkspaceForUser(req.user.id, req.user.name);
+      req.session.activeWorkspaceId=req.workspace.id;
+    }
+    const {rows:[membership]}=await pool.query("SELECT role,app_role,push_permission FROM workspace_memberships WHERE workspace_id=$1 AND user_id=$2",[req.workspace!.id,req.user.id]);
+    req.workspaceRole=req.workspace!.ownerUserId===req.user.id?"owner":membership?.role;
+    if(!req.workspaceRole)return _res.status(403).json({message:"Workspace membership required."});
+    req.user.role=["owner","admin"].includes(req.workspaceRole)?"admin":membership?.app_role??"user";
+    req.user.pushPermission=["owner","admin"].includes(req.workspaceRole)?"both":membership?.push_permission??"reprice_only";
     next();
   } catch (error) {
     next(error);

@@ -81,9 +81,8 @@ test("platform APIs enforce roles, CSRF, confirmations, isolation, and audits", 
     assert.equal((await request("/support/end","POST",{})).status,200);
     assert.equal((await request("/support/content")).status,403);
     assert.equal((await request(`/workspaces/${workspace}/transfer`,"POST",{
-      ownerUserId:nextOwner,reason:"Verify ownership constraints",confirmation:String(workspace)})).status,409);
-    // Free only the test target's empty fixture workspace. No customer data is touched.
-    await pool.query("DELETE FROM workspaces WHERE id=$1",[peer]);
+      ownerUserId:owner,reason:"Verify unchanged owner rejection",confirmation:String(workspace)})).status,409);
+    // The recipient already owns the peer workspace: multiple ownership is permitted.
     assert.equal((await request(`/workspaces/${workspace}/transfer`,"POST",{
       ownerUserId:nextOwner,reason:"Verify controlled transfer",confirmation:String(workspace)})).status,200);
     assert.equal((await pool.query("SELECT owner_user_id FROM workspaces WHERE id=$1",[workspace])).rows[0].owner_user_id,nextOwner);
