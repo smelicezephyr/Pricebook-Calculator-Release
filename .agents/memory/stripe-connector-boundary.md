@@ -38,6 +38,8 @@ inventory alone.
 Treat sandbox connectivity and synchronization readiness as separate checks.
 Do not clear existing billing data automatically when a newly connected sandbox
 cannot resolve old object references.
+Claiming or reconnecting the sandbox does not reconcile a different sandbox's
+object IDs already cached in the remixed database.
 
 **Why:** After the remixed app's development connector passed a real test-mode
 balance request, backfill still failed while fetching payment methods for a
