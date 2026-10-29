@@ -20,6 +20,19 @@ Replit documents these as separate connection paths.
 development Stripe connection, verify the Stripe API connector itself; a ready
 Stripe MCP row is not enough.
 
+An account-wide Integrations screenshot showing an active Project Stripe
+connector does not prove that the current remix can discover it.
+
+**Why:** An active Project connector appeared in the user's dashboard while an
+unfiltered SDK inventory in the remix exposed only GitHub; restarting the actual
+app still failed Stripe discovery.
+
+**How to apply:** After a filtered lookup fails, inspect safe metadata from an
+unfiltered inventory and restart the app once. If Stripe remains absent, verify
+the connected-app link targets this exact remix rather than repeating the same
+lookup or changing the Stripe transport. Never infer a plan restriction from
+an empty inventory alone.
+
 **Why:** The legacy native connection endpoint did not expose a server key, but
 the public client injection supports migrations, managed webhook setup and
 backfill through the authenticated proxy. Treating the missing native key as a
