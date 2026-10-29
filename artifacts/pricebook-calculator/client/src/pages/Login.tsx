@@ -1,6 +1,5 @@
-import { useState } from "react";
 import { useClerk } from "@clerk/react";
-import { ArrowRight, ShieldCheck } from "lucide-react";
+import { ShieldCheck } from "lucide-react";
 import horizontalLogo from "@assets/Logo_-_Horizontal_1772750848213.png";
 import { clearAuthSessionMarker, useAuth } from "@/contexts/AuthContext";
 
@@ -16,7 +15,6 @@ export default function Login({
   authCheckFailed?: boolean;
   authErrorMessage?: string | null;
 }) {
-  const [isRedirecting, setIsRedirecting] = useState(false);
   const { sessionExpired } = useAuth();
   const { signOut } = useClerk();
   const errorCode = new URLSearchParams(window.location.search).get("error");
@@ -65,12 +63,12 @@ export default function Login({
         <section className="flex items-center justify-center p-6 sm:p-10 lg:p-14">
           <div className="w-full max-w-sm">
             <div className="mb-8">
-              <p className="text-sm font-semibold uppercase tracking-[0.16em] text-blue-700">Get started or return</p>
+              <p className="text-sm font-semibold uppercase tracking-[0.16em] text-blue-700">Existing customers</p>
               <h2 className="mt-3 text-2xl font-semibold tracking-tight text-slate-950 sm:text-3xl">
-                Your pricing workspace starts here
+                Sign in to your workspace
               </h2>
               <p className="mt-3 text-sm leading-6 text-slate-600">
-                Create a private workspace with Google, or use the same sign-in options to return to yours.
+                Use your existing account to access your workspace. New workspace registration is closed during pre-launch validation.
               </p>
             </div>
 
@@ -101,60 +99,23 @@ export default function Login({
             )}
 
             <a
-              href="/sign-up"
-              onClick={(event) => {
-                if (isRedirecting) {
-                  event.preventDefault();
-                  return;
-                }
-                setIsRedirecting(true);
-              }}
-              aria-disabled={isRedirecting}
-              className={`flex min-h-12 w-full items-center justify-center gap-3 rounded-xl border px-5 py-3 text-sm font-semibold shadow-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 ${
-                isRedirecting
-                  ? "cursor-wait border-slate-300 bg-slate-100 text-slate-500"
-                  : "border-blue-700 bg-blue-700 text-white hover:border-blue-800 hover:bg-blue-800"
-              }`}
-              data-testid="button-create-workspace"
-            >
-              {isRedirecting ? (
-                <>
-                  <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" aria-hidden="true" />
-                  Opening secure sign-up…
-                </>
-              ) : (
-                <>
-                  Create a private workspace
-                  <ArrowRight className="ml-auto h-4 w-4" aria-hidden="true" />
-                </>
-              )}
-            </a>
-
-            <a
               href="/sign-in"
-              className="mt-3 flex min-h-12 w-full items-center justify-center rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-800 shadow-sm transition hover:border-slate-400 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
+              className="flex min-h-12 w-full items-center justify-center rounded-xl border border-blue-700 bg-blue-700 px-5 py-3 text-sm font-semibold text-white shadow-sm transition hover:border-blue-800 hover:bg-blue-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
               data-testid="button-signin"
             >
-              Sign in to an existing workspace
+              Continue to sign in
             </a>
 
             <p className="mt-4 text-center text-xs leading-5 text-slate-500">
-              Google sign-in is available for personal and Google Workspace accounts.
+              Google sign-in is available for existing accounts.
             </p>
 
-            <div className="mt-8 space-y-4 border-t border-slate-200 pt-6">
-              <div className="flex gap-3">
-                <span aria-hidden="true" className="mt-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-blue-50 text-xs font-semibold text-blue-700">1</span>
-                <p className="text-sm leading-6 text-slate-600">
-                  Your first verified sign-in creates your account and private workspace.
-                </p>
-              </div>
-              <div className="flex gap-3">
-                <span aria-hidden="true" className="mt-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-blue-50 text-xs font-semibold text-blue-700">2</span>
-                <p className="text-sm leading-6 text-slate-600">
-                  Your saved quotes stay with your account. No invitation or admin approval is needed to use the calculators.
-                </p>
-              </div>
+            <div
+              role="status"
+              data-testid="status-registration-closed"
+              className="mt-8 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm leading-5 text-slate-600"
+            >
+              New workspace registration is closed. Existing users can still sign in.
             </div>
           </div>
         </section>

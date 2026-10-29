@@ -478,7 +478,7 @@ export default function RepairCalculator() {
                   />
 
                   <p className="text-xs text-muted-foreground">
-                    ${parseFloat(settings.laborHourlyRate).toFixed(2)}/hr per technician
+                    ${parseFloat(settings?.laborHourlyRate ?? "0.00").toFixed(2)}/hr per technician
                   </p>
                 </>
               )}

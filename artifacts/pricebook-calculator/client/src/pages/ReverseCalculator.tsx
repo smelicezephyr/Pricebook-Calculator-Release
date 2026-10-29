@@ -311,7 +311,6 @@ export default function ReverseCalculator() {
     setRepairLaborMode("dollars");
     setRepairSalesTaxPercent(settings?.salesTaxPercent || "6.35");
     setRepairCommissionPercent(settings?.commissionPercent || "10.00");
-    setRepairBurdenPercent(settings?.laborBurdenPercent || "20.00");
     setRepairFinancingFeePercent(settings?.financingFeePercent || "4.00");
     setRepairHighestTechRate("");
   };
