@@ -23,6 +23,7 @@ import { registerBillingAdmin, registerCustomerBilling } from "./billingRoutes";
 import {initializeStripe,WebhookHandlers} from "./stripeRuntime";
 import {startBillingReconciler} from "./stripeFulfillment";
 import {registerStripeBilling} from "./stripeBillingRoutes";
+import {createWebhookTrace} from "./webhookTrace";
 
 const app = express();
 const httpServer = createServer(app);
@@ -38,7 +39,7 @@ declare module "http" {
 }
 
 // Signature verification requires the untouched bytes, before any body parser.
-app.post("/api/stripe/webhook",express.raw({type:"application/json",limit:"1mb"}),async(req,res)=>{
+app.post("/api/stripe/webhook",createWebhookTrace(),express.raw({type:"application/json",limit:"1mb"}),async(req,res)=>{
   const signature=req.get("stripe-signature");
   if(!signature||!Buffer.isBuffer(req.body))return res.status(400).json({message:"Stripe signature and raw body required."});
   try{await WebhookHandlers.processWebhook(req.body,signature);res.json({received:true});}

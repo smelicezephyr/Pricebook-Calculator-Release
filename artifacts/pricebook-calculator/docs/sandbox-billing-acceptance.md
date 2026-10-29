@@ -20,7 +20,9 @@ end-to-end billing acceptance is not.**
 - **Blocked:** Stripe completion event `evt_1UW0Qc8FS570URztcqE1KdUk` exists with
   `pending_webhooks=1`. The enabled managed endpoint is
   `we_1UW01w8FS570URztl90FfVIP`. The application has **zero delivery receipts**
-  and **zero recorded signature/processing failures**.
+  and **zero confirmed Stripe-originated processing failures**. Two deliberately
+  invalid-signature diagnostic probes were later rejected; those failure rows
+  are not provider delivery evidence.
 - A Stripe-originated resend was requested using the same endpoint and the
   official Stripe CLI's retry API path through the development connector. The
   precise provider delivery error is not exposed by the Events API; inspect
@@ -193,6 +195,60 @@ Stop and ask again if fixture or provider-operation limits must increase. Retain
 | Production readiness | Not established; live access/publication prohibited |
 
 ## Delivery diagnosis and next required evidence
+
+### Direct redirect investigation
+
+The owner's Stripe sandbox delivery screenshot confirms **HTTP 307** for the
+actual Checkout completion event. This establishes a redirect, not its cause.
+
+Code/configuration inspection found:
+
+- The exact POST webhook route is registered before Clerk, session/workspace
+  authorization, subscription enforcement, and the Vite fallback.
+- The route returns 200, 400, or 503, not a redirect. The Clerk proxy is scoped to
+  `/api/__clerk`, not the webhook. No application HTTPS redirect middleware was
+  found for this route.
+- Artifact routing mounts this app at `/`, with the web service owning `/`.
+- Direct application probes and HTTPS preview probes returned 400 as expected
+  for unsigned requests. HTTP/1.1, Stripe user agent, 16 KB bodies, and invalid
+  signature probes did not reproduce 307. Both forwarded HTTP/HTTPS protocol
+  variants against the application returned 400.
+- Redirect following was disabled. **Every observed probe response lacked a
+  `Location` header. The `Location` value of Stripe's actual 307 has not been
+  obtained and must not be invented.**
+- Original generic request logging was mounted after the webhook, so its absence
+  was not meaningful. A narrow, payload-free trace now runs before body parsing
+  on the webhook route and marks responses with `X-Pricebook-Webhook-Handler`.
+  It records response status and sanitized redirect target without signature,
+  cookies, body, or query values.
+- A genuine provider resend was requested at **2026-10-29 21:26:20 UTC**. The
+  subsequent trace showed the unsigned diagnostic request finishing with 400 and
+  `location=null`, but no signature-bearing provider arrival in that observation
+  window. Application receipt count remained zero.
+
+The evidence points to an upstream/source-dependent delivery path, not an
+application authentication or routing redirect. **Private-preview enablement and
+the exact upstream redirect destination remain unconfirmed.** The public Events
+API request used here does not expose webhook-attempt response headers.
+
+The latest narrow change passed TypeScript and two focused trace tests; the
+workflow was restarted and completed initialization. No UI, authentication,
+registration, domain, deployment, or billing-entitlement setting was changed.
+
+### Secure testing alternative proposed, not implemented
+
+A short-lived HTTPS tunnel terminating at a **webhook-only local gateway**, not
+the application server, can provide an independent ingress path. The gateway
+would accept only POST `/api/stripe/webhook`, reject every other route/method,
+limit request sizes, and forward untouched bytes and `Stripe-Signature` to the
+existing managed verification handler. Existing test-mode/account validation,
+replay protection, and workspace fulfillment remain required.
+
+Only the sandbox webhook destination would change, with explicit owner approval.
+No registration, sign-in, calculator, admin, or general API route would be exposed
+through that tunnel; no publication or custom-domain modification is needed.
+No direct API-key fallback is proposed. Actual Stripe-signed delivery and
+activation must still be proven before resuming the remaining test payments.
 
 The development webhook URL matches the running application's domain. A separate
 unauthenticated network probe reached the handler and returned the expected

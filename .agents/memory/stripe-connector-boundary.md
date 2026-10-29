@@ -91,3 +91,15 @@ move subscription periods to items and invoice subscription links to parents.
 before claiming payment acceptance. Classify this business SaaS using the
 provider's tax-code catalog; keep SaaS billing tax separate from ServiceTitan
 and TaxJar settings.
+
+Do not infer that Private preview is enabled from an HTTP 307 alone. An
+Agent-originated request reaching the webhook does not prove that Stripe's
+external delivery follows the same network path.
+
+**Why:** Actual Stripe deliveries returned 307 while direct diagnostic requests
+returned the application's unsigned-request rejection with no Location header.
+The user explicitly required evidence rather than a preview-privacy assumption.
+
+**How to apply:** Inspect the failing response's redirect destination and
+distinguish application arrival from upstream rejection. Never disable security
+controls, open registration, publish, or change domains as a speculative fix.
