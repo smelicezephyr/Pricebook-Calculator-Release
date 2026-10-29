@@ -8,6 +8,18 @@ asking for a redundant API key. The managed synchronization library's public
 Stripe client can use a custom SDK HTTP transport backed by the connector proxy.
 Replace that client before any library network operation.
 
+A Stripe MCP connection is for Agent tools and does not satisfy an application's
+`ReplitConnectors` API connection. A remixed app may need the Stripe connector
+reconnected separately under Project Integrations → Connectors.
+
+**Why:** The user connected Stripe MCP in a remixed project, but the app's
+development runtime still reported that its Stripe connector was unavailable.
+Replit documents these as separate connection paths.
+
+**How to apply:** When an app expects `ReplitConnectors` and logs a missing
+development Stripe connection, verify the Stripe API connector itself; a ready
+Stripe MCP row is not enough.
+
 **Why:** The legacy native connection endpoint did not expose a server key, but
 the public client injection supports migrations, managed webhook setup and
 backfill through the authenticated proxy. Treating the missing native key as a
