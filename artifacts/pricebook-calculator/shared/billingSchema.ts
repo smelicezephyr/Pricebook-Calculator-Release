@@ -94,3 +94,9 @@ export const billingProviderEvents=pgTable("billing_provider_events",{
 export const billingWebhookFailures=pgTable("billing_webhook_failures",{
   id:serial("id").primaryKey(),code:text("code").notNull(),createdAt:timestamp("created_at",{withTimezone:true}).notNull().defaultNow(),
 });
+export const billingSandboxWorkspaces=pgTable("billing_sandbox_workspaces",{
+  workspaceId:integer("workspace_id").primaryKey().references(()=>workspaces.id,{onDelete:"cascade"}),
+  ownerUserId:integer("owner_user_id").notNull().references(()=>users.id),
+  fixtureTag:text("fixture_tag").notNull(),
+  authorizedUntil:timestamp("authorized_until",{withTimezone:true}).notNull(),
+});

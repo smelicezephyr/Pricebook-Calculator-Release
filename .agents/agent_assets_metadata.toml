@@ -1,0 +1,16 @@
+uploads = []
+generated = []
+
+[[outputs]]
+id = "1Y3-re5Rqau6G6BZGUFvH"
+uri = "file://artifacts/pricebook-calculator/docs/sandbox-billing-acceptance.html"
+type = "html"
+title = "Interim sandbox billing acceptance report"
+description = "Actual payment and renewal results, retained fixture inventory, passed checks, and unresolved webhook-delivery blockers. Not a launch approval."
+logical_id = "70df8401-86fc-4f8c-a0e9-e7dbf55ce997"
+content_hash = "sha256:67ab7038550d58ff675a5fcf18f6e9e54d3fb1a71339019fab8ad081fa095d2f"
+size = 23625
+mtime_ms = 1793308219461
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/70df8401-86fc-4f8c-a0e9-e7dbf55ce997/05a6008b-ecd0-43e0-b091-61a9844b2a62"
+storage_version_token = "1793308219905809"
+content_type = "text/html"

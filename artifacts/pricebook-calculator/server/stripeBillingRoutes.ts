@@ -6,6 +6,7 @@ import {stripeRuntime} from "./stripeRuntime";
 import {syncTerms} from "./stripeCatalog";
 import {storedTerms,reconcileWorkspace} from "./stripeFulfillment";
 import {billingAudit} from "./billingState";
+import {customerCheckoutAllowed} from "./sandboxBilling";
 import {prepareQuote,confirmQuote,providerBilling,changeCancellation,expireWorkspaceCheckout,portal,BillingActionError} from "./stripeBillingService";
 
 const selection=z.object({planId:z.enum(["individual","business","enterprise"]),interval:z.enum(["monthly","annual"]),
@@ -17,9 +18,8 @@ const errors=(error:any,_req:any,res:any,_next:any)=>{
   const safe=error instanceof Error&&/^(No currently available|Configure |Set |Individual |A paid |Stripe test |Production Stripe |This workspace|Existing billing|Unapproved |Unrecognized )/.test(error.message);
   res.status(409).json({message:safe?error.message:"Stripe test billing could not complete. No access or allowance change has been granted. Refresh verified status before retrying."});
 };
-async function requireCustomerCheckout(){
-  const {rows:[launch]}=await pool.query("SELECT customer_checkout_enabled FROM billing_launch_state WHERE id=1");
-  if(launch?.customer_checkout_enabled!==true)throw new BillingActionError("Customer checkout is closed. Sandbox transactions require explicit administrator approval.",403);
+async function requireCustomerCheckout(workspaceId:number){
+  if(!await customerCheckoutAllowed(workspaceId))throw new BillingActionError("Customer checkout is closed. Sandbox transactions require explicit administrator approval.",403);
 }
 export function registerStripeBilling(app:Express,scope:"admin"|"customer"){
   const customer=Router();
@@ -31,13 +31,13 @@ export function registerStripeBilling(app:Express,scope:"admin"|"customer"){
   },platformCsrf);
   customer.get("/stripe",asyncRoute(async(req,res)=>res.json(await providerBilling(req.workspace.id))));
   customer.post("/quote",asyncRoute(async(req,res)=>{
-     await requireCustomerCheckout();
+    await requireCustomerCheckout(req.workspace.id);
     const input=selection.parse(req.body);
     if(input.planId==="enterprise")throw new BillingActionError("Enterprise requires explicit administrator provisioning.",403);
     res.json(await prepareQuote(req.workspace.id,req.user.id,input));
   }));
   customer.post("/confirm",asyncRoute(async(req,res)=>{
-     await requireCustomerCheckout();
+    await requireCustomerCheckout(req.workspace.id);
     const {operationId}=z.object({operationId:z.string().uuid()}).parse(req.body);
     res.json(await confirmQuote(req.workspace.id,req.user.id,operationId));
   }));

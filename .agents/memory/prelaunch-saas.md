@@ -61,3 +61,16 @@ approval for pricing and external test operations.
 Use the real Super Admin controls and authorized development users without
 opening public registration. Prove Stripe-originated signed webhook delivery;
 locally signed or mocked events are not delivery evidence.
+
+Sandbox acceptance fixtures must be clearly identified, isolated from existing
+application data, and retained for the owner's review. Temporary sandbox prices
+are not approved production pricing. Enterprise entitlement-only access must be
+authorized by a real Super Admin, not by promoting or impersonating a fixture.
+
+**Why:** The owner explicitly required these boundaries when approving sandbox
+pricing and transactions.
+
+**How to apply:** Request separate approval before fixture cleanup or increasing
+approved resource limits. Report Checkout results, provider-delivered events,
+entitlement synchronization, failure recovery, and signed-in UI evidence
+separately; keep blocked and untested cases visible.

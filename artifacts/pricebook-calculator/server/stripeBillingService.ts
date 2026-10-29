@@ -6,6 +6,7 @@ import {stripeRuntime} from "./stripeRuntime";
 import {resolveTerms,quoteTotal,stripeLineItems,projectId,type Selection,type Terms} from "./stripeCatalog";
 import {storedTerms,reconcileWorkspace,providerId,timestamp} from "./stripeFulfillment";
 import type {BillingQuote,ProviderBilling} from "@shared/stripeBilling";
+import {customerCheckoutAllowed,fixtureMetadata} from "./sandboxBilling";
 
 export class BillingActionError extends Error{constructor(message:string,public status=409){super(message);}}
 export function billingOrigin(){
@@ -119,7 +120,7 @@ export async function confirmQuote(workspaceId:number,actorId:number,operationId
     let customerId=current.stripe_customer_id;
     if(!customerId){
       const {rows:[workspace]}=await client.query("SELECT w.name,u.email FROM workspaces w JOIN users u ON u.id=w.owner_user_id WHERE w.id=$1",[workspaceId]);
-      const customer=await stripe.customers.create({name:workspace.name,email:workspace.email,metadata:{project_id:projectId,workspace_id:String(workspaceId)}},
+      const customer=await stripe.customers.create({name:workspace.name,email:workspace.email,metadata:{project_id:projectId,workspace_id:String(workspaceId),...await fixtureMetadata(workspaceId)}},
         {idempotencyKey:`${projectId}:workspace:${workspaceId}:customer`});
       customerId=customer.id;
       await client.query("UPDATE billing_workspace_subscriptions SET stripe_customer_id=$2 WHERE workspace_id=$1",[workspaceId,customerId]);
@@ -143,8 +144,8 @@ export async function confirmQuote(workspaceId:number,actorId:number,operationId
     // A crash/lost response must never generate a second Checkout identity.
     await client.query("COMMIT");
     const session=await stripe.checkout.sessions.create({mode:"subscription",customer:customerId,line_items:intent.selection.lines,
-      client_reference_id:String(workspaceId),metadata:{project_id:projectId,workspace_id:String(workspaceId),intent_id:intent.intent_id},
-      subscription_data:{metadata:{project_id:projectId,workspace_id:String(workspaceId)}},
+      client_reference_id:String(workspaceId),metadata:{project_id:projectId,workspace_id:String(workspaceId),intent_id:intent.intent_id,...await fixtureMetadata(workspaceId)},
+      subscription_data:{description:`SANDBOX ONLY — Pricebook Calc workspace ${workspaceId}`,metadata:{project_id:projectId,workspace_id:String(workspaceId),...await fixtureMetadata(workspaceId)}},
       success_url:`${billingOrigin()}/subscription?checkout=returned`,cancel_url:`${billingOrigin()}/subscription?checkout=canceled`,
       expires_at:Math.floor(new Date(intent.created_at).getTime()/1000)+3600,
     },{idempotencyKey:`${projectId}:checkout:${intent.intent_id}`});
@@ -208,7 +209,7 @@ export async function portal(workspaceId:number){
   return {url:session.url};
 }
 export async function providerBilling(workspaceId:number):Promise<ProviderBilling>{
-  const {rows:[launch]}=await pool.query("SELECT customer_checkout_enabled FROM billing_launch_state WHERE id=1");
+  const checkoutAllowed=await customerCheckoutAllowed(workspaceId);
   const plans=[];
   for(const planId of ["individual","business"] as const){try{const terms=await resolveTerms(workspaceId,planId);quoteTotal(terms,{planId,interval:"monthly",additionalSeats:0,additionalTenants:0});
     plans.push({planId,label:planId==="individual"?"Individual":"Business",pricing:terms.pricing,termsKey:terms.key});}catch{/* unconfigured plans are not published offers */}}
@@ -225,8 +226,8 @@ export async function providerBilling(workspaceId:number):Promise<ProviderBillin
   }
   const pricing=row?.contracted_pricing,interval=row?.billing_interval;
   const rates=pricing&&interval?pricing[interval]:null;
-  return {ready:stripeRuntime.syncReady&&stripeRuntime.webhookReady&&launch?.customer_checkout_enabled===true,webhookReady:stripeRuntime.webhookReady,mode:"test",
-    message:launch?.customer_checkout_enabled===true?stripeRuntime.message:"Customer checkout remains closed. Only explicitly approved administrator sandbox operations may proceed.",plans,invoices,pendingCheckout:["creating","open"].includes(intent?.state),
+  return {ready:stripeRuntime.syncReady&&stripeRuntime.webhookReady&&checkoutAllowed,webhookReady:stripeRuntime.webhookReady,mode:"test",
+    message:checkoutAllowed?stripeRuntime.message:"Customer checkout remains closed. Only explicitly approved administrator sandbox operations may proceed.",plans,invoices,pendingCheckout:["creating","open"].includes(intent?.state),
     lastReconciliationError:reconciliation?.last_error??null,
     subscription:row?.stripe_subscription_id?{id:row.stripe_subscription_id,status:row.status,planId:row.plan_id,interval,
       additionalSeats:row.additional_seats,additionalTenants:row.additional_tenants,

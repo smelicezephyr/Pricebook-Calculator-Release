@@ -22,7 +22,7 @@ export async function initializeStripe(){
     }
     stripeRuntime.webhookReady=true;
     await sync.syncBackfill({object:"all"});
-    stripeRuntime.syncReady=true;stripeRuntime.message="Existing Stripe test connection verified; managed webhook and database synchronization ready. Live billing remains disabled.";
+    stripeRuntime.syncReady=true;stripeRuntime.message="Stripe test connection verified; managed webhook registered and initial backfill complete. Actual webhook delivery remains to be verified. Live billing remains disabled.";
   }catch(error){
     stripeRuntime.message=error instanceof Error?error.message:"Stripe test initialization failed.";
     console.error("[Stripe] Initialization incomplete:",stripeRuntime.message);

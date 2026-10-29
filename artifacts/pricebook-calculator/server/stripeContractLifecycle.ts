@@ -11,6 +11,7 @@ export async function processAgreementExpirations(){
   const {rows}=await pool.query(`SELECT s.*,a.return_price_version_id,a.id expiring_agreement
     FROM billing_workspace_subscriptions s JOIN billing_pricing_agreements a ON a.id=s.agreement_id
     WHERE a.kind='custom' AND a.expires_at<=now() AND s.stripe_subscription_id IS NOT NULL
+    AND a.pricing_mode='test' AND s.stripe_mode='test'
     AND NOT EXISTS(SELECT 1 FROM billing_operations o WHERE o.id='expiry:'||a.id||':'||s.stripe_subscription_id) LIMIT 20`);
   for(const row of rows){
     const id=`expiry:${row.expiring_agreement}:${row.stripe_subscription_id}`;
