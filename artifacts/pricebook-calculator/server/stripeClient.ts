@@ -7,7 +7,9 @@ export const STRIPE_API_VERSION="2025-03-31.basil";
 /** The connector injects credentials. No API key is extracted or copied. */
 export async function getUncachableStripeClient(){
   if(process.env.NODE_ENV==="production")throw new Error("Production Stripe activation requires explicit launch approval.");
-  const connection=(await connectors.listConnections({connector_names:"stripe"})).find(c=>c.environment==="development");
+  const connections=(await connectors.listConnections({connector_names:"stripe"})).filter(c=>c.environment==="development");
+  if(connections.length>1)throw new Error("Multiple development Stripe connections require explicit connector selection.");
+  const connection=connections[0];
   if(!connection)throw new Error("The existing development Stripe connection is unavailable.");
   const proxyFetch:typeof fetch=async(input,init)=>{
     const url=new URL(typeof input==="string"?input:input instanceof URL?input.href:input.url);
@@ -26,6 +28,15 @@ export async function getUncachableStripeClient(){
   // This is a transport label, NOT a credential. The SDK's auth header is removed.
   return new Stripe("replit-connector-proxy",{apiVersion:STRIPE_API_VERSION as any,
     httpClient:Stripe.createFetchHttpClient(proxyFetch),maxNetworkRetries:2,timeout:30000});
+}
+/** Read-only verification; never initializes webhooks or creates provider objects. */
+export async function getStripeTestContext(){
+  const stripe=await getUncachableStripeClient();
+  if((await stripe.balance.retrieve()).livemode!==false)throw new Error("Stripe catalog requires test mode.");
+  // Stripe supports GET /v1/account without an ID; typings expose only the
+  // Connect-account overload (the same mismatch handled by getStripeSync).
+  const account=await (stripe.accounts.retrieve as unknown as ()=>Promise<Stripe.Account>)();
+  return {stripe,accountId:account.id};
 }
 let syncPromise:Promise<StripeSync>|undefined;
 export function getStripeSync(){

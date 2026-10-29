@@ -3,7 +3,7 @@ import {z} from "zod";
 import {pool} from "./db";
 import {platformCsrf,requireSuperAdmin,requireRecentSignIn} from "./platformSecurity";
 import {stripeRuntime} from "./stripeRuntime";
-import {effectiveAgreement,syncTerms} from "./stripeCatalog";
+import {syncTerms} from "./stripeCatalog";
 import {storedTerms,reconcileWorkspace} from "./stripeFulfillment";
 import {billingAudit} from "./billingState";
 import {prepareQuote,confirmQuote,providerBilling,changeCancellation,expireWorkspaceCheckout,portal,BillingActionError} from "./stripeBillingService";
@@ -17,6 +17,10 @@ const errors=(error:any,_req:any,res:any,_next:any)=>{
   const safe=error instanceof Error&&/^(No currently available|Configure |Set |Individual |A paid |Stripe test |Production Stripe |This workspace|Existing billing|Unapproved |Unrecognized )/.test(error.message);
   res.status(409).json({message:safe?error.message:"Stripe test billing could not complete. No access or allowance change has been granted. Refresh verified status before retrying."});
 };
+async function requireCustomerCheckout(){
+  const {rows:[launch]}=await pool.query("SELECT customer_checkout_enabled FROM billing_launch_state WHERE id=1");
+  if(launch?.customer_checkout_enabled!==true)throw new BillingActionError("Customer checkout is closed. Sandbox transactions require explicit administrator approval.",403);
+}
 export function registerStripeBilling(app:Express,scope:"admin"|"customer"){
   const customer=Router();
   customer.use((req,res,next)=>{
@@ -27,11 +31,13 @@ export function registerStripeBilling(app:Express,scope:"admin"|"customer"){
   },platformCsrf);
   customer.get("/stripe",asyncRoute(async(req,res)=>res.json(await providerBilling(req.workspace.id))));
   customer.post("/quote",asyncRoute(async(req,res)=>{
+     await requireCustomerCheckout();
     const input=selection.parse(req.body);
     if(input.planId==="enterprise")throw new BillingActionError("Enterprise requires explicit administrator provisioning.",403);
     res.json(await prepareQuote(req.workspace.id,req.user.id,input));
   }));
   customer.post("/confirm",asyncRoute(async(req,res)=>{
+     await requireCustomerCheckout();
     const {operationId}=z.object({operationId:z.string().uuid()}).parse(req.body);
     res.json(await confirmQuote(req.workspace.id,req.user.id,operationId));
   }));
@@ -49,7 +55,7 @@ export function registerStripeBilling(app:Express,scope:"admin"|"customer"){
   const admin=Router();admin.use(requireSuperAdmin,platformCsrf);
   admin.get("/provider",asyncRoute(async(_req,res)=>{
     const [links,failures,reconciliation]=await Promise.all([
-      pool.query(`SELECT terms_key "termsKey",interval,component,stripe_price_id "stripePriceId" FROM billing_stripe_prices ORDER BY id DESC`),
+      pool.query(`SELECT terms_key "termsKey",interval,component,stripe_price_id "stripePriceId",pricing_mode "pricingMode",stripe_account_id "stripeAccountId" FROM billing_stripe_prices ORDER BY id DESC`),
       pool.query(`SELECT id,code,created_at "createdAt" FROM billing_webhook_failures ORDER BY id DESC LIMIT 100`),
       pool.query(`SELECT workspace_id "workspaceId",last_error "lastError",attempts,checked_at "checkedAt" FROM billing_reconciliation ORDER BY checked_at DESC LIMIT 100`),
     ]);
@@ -66,7 +72,7 @@ export function registerStripeBilling(app:Express,scope:"admin"|"customer"){
     const target=z.coerce.number().int().positive().parse(req.params.id);
     const {rows:[agreement]}=await pool.query("SELECT * FROM billing_pricing_agreements WHERE id=$1",[target]);
     if(!agreement||agreement.kind!=="custom"||agreement.state!=="authorized")throw new BillingActionError("Authorize this customer-specific pricing agreement before synchronization.");
-    await syncTerms({key:`agreement:${target}`,planId:agreement.plan_id,pricing:effectiveAgreement(agreement),agreementId:target,versionId:null});
+    await syncTerms(await storedTerms(`agreement:${target}`));
     await billingAudit(pool,req.user.id,"pricing.customer_test_catalog_synced",agreement.workspace_id,"Administrator explicitly synchronized authorized customer pricing.",null,{agreementId:target});
     res.json({message:"Authorized customer prices synchronized. Active subscriptions have not been repriced."});
   }));

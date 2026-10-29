@@ -7,6 +7,7 @@ import { planIdSchema, priceDefinitionSchema, pricingErrors } from "@shared/bill
 import type { PoolClient } from "pg";
 import {stripeRuntime} from "./stripeRuntime";
 import {effectiveAgreement} from "./stripeCatalog";
+import {pricingMode,assertPricingMode} from "./billingEnvironment";
 
 const reason=z.string().trim().min(10).max(1000), id=z.coerce.number().int().positive();
 class BillingError extends Error { constructor(message:string,public status=400){super(message);} }
@@ -25,6 +26,7 @@ function confirmed(body:unknown,target:number){
 function handleErrors(error:unknown,_req:any,res:any,_next:any){
   if(error instanceof z.ZodError)return res.status(400).json({message:error.errors[0]?.message??"Invalid billing configuration."});
   if(error instanceof BillingError)return res.status(error.status).json({message:error.message});
+   if(error instanceof Error&&error.message.startsWith("Unapproved pricing environment."))return res.status(409).json({message:error.message});
   console.error("[Billing] operation failed",error instanceof Error?error.name:"Unknown error");
   res.status(500).json({message:"Billing operation failed. No unconfirmed changes were applied."});
 }
@@ -36,11 +38,11 @@ export function registerBillingAdmin(app:Express){
   router.get("/",asyncRoute(async(_req,res)=>{
     const [plans,versions,workspaces,subscriptions,agreements,audit,launch]=await Promise.all([
       pool.query("SELECT * FROM billing_plans ORDER BY CASE id WHEN 'individual' THEN 1 WHEN 'business' THEN 2 ELSE 3 END"),
-      pool.query("SELECT * FROM billing_price_versions ORDER BY revision DESC"),
+      pool.query("SELECT * FROM billing_price_versions WHERE pricing_mode=$1 ORDER BY revision DESC",[pricingMode()]),
       pool.query("SELECT w.id,w.name,u.email owner_email FROM workspaces w JOIN users u ON u.id=w.owner_user_id ORDER BY w.name"),
       pool.query(`SELECT s.*,w.name workspace_name,u.email owner_email
         FROM billing_workspace_subscriptions s JOIN workspaces w ON w.id=s.workspace_id JOIN users u ON u.id=w.owner_user_id ORDER BY w.name`),
-      pool.query(`SELECT a.*,w.name workspace_name FROM billing_pricing_agreements a JOIN workspaces w ON w.id=a.workspace_id ORDER BY a.id DESC LIMIT 200`),
+      pool.query(`SELECT a.*,w.name workspace_name FROM billing_pricing_agreements a JOIN workspaces w ON w.id=a.workspace_id WHERE a.pricing_mode=$1 ORDER BY a.id DESC LIMIT 200`,[pricingMode()]),
       pool.query(`SELECT a.*,u.name actor_name FROM billing_audit_logs a LEFT JOIN users u ON u.id=a.actor_user_id ORDER BY a.id DESC LIMIT 200`),
       pool.query("SELECT * FROM billing_launch_state WHERE id=1"),
     ]);
@@ -51,6 +53,7 @@ export function registerBillingAdmin(app:Express){
       return (rates?.baseCents??0)+(rates?.seatCents??0)*s.additional_seats+(rates?.tenantCents??0)*s.additional_tenants;
     };
     res.json({
+      pricingMode:pricingMode(),
       plans:plans.rows.map(p=>({...p,versions:versions.rows.filter(v=>v.plan_id===p.id).map(camel)})),
       workspaces:workspaces.rows.map(camel),subscriptions:subscriptions.rows.map(camel),
       agreements:agreements.rows.map(camel),audit:audit.rows.map(camel),
@@ -77,9 +80,9 @@ export function registerBillingAdmin(app:Express){
     const input=z.object({planId:planIdSchema,pricing:priceDefinitionSchema,reason}).parse(req.body);
     const result=await transaction(async client=>{
       await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[`pricing:${input.planId}`]);
-      const {rows:[created]}=await client.query(`INSERT INTO billing_price_versions(plan_id,revision,pricing,created_by)
-        SELECT $1,COALESCE(max(revision),0)+1,$2,$3 FROM billing_price_versions WHERE plan_id=$1 RETURNING *`,
-        [input.planId,JSON.stringify(input.pricing),req.user.id]);
+      const {rows:[created]}=await client.query(`INSERT INTO billing_price_versions(plan_id,revision,pricing,created_by,pricing_mode)
+        SELECT $1,COALESCE(max(revision),0)+1,$2,$3,$4 FROM billing_price_versions WHERE plan_id=$1 RETURNING *`,
+        [input.planId,JSON.stringify(input.pricing),req.user.id,pricingMode()]);
       await billingAudit(client,req.user.id,"pricing.version_created",null,input.reason,null,camel(created));
       return camel(created);
     });
@@ -91,6 +94,7 @@ export function registerBillingAdmin(app:Express){
     const result=await transaction(async client=>{
       const {rows:[row]}=await client.query("SELECT * FROM billing_price_versions WHERE id=$1 FOR UPDATE",[target]);
       if(!row)throw new BillingError("Pricing version not found.",404);
+      assertPricingMode(row.pricing_mode);
       if(row.state!=="draft")throw new BillingError("Approved prices are immutable. Create a new version instead.",409);
       const errors=pricingErrors(planIdSchema.parse(row.plan_id),priceDefinitionSchema.parse(row.pricing));
       if(errors.length)throw new BillingError(errors.join(" "));
@@ -108,6 +112,7 @@ export function registerBillingAdmin(app:Express){
     const result=await transaction(async client=>{
       const {rows:[old]}=await client.query("SELECT * FROM billing_price_versions WHERE id=$1 FOR UPDATE",[target]);
       if(!old)throw new BillingError("Pricing version not found.",404);
+      assertPricingMode(old.pricing_mode);
       const {rows:[updated]}=await client.query("UPDATE billing_price_versions SET state='retired' WHERE id=$1 RETURNING *",[target]);
       await billingAudit(client,req.user.id,"pricing.version_retired",null,input.reason,camel(old),camel(updated));
       return camel(updated);
@@ -127,14 +132,15 @@ export function registerBillingAdmin(app:Express){
       const {rows:[workspace]}=await client.query("SELECT id FROM workspaces WHERE id=$1",[input.workspaceId]);
       if(!workspace)throw new BillingError("Workspace not found.",404);
       if(input.returnPriceVersionId){
-        const {rows:[version]}=await client.query("SELECT plan_id,state FROM billing_price_versions WHERE id=$1",[input.returnPriceVersionId]);
+        const {rows:[version]}=await client.query("SELECT plan_id,state,pricing_mode FROM billing_price_versions WHERE id=$1",[input.returnPriceVersionId]);
+        if(version)assertPricingMode(version.pricing_mode);
         if(!version||version.plan_id!==input.planId||!["approved","scheduled"].includes(version.state))throw new BillingError("Return pricing must be an approved version for the same plan.");
       }
       const {rows:[row]}=await client.query(`INSERT INTO billing_pricing_agreements
-        (workspace_id,plan_id,kind,pricing,fixed_discount_cents,percent_discount_bps,starts_at,expires_at,price_lock_until,indefinite_price_lock,return_price_version_id,reason,created_by)
-        VALUES($1,$2,$3,$4,$5,$6,COALESCE($7,now()),$8,$9,$10,$11,$12,$13) RETURNING *`,
+        (workspace_id,plan_id,kind,pricing,fixed_discount_cents,percent_discount_bps,starts_at,expires_at,price_lock_until,indefinite_price_lock,return_price_version_id,reason,created_by,pricing_mode)
+        VALUES($1,$2,$3,$4,$5,$6,COALESCE($7,now()),$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
         [input.workspaceId,input.planId,input.kind,JSON.stringify(input.pricing),input.fixedDiscountCents,input.percentDiscountBps,
-          input.startsAt??null,input.expiresAt,input.priceLockUntil,input.indefinitePriceLock,input.returnPriceVersionId,input.reason,req.user.id]);
+          input.startsAt??null,input.expiresAt,input.priceLockUntil,input.indefinitePriceLock,input.returnPriceVersionId,input.reason,req.user.id,pricingMode()]);
       await billingAudit(client,req.user.id,"pricing.agreement_drafted",input.workspaceId,input.reason,null,camel(row));
       return camel(row);
     });res.status(201).json(result);
@@ -144,6 +150,7 @@ export function registerBillingAdmin(app:Express){
     const result=await transaction(async client=>{
       const {rows:[agreement]}=await client.query("SELECT * FROM billing_pricing_agreements WHERE id=$1 FOR UPDATE",[target]);
       if(!agreement)throw new BillingError("Agreement not found.",404);
+      assertPricingMode(agreement.pricing_mode);
       await client.query("SELECT id FROM workspaces WHERE id=$1 FOR UPDATE",[agreement.workspace_id]);
       const {rows:[workspace]}=await client.query("SELECT status FROM workspaces WHERE id=$1",[agreement.workspace_id]);
       if(workspace.status!=="active")throw new BillingError("Reactivate the workspace before authorizing access.",409);
@@ -168,11 +175,11 @@ export function registerBillingAdmin(app:Express){
       if(existing?.stripe_subscription_id)throw new BillingError("Reconcile the existing Stripe subscription before replacing its agreement.",409);
       if(existing?.agreement_id&&existing.status!=="none")throw new BillingError("Explicitly revoke the current agreement before replacing workspace coverage.",409);
       await client.query("UPDATE billing_pricing_agreements SET state='authorized' WHERE id=$1",[target]);
-      await client.query(`INSERT INTO billing_workspace_subscriptions(workspace_id,plan_id,status,agreement_id,contracted_pricing)
-        VALUES($1,$2,$3,$4,$5) ON CONFLICT(workspace_id) DO UPDATE SET
+      await client.query(`INSERT INTO billing_workspace_subscriptions(workspace_id,plan_id,status,agreement_id,contracted_pricing,stripe_mode)
+        VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(workspace_id) DO UPDATE SET
         plan_id=EXCLUDED.plan_id,status=EXCLUDED.status,agreement_id=EXCLUDED.agreement_id,
-        contracted_pricing=EXCLUDED.contracted_pricing,updated_at=now()`,
-        [agreement.workspace_id,agreement.plan_id,agreement.kind==="enterprise"?"enterprise_provisioned":"complimentary",target,JSON.stringify(agreement.pricing)]);
+         contracted_pricing=EXCLUDED.contracted_pricing,stripe_mode=EXCLUDED.stripe_mode,updated_at=now()`,
+        [agreement.workspace_id,agreement.plan_id,agreement.kind==="enterprise"?"enterprise_provisioned":"complimentary",target,JSON.stringify(agreement.pricing),pricingMode()]);
       await billingAudit(client,req.user.id,"subscription.authorized_access",agreement.workspace_id,input.reason,
         existing?camel(existing):null,{agreementId:target,kind:agreement.kind,pricing:agreement.pricing});
       return {...camel(agreement),state:"authorized"};
@@ -183,6 +190,7 @@ export function registerBillingAdmin(app:Express){
     const result=await transaction(async client=>{
       const {rows:[agreement]}=await client.query("SELECT * FROM billing_pricing_agreements WHERE id=$1 FOR UPDATE",[target]);
       if(!agreement)throw new BillingError("Agreement not found.",404);
+      assertPricingMode(agreement.pricing_mode);
       await client.query("SELECT id FROM workspaces WHERE id=$1 FOR UPDATE",[agreement.workspace_id]);
       await client.query("UPDATE billing_pricing_agreements SET state='retired' WHERE id=$1",[target]);
       await client.query(`UPDATE billing_workspace_subscriptions SET status='none',agreement_id=NULL,plan_id=NULL,

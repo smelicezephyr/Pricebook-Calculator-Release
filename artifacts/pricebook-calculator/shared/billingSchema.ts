@@ -10,6 +10,7 @@ export const billingPriceVersions = pgTable("billing_price_versions", {
   id: serial("id").primaryKey(), planId: text("plan_id").notNull().references(()=>billingPlans.id),
   revision: integer("revision").notNull(), state: text("state").notNull().default("draft"),
   pricing: jsonb("pricing").$type<PriceDefinition>().notNull(),
+   pricingMode: text("pricing_mode").notNull().default("unscoped"),
   effectiveAt: timestamp("effective_at",{withTimezone:true}),
   syncStatus: text("sync_status").notNull().default("pending_stripe"),
   createdBy: integer("created_by").references(()=>users.id),
@@ -21,6 +22,7 @@ export const billingPricingAgreements = pgTable("billing_pricing_agreements", {
   planId: text("plan_id").notNull().references(()=>billingPlans.id),
   kind: text("kind").notNull(), state: text("state").notNull().default("draft"),
   pricing: jsonb("pricing").$type<PriceDefinition>().notNull(),
+   pricingMode: text("pricing_mode").notNull().default("unscoped"),
   fixedDiscountCents: integer("fixed_discount_cents"), percentDiscountBps: integer("percent_discount_bps"),
   startsAt: timestamp("starts_at",{withTimezone:true}).notNull().defaultNow(),
   expiresAt: timestamp("expires_at",{withTimezone:true}), priceLockUntil: timestamp("price_lock_until",{withTimezone:true}),
@@ -66,7 +68,9 @@ export const billingStripePrices=pgTable("billing_stripe_prices",{
   id:serial("id").primaryKey(),termsKey:text("terms_key").notNull(),
   interval:text("interval").notNull(),component:text("component").notNull(),
   stripePriceId:text("stripe_price_id").notNull().unique(),
-},t=>({terms:uniqueIndex("billing_stripe_terms_unique").on(t.termsKey,t.interval,t.component)}));
+   pricingMode:text("pricing_mode").notNull().default("unscoped"),
+   stripeAccountId:text("stripe_account_id").notNull().default("unscoped"),
+},t=>({terms:uniqueIndex("billing_stripe_terms_unique").on(t.pricingMode,t.stripeAccountId,t.termsKey,t.interval,t.component)}));
 export const billingCheckoutIntents=pgTable("billing_checkout_intents",{
   workspaceId:integer("workspace_id").primaryKey().references(()=>workspaces.id,{onDelete:"cascade"}),
   intentId:text("intent_id").notNull(),sessionId:text("session_id"),

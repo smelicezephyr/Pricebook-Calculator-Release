@@ -109,7 +109,7 @@ export default function ProviderAdminTools({ workspaces, priceVersions, agreemen
                   <p className="text-[11px] uppercase tracking-[0.14em] font-semibold text-muted-foreground mb-1.5">Configured Price ID mappings</p>
                   {s.mappedPrices.length === 0 ? <p className="text-xs text-muted-foreground" data-testid="empty-mapped-prices">No prices mapped yet. Sync an approved version below; customers see no plans until then.</p> : (
                     <ul className="text-xs font-mono space-y-1 max-h-48 overflow-y-auto">
-                      {s.mappedPrices.map((m) => <li key={`${m.termsKey}-${m.interval}-${m.component}`} className="flex justify-between gap-2"><span className="truncate">{m.termsKey} · {m.interval} · {m.component}</span><span className="text-muted-foreground truncate">{m.stripePriceId}</span></li>)}
+                      {s.mappedPrices.map((m) => <li key={`${m.pricingMode}-${m.stripeAccountId}-${m.termsKey}-${m.interval}-${m.component}`} className="flex justify-between gap-2"><span className="truncate">{m.pricingMode} · {m.stripeAccountId} · {m.termsKey} · {m.interval} · {m.component}</span><span className="text-muted-foreground truncate">{m.stripePriceId}</span></li>)}
                     </ul>
                   )}
                 </div>
@@ -158,7 +158,7 @@ export default function ProviderAdminTools({ workspaces, priceVersions, agreemen
 
         <div className="border-t border-border pt-4 space-y-3">
           <p className="text-sm font-semibold">Workspace billing operation</p>
-          <p className="text-xs text-muted-foreground">Quotes use the latest approved terms for the chosen workspace. Nothing is applied to an active subscription until you confirm this exact operation.</p>
+          <p className="text-xs text-muted-foreground">Use only owner-approved sandbox prices and test transactions. Get quote can create missing Stripe products and prices; it is not read-only. Confirmation creates Checkout or submits a subscription change.</p>
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
             <div className="col-span-2 space-y-1"><Label className="text-xs">Target workspace</Label>
               <select className={sel} value={ws} onChange={(e) => { setWs(e.target.value); resetQuote(); }} data-testid="select-admin-workspace">

@@ -18,7 +18,7 @@ export interface BillingQuote{
 export interface BillingConfirmation{url?:string;awaitingVerification?:boolean;message:string}
 export interface ProviderAdminStatus{
   connected:boolean;mode:"test";webhookReady:boolean;syncReady:boolean;message:string;
-  mappedPrices:{termsKey:string;interval:string;component:string;stripePriceId:string}[];
+  mappedPrices:{termsKey:string;interval:string;component:string;stripePriceId:string;pricingMode:string;stripeAccountId:string}[];
   failures:{id:number;code:string;createdAt:string}[];
   reconciliation:{workspaceId:number;lastError:string|null;attempts:number;checkedAt:string|null}[];
 }

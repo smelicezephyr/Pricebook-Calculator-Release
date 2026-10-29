@@ -30,10 +30,12 @@ export function pricingErrors(plan: PlanId, p: PriceDefinition, authorizedAccess
   return errors;
 }
 export interface PriceVersion {
+  pricingMode: "test" | "live" | "unscoped";
   id: number; planId: PlanId; revision: number; state: string; pricing: PriceDefinition;
   effectiveAt: string | null; createdAt: string; syncStatus: string;
 }
 export interface PricingAgreement {
+  pricingMode: "test" | "live" | "unscoped";
   id: number; workspaceId: number; workspaceName: string; planId: PlanId;
   kind: "custom" | "enterprise" | "complimentary"; state: string; pricing: PriceDefinition;
   fixedDiscountCents: number | null; percentDiscountBps: number | null;
@@ -49,6 +51,7 @@ export interface Entitlements {
   canInvite: boolean; overSeatLimit: boolean; overTenantLimit: boolean; expiresAt: string | null;
 }
 export interface BillingSummary {
+  pricingMode: "test" | "live";
   plans: { id: PlanId; label: string; available: boolean; versions: PriceVersion[] }[];
   workspaces: { id: number; name: string; ownerEmail: string }[];
   subscriptions: { workspaceId: number; workspaceName: string; ownerEmail: string; planId: PlanId | null; status: string; agreementId: number | null; additionalSeats: number; additionalTenants: number }[];

@@ -5,6 +5,8 @@ import {getUncachableStripeClient} from "./stripeClient";
 import {quoteTotal,effectiveAgreement,type Terms} from "./stripeCatalog";
 import {paidCoverage,subscriptionPeriod} from "./stripeFulfillment";
 import {evaluateCoverage} from "./billingState";
+import {pricingMode,assertPricingMode,catalogScope} from "./billingEnvironment";
+import {WebhookHandlers,stripeRuntime} from "./stripeRuntime";
 
 const pricing={currency:"USD" as const,includedSeats:2,includedTenants:1,
   monthly:{baseCents:1000,seatCents:200,tenantCents:300},annual:{baseCents:9876,seatCents:1234,tenantCents:2345}};
@@ -71,4 +73,41 @@ test("live-mode preflight blocks every provider write even if a connection was p
   const client=await getUncachableStripeClient();
   await assert.rejects(()=>client.products.create({name:"must never be created"}));
   assert.equal(writes,0);
+});
+test("ambiguous development connector inventory fails closed before any provider request",async t=>{
+  t.mock.method(ReplitConnectors.prototype,"listConnections",async()=>[
+    {id:"dev_a",environment:"development"},{id:"dev_b",environment:"development"}]);
+  let calls=0;
+  t.mock.method(ReplitConnectors.prototype,"proxy",async()=>{calls++;throw new Error("Unexpected provider call");});
+  await assert.rejects(()=>getUncachableStripeClient(),/Multiple development/);
+  assert.equal(calls,0);
+});
+test("sandbox, live and unscoped terms cannot cross environments or account catalog namespaces",()=>{
+  const prior=process.env.NODE_ENV;
+  try{
+    process.env.NODE_ENV="development";
+    assert.equal(pricingMode(),"test");
+    assert.doesNotThrow(()=>assertPricingMode("test"));
+    assert.throws(()=>assertPricingMode("live"));
+    assert.throws(()=>assertPricingMode("unscoped"));
+    assert.notEqual(catalogScope("acct_first"),catalogScope("acct_second"));
+    assert.throws(()=>catalogScope("unscoped"));
+    process.env.NODE_ENV="production";
+    assert.equal(pricingMode(),"live");
+    assert.throws(()=>assertPricingMode("test"));
+    assert.throws(()=>catalogScope("acct_first"));
+    assert.equal(evaluateCoverage({status:"active",stripe_mode:"test",stripe_verified_at:new Date(),paid_through:new Date(Date.now()+60000)}),false);
+    assert.equal(evaluateCoverage({status:"enterprise_provisioned",stripe_mode:"test",agreement_state:"authorized"}),false);
+  }finally{if(prior===undefined)delete process.env.NODE_ENV;else process.env.NODE_ENV=prior;}
+});
+test("live or malformed webhooks are rejected before managed synchronization can call Stripe",async t=>{
+  const ready=stripeRuntime.webhookReady;stripeRuntime.webhookReady=true;
+  let calls=0;
+  t.mock.method(ReplitConnectors.prototype,"proxy",async()=>{calls++;throw new Error("Unexpected provider call");});
+  try{
+    await assert.rejects(()=>WebhookHandlers.processWebhook(Buffer.from(JSON.stringify({livemode:true})),"invalid"),/Live billing/);
+    await assert.rejects(()=>WebhookHandlers.processWebhook(Buffer.from(JSON.stringify({})),"invalid"),/Live billing/);
+    await assert.rejects(()=>WebhookHandlers.processWebhook(Buffer.from("{"),"invalid"),SyntaxError);
+    assert.equal(calls,0);
+  }finally{stripeRuntime.webhookReady=ready;}
 });

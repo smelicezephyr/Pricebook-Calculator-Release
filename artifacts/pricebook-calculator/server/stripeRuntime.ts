@@ -31,11 +31,11 @@ export async function initializeStripe(){
 export class WebhookHandlers{
   static async processWebhook(payload:Buffer,signature:string){
     if(!stripeRuntime.webhookReady)throw new Error("Stripe webhook initialization is incomplete.");
+     const event=JSON.parse(payload.toString("utf8"));
+     if(event.livemode!==false)throw new Error("Live billing events are not authorized.");
     await (await getStripeSync()).processWebhook(payload,signature);
     // Application receipt queue only. Verification and Stripe-object sync above
     // remain owned by stripe-replit-sync; fulfillment runs outside the webhook.
-    const event=JSON.parse(payload.toString("utf8"));
-    if(event.livemode!==false)throw new Error("Live billing events are not authorized.");
     const object=event.data?.object??{};
     await pool.query(`INSERT INTO billing_provider_events(id,type,customer_id,subscription_id)
       VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`,[event.id,event.type,

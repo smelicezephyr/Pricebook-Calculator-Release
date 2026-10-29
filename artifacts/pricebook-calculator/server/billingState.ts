@@ -2,6 +2,7 @@ import type { RequestHandler } from "express";
 import type { PoolClient } from "pg";
 import { pool } from "./db";
 import type { Entitlements, PriceDefinition } from "@shared/billing";
+import {pricingMode} from "./billingEnvironment";
 
 declare module "express-session" {
   interface SessionData {
@@ -32,6 +33,7 @@ export async function billingAudit(client: Pick<PoolClient,"query">, actor: numb
 }
 export function evaluateCoverage(row: Record<string,any>|undefined, now=Date.now()) {
   if (!row) return false;
+   if (row.stripe_mode !== undefined && row.stripe_mode !== pricingMode()) return false;
   const expires=row.expires_at ? new Date(row.expires_at).getTime() : null;
   const starts=row.starts_at ? new Date(row.starts_at).getTime() : null;
   if (["enterprise_provisioned","complimentary"].includes(row.status)) {
@@ -47,7 +49,7 @@ export async function workspaceEntitlements(workspaceId:number, administrator=fa
   const [{rows:[row]}, {rows:[usage]}]=await Promise.all([
     pool.query(`SELECT s.*,a.state agreement_state,a.starts_at,a.expires_at FROM billing_workspace_subscriptions s
       LEFT JOIN billing_pricing_agreements a ON a.id=s.agreement_id AND a.workspace_id=s.workspace_id
-      WHERE s.workspace_id=$1`,[workspaceId]),
+       AND a.pricing_mode=$2 WHERE s.workspace_id=$1`,[workspaceId,pricingMode()]),
     pool.query(`SELECT (SELECT count(DISTINCT user_id)::int FROM
       (SELECT user_id FROM workspace_memberships WHERE workspace_id=$1 UNION
        SELECT owner_user_id FROM workspaces WHERE id=$1) members) seats,

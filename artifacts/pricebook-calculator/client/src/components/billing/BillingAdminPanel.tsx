@@ -382,7 +382,7 @@ export default function BillingAdminPanel() {
   return (
     <div className="space-y-5" data-testid="billing-admin-panel">
       <div className="flex items-center justify-between">
-        <p className="text-xs text-muted-foreground">Pre-launch billing foundation. No real charges are possible in this phase.</p>
+        <p className="text-xs text-muted-foreground" data-testid="pricing-environment">Pricing environment: <strong>{s.pricingMode === "test" ? "Sandbox only" : "Production"}</strong>. Sandbox terms and Price IDs are never selected as live offers. Publishing a price version does not publish this app.</p>
         <Button size="sm" variant="ghost" className="gap-1.5" onClick={() => refresh()} data-testid="button-refresh-billing"><RefreshCw size={14} />Refresh</Button>
       </div>
 

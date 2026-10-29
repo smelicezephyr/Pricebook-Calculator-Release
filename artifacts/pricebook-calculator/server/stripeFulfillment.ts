@@ -1,5 +1,6 @@
 import { pool } from "./db";
-import { getUncachableStripeClient } from "./stripeClient";
+import { getStripeTestContext } from "./stripeClient";
+import {assertPricingMode} from "./billingEnvironment";
 import { stripeRuntime } from "./stripeRuntime";
 import { projectId,effectiveAgreement,type Terms } from "./stripeCatalog";
 import { billingAudit } from "./billingState";
@@ -43,11 +44,13 @@ export async function storedTerms(key:string):Promise<Terms>{
   if(kind==="version"){
     const {rows:[v]}=await pool.query("SELECT * FROM billing_price_versions WHERE id=$1",[id]);
     if(!v||v.state==="draft")throw new Error("Unapproved pricing contract.");
+     assertPricingMode(v.pricing_mode);
     return {key,planId:v.plan_id,pricing:v.pricing,versionId:id,agreementId:null};
   }
   if(kind==="agreement"){
     const {rows:[a]}=await pool.query("SELECT * FROM billing_pricing_agreements WHERE id=$1",[id]);
     if(!a||a.kind!=="custom"||!["authorized","revoked"].includes(a.state))throw new Error("Unapproved customer-specific contract.");
+     assertPricingMode(a.pricing_mode);
     return {key,planId:a.plan_id,pricing:effectiveAgreement(a),versionId:null,agreementId:id};
   }throw new Error("Unrecognized billing contract.");
 }
@@ -61,7 +64,7 @@ export async function reconcileWorkspace(workspaceId:number){
     if(!row?.stripe_customer_id){await client.query("COMMIT");return;}
     const {rows:receipts}=await client.query("SELECT id FROM billing_provider_events WHERE customer_id=$1 AND processed_at IS NULL",[row.stripe_customer_id]);
     if(!receipts.length){await client.query("COMMIT");return;}
-    const stripe=await getUncachableStripeClient();
+    const {stripe,accountId}=await getStripeTestContext();
     const subscriptions:any[]=[];
     for await(const sub of stripe.subscriptions.list({customer:row.stripe_customer_id,status:"all",limit:100})){
       if(!sub.livemode&&sub.metadata?.project_id===projectId&&sub.metadata?.workspace_id===String(workspaceId))subscriptions.push(sub);
@@ -71,7 +74,7 @@ export async function reconcileWorkspace(workspaceId:number){
     const subscription=open[0]??subscriptions.sort((a,b)=>b.created-a.created)[0];
     if(subscription){
       const items=subscription.items.data;
-      const {rows:links}=await client.query("SELECT * FROM billing_stripe_prices WHERE stripe_price_id=ANY($1::text[])",[items.map((i:any)=>i.price.id)]);
+      const {rows:links}=await client.query("SELECT * FROM billing_stripe_prices WHERE stripe_price_id=ANY($1::text[]) AND pricing_mode='test' AND stripe_account_id=$2",[items.map((i:any)=>i.price.id),accountId]);
       const base=links.find(l=>l.component==="base");
       if(!base||links.length!==items.length||links.some(l=>l.terms_key!==base.terms_key||l.interval!==base.interval))throw new Error("unrecognized_subscription_prices");
       const terms=await storedTerms(base.terms_key);

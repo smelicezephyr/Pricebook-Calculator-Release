@@ -208,6 +208,7 @@ export async function portal(workspaceId:number){
   return {url:session.url};
 }
 export async function providerBilling(workspaceId:number):Promise<ProviderBilling>{
+  const {rows:[launch]}=await pool.query("SELECT customer_checkout_enabled FROM billing_launch_state WHERE id=1");
   const plans=[];
   for(const planId of ["individual","business"] as const){try{const terms=await resolveTerms(workspaceId,planId);quoteTotal(terms,{planId,interval:"monthly",additionalSeats:0,additionalTenants:0});
     plans.push({planId,label:planId==="individual"?"Individual":"Business",pricing:terms.pricing,termsKey:terms.key});}catch{/* unconfigured plans are not published offers */}}
@@ -224,8 +225,8 @@ export async function providerBilling(workspaceId:number):Promise<ProviderBillin
   }
   const pricing=row?.contracted_pricing,interval=row?.billing_interval;
   const rates=pricing&&interval?pricing[interval]:null;
-  return {ready:stripeRuntime.syncReady&&stripeRuntime.webhookReady,webhookReady:stripeRuntime.webhookReady,mode:"test",
-    message:stripeRuntime.message,plans,invoices,pendingCheckout:["creating","open"].includes(intent?.state),
+  return {ready:stripeRuntime.syncReady&&stripeRuntime.webhookReady&&launch?.customer_checkout_enabled===true,webhookReady:stripeRuntime.webhookReady,mode:"test",
+    message:launch?.customer_checkout_enabled===true?stripeRuntime.message:"Customer checkout remains closed. Only explicitly approved administrator sandbox operations may proceed.",plans,invoices,pendingCheckout:["creating","open"].includes(intent?.state),
     lastReconciliationError:reconciliation?.last_error??null,
     subscription:row?.stripe_subscription_id?{id:row.stripe_subscription_id,status:row.status,planId:row.plan_id,interval,
       additionalSeats:row.additional_seats,additionalTenants:row.additional_tenants,

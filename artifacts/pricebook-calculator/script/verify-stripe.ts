@@ -1,6 +1,7 @@
 /**
- * Explicit sandbox verification only. Never seeds commercial plan prices.
- * State stays in /tmp. No real identities, customer data or live payments.
+ * DISABLED legacy harness, retained only as reference pending approved tests.
+ * Its CLI always refuses execution: illustrative prices are not authorization,
+ * and locally signed synthetic events are not Stripe-delivery evidence.
  */
 import {readFile,writeFile,unlink} from "node:fs/promises";
 import {randomUUID} from "node:crypto";
@@ -248,5 +249,5 @@ async function authFixture(){
   await writeFile("/tmp/pricebookStripeSandboxTicket",ticket.token,{mode:0o600});
   console.log(JSON.stringify({stage:"ordinary_test_identity_ready",ticketFile:"/tmp/pricebookStripeSandboxTicket",expiresInSeconds:600}));
 }
-(async()=>{if(command==="setup")await setup();else if(command==="auth")await authFixture();else if(command==="verify")await verify();else if(command==="cleanup")await cleanup();else throw new Error("Use setup, auth, verify or cleanup.");})()
+(async()=>{throw new Error("Legacy sandbox harness disabled: its hard-coded amounts are not owner-approved and its locally signed events do not prove Stripe delivery. Use approved admin pricing and Stripe-originated delivery validation instead. No setup, auth, verify, or cleanup operations were performed.");})()
   .then(()=>process.exit(0)).catch(error=>{console.error("Sandbox verification failed:",error instanceof Error?error.message:"Unknown error");process.exit(1);});

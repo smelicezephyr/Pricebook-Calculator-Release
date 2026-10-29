@@ -8,6 +8,7 @@ import { pool } from "./db";
 import { storage } from "./storage";
 import { initializeBillingFoundation, evaluateCoverage, enforceWorkspaceSubscription } from "./billingState";
 import { registerBillingAdmin, registerCustomerBilling } from "./billingRoutes";
+import { registerStripeBilling } from "./stripeBillingRoutes";
 import { attachWorkspace } from "./workspaceAuth";
 import { blankPricing, pricingErrors } from "@shared/billing";
 
@@ -48,6 +49,7 @@ test("owned/member workspace switching isolates settings, permissions, connectio
   app.use("/api",attachWorkspace);
   app.use("/api",enforceWorkspaceSubscription);
   registerCustomerBilling(app);
+  registerStripeBilling(app,"customer");
   app.get("/api/auth/me",(req,res)=>res.json({workspaceId:req.workspace!.id,role:req.user!.role,pushPermission:req.user!.pushPermission,workspaceRole:req.workspaceRole,entitlements:req.entitlements}));
   app.get("/api/fixture-paid",(req,res)=>res.json({workspaceId:req.workspace!.id}));
   const server=app.listen(0,"127.0.0.1");await new Promise<void>(resolve=>server.once("listening",resolve));
@@ -80,6 +82,15 @@ test("owned/member workspace switching isolates settings, permissions, connectio
     assert.equal((await request("/api/billing")).body.workspace.owner,false);
     const draft=await request("/api/platform-admin/billing/prices","POST",{planId:"business",pricing:blankPricing(),reason:"Verify unconfigured pricing remains draft"},true);
     assert.equal(draft.status,201);assert.equal(draft.body.pricing.monthly.baseCents,null);
+    assert.equal(draft.body.pricingMode,"test");
+    const live=(await pool.query(`INSERT INTO billing_price_versions(plan_id,revision,pricing,created_by,pricing_mode)
+      SELECT 'business',COALESCE(max(revision),0)+1,$1,$2,'live' FROM billing_price_versions WHERE plan_id='business' RETURNING id`,
+      [JSON.stringify(blankPricing()),owner])).rows[0];
+    const isolated=await request("/api/platform-admin/billing","GET",undefined,true);
+    assert.equal(isolated.body.pricingMode,"test");
+    assert.equal(isolated.body.plans.flatMap((p:any)=>p.versions).some((v:any)=>v.id===live.id),false);
+    assert.equal((await request(`/api/platform-admin/billing/prices/${live.id}/publish`,"POST",{available:true,reason:"Reject cross environment publication",confirmation:String(live.id)},true)).status,409);
+    assert.equal((await request(`/api/platform-admin/billing/prices/${live.id}/retire`,"POST",{reason:"Reject cross environment retirement",confirmation:String(live.id)},true)).status,409);
     assert.equal((await request(`/api/platform-admin/billing/prices/${draft.body.id}/publish`,"POST",{available:false,reason:"Reject incomplete unapproved pricing",confirmation:String(draft.body.id)},true)).status,400);
     const standard={currency:"USD",includedSeats:2,includedTenants:3,monthly:{baseCents:1000,seatCents:200,tenantCents:300},annual:{baseCents:9876,seatCents:1234,tenantCents:2345}};
     const priced=await request("/api/platform-admin/billing/prices","POST",{planId:"business",pricing:standard,reason:"Isolated test of immutable independent intervals"},true);
@@ -94,6 +105,9 @@ test("owned/member workspace switching isolates settings, permissions, connectio
     assert.equal((await request(`/api/platform-admin/billing/agreements/${agreementId}/authorize`,"POST",{reason:"Confirm test workspace coverage",confirmation:String(agreementId)})).status,403);
     assert.equal((await request(`/api/platform-admin/billing/agreements/${agreementId}/authorize`,"POST",{reason:"Confirm test workspace coverage",confirmation:String(agreementId)},true)).status,200);
     await request("/api/billing/workspaces/switch","POST",{workspaceId:first.id});
+    assert.equal((await request("/api/billing/stripe")).body.ready,false);
+    assert.equal((await request("/api/billing/quote","POST",{planId:"business",interval:"monthly",additionalSeats:0,additionalTenants:0})).status,403);
+    assert.equal((await request("/api/billing/confirm","POST",{operationId:randomUUID()})).status,403);
     assert.equal((await request("/api/fixture-paid")).status,200);
     assert.deepEqual((await request("/api/fixture-paid")).body,{workspaceId:first.id});
     await pool.query("INSERT INTO tenants(workspace_id,name,tenant_id,client_id,client_secret,app_key) VALUES($1,$2,$2,'fixture','fixture','fixture')",[first.id,tag]);
