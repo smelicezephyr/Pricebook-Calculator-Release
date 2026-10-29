@@ -47,6 +47,18 @@ customer absent from the new sandbox.
 sync is ready. Investigate reference ownership before any cleanup; preserving
 billing history matters more than forcing initialization to report success.
 
+For an explicitly authorized offline development reset, use the sync library's
+account-data cleanup API and keep library cleanup plus application-reference
+cleanup on one dedicated PostgreSQL connection.
+
+**Why:** The installed library issues transaction statements through a
+pool-backed query method. Pool-level transaction statements alone do not
+guarantee that all steps use the same database session.
+
+**How to apply:** Require Stripe to be disconnected and launch switches closed;
+bind library queries to a dedicated client for the reset transaction. Never
+use provider credentials or clear unrelated workspace/application data.
+
 **Why:** The legacy native connection endpoint did not expose a server key, but
 the public client injection supports migrations, managed webhook setup and
 backfill through the authenticated proxy. Treating the missing native key as a
