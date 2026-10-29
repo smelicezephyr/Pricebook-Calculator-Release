@@ -30,8 +30,22 @@ app still failed Stripe discovery.
 **How to apply:** After a filtered lookup fails, inspect safe metadata from an
 unfiltered inventory and restart the app once. If Stripe remains absent, verify
 the connected-app link targets this exact remix rather than repeating the same
-lookup or changing the Stripe transport. Never infer a plan restriction from
-an empty inventory alone.
+lookup or changing the Stripe transport. Recheck the integration catalog after
+UI changes; when the API route becomes available, use its authorization card
+rather than the MCP route. Never infer a plan restriction from an empty
+inventory alone.
+
+Treat sandbox connectivity and synchronization readiness as separate checks.
+Do not clear existing billing data automatically when a newly connected sandbox
+cannot resolve old object references.
+
+**Why:** After the remixed app's development connector passed a real test-mode
+balance request, backfill still failed while fetching payment methods for a
+customer absent from the new sandbox.
+
+**How to apply:** Report the connection as verified but keep Checkout gated until
+sync is ready. Investigate reference ownership before any cleanup; preserving
+billing history matters more than forcing initialization to report success.
 
 **Why:** The legacy native connection endpoint did not expose a server key, but
 the public client injection supports migrations, managed webhook setup and
