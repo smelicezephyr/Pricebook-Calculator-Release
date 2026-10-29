@@ -48,3 +48,16 @@ enforcement without explicit owner approval after launch-readiness checks.
 **How to apply:** Test mode and administrator configuration do not imply launch
 approval. Require readiness for authentication, isolation, billing, invitations,
 licensing, customer-specific pricing and production security before approval.
+
+Keep temporary sandbox pricing and Stripe identifiers separate from live
+commercial pricing; test fixtures must not become production prices automatically.
+Present exact proposed prices and obtain explicit approval before creating
+sandbox pricing objects or performing external test transactions.
+
+**Why:** The user requires sandbox acceptance before launch, with separate
+approval for pricing and external test operations.
+
+**How to apply:** Task/plan acceptance alone is not provider-write authorization.
+Use the real Super Admin controls and authorized development users without
+opening public registration. Prove Stripe-originated signed webhook delivery;
+locally signed or mocked events are not delivery evidence.
