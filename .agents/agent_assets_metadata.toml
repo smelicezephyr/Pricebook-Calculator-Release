@@ -14,3 +14,17 @@ mtime_ms = 1793308219461
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/70df8401-86fc-4f8c-a0e9-e7dbf55ce997/05a6008b-ecd0-43e0-b091-61a9844b2a62"
 storage_version_token = "1793308219905809"
 content_type = "text/html"
+
+[[outputs]]
+id = "-Xf2bEb4-ZbLjn2O2kyVG"
+uri = "file://artifacts/pricebook-calculator/docs/webhook-tunnel-verification.html"
+type = "html"
+title = "Sandbox webhook verification"
+description = "Actual signed Stripe delivery, entitlement activation, isolation checks, and temporary tunnel operating limits."
+logical_id = "cfcbb7a2-58e7-47e8-aac0-26bd82e3d9f3"
+content_hash = "sha256:553c6429186dbf94b98c5cb8e2a4df14993712eafaa5fb6ce4830557ff647dd1"
+size = 3183
+mtime_ms = 1793354135360
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/cfcbb7a2-58e7-47e8-aac0-26bd82e3d9f3/bab0b936-4a08-4448-a1c6-360a153cd5de"
+storage_version_token = "1793354149754090"
+content_type = "text/html"

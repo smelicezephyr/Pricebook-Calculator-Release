@@ -20,6 +20,19 @@ export async function initializeStripe(){
       await sync.stripe.webhookEndpoints.update(hook.id,{disabled:true});
       await sync.findOrCreateManagedWebhook(url,webhookOptions);
     }
+    // Keep the original managed URL/secret record. Only change delivery, never
+    // recreate the endpoint or expose its signing secret for a temporary tunnel.
+    const temporaryOrigin=process.env.STRIPE_TEST_WEBHOOK_TUNNEL_ORIGIN;
+    if(temporaryOrigin&&process.env.NODE_ENV==="production")throw new Error("Test webhook tunnels are forbidden in production.");
+    let deliveryUrl=url;
+    if(temporaryOrigin){
+      const origin=new URL(temporaryOrigin);
+      if(origin.protocol!=="https:"||!origin.hostname.endsWith(".trycloudflare.com")||
+        origin.username||origin.password||origin.port||origin.pathname!=="/"||origin.search||origin.hash)
+        throw new Error("Invalid temporary test webhook origin.");
+      deliveryUrl=`${origin.origin}/api/stripe/webhook`;
+    }
+    if(hook.url!==deliveryUrl)await sync.stripe.webhookEndpoints.update(hook.id,{url:deliveryUrl});
     stripeRuntime.webhookReady=true;
     await sync.syncBackfill({object:"all"});
     stripeRuntime.syncReady=true;stripeRuntime.message="Stripe test connection verified; managed webhook registered and initial backfill complete. Actual webhook delivery remains to be verified. Live billing remains disabled.";

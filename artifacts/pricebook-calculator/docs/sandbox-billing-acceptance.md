@@ -1,5 +1,51 @@
 # Sandbox billing acceptance — interim evidence report
 
+## Update — 2026-10-30: webhook delivery unblocked
+
+This update supersedes the historical webhook/activation failures below. Overall
+billing acceptance remains incomplete; this is not launch approval.
+
+- Owner approved a temporary, development-only webhook tunnel.
+- Gateway binds only to loopback and exposes only exact POST
+  `/api/stripe/webhook`. Other paths return 404; other methods return 405.
+  Missing signatures return 400. JSON bodies are capped at 1 MiB.
+  Raw bytes and Stripe signature pass to the existing managed verifier;
+  cookies and arbitrary headers do not. No calculator or general API is exposed.
+- Existing sandbox endpoint `we_1UW01w8FS570URztl90FfVIP` was updated in place;
+  its ID and managed signing secret were preserved. No new endpoint, Checkout,
+  customer, subscription, or charge was created.
+- Actual Stripe resend requested at **2026-10-30T09:54:33.801Z** for
+  `evt_1UW0Qc8FS570URztcqE1KdUk`. The signed request reached the application,
+  passed managed verification, and returned **HTTP 200**, with no redirect.
+  Stripe now reports **pending_webhooks=0**.
+- Receipt processed at **2026-10-30T09:54:44.489Z**, no reconciliation error.
+  Workspace **75** is now **Individual / active / hasAccess=true**,
+  paid through **2026-11-29T21:00:02Z**. Its Checkout intent was completed by
+  the normal reconciler, not manually activated.
+- Workspaces **83** (unpaid) and **84** (Enterprise draft) remain
+  **none / hasAccess=false**.
+- TypeScript check and **3 focused gateway/tracing tests passed**.
+- Closed registration, live-billing restrictions, domain and publication remain
+  unchanged. The other payment/lifecycle/UI acceptance cases below are still
+  pending; no additional browser pass was claimed.
+
+### Temporary tunnel operation
+
+Workflow: **Stripe sandbox webhook tunnel**. It must remain running alongside
+the application for these deliveries. Quick tunnels have no uptime guarantee
+and their hostname changes when restarted. This is not production infrastructure.
+
+The development-only `STRIPE_TEST_WEBHOOK_TUNNEL_ORIGIN` selects the temporary
+HTTPS origin. If the tunnel restarts, verify its new hostname before updating
+that development setting and restarting the app. Removing that setting and
+restarting the app restores delivery to the original preview URL; it does not
+resolve that preview's still-unidentified external 307.
+
+The managed library continues looking up the original endpoint record, then the
+application changes only provider delivery URL. Do not pass the tunnel URL into
+the library's find-or-create operation: that operation deletes mismatched managed
+endpoints, which would rotate the signing secret unnecessarily.
+
 Date: **2026-10-29**. Status: **IN PROGRESS / BLOCKED — not accepted for launch.**
 
 The owner explicitly approved the exact temporary sandbox pricing and bounded

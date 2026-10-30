@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pricebook Calc — Sandbox Webhook Verification</title>
+<style>body{font:16px/1.6 system-ui,sans-serif;background:#f4f6f8;color:#172230;margin:0}main{max-width:850px;margin:32px auto;padding:32px;background:white}h1{line-height:1.2}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccd5df;padding:10px;text-align:left}code{overflow-wrap:anywhere}small{color:#536273}</style>
+<main>
+<h1>Sandbox webhook delivery verified</h1>
+<p><strong>October 30, 2026 — development only.</strong> This updates the prior interim report. Full billing acceptance remains incomplete; this is not launch approval.</p>
+<h2>Actual Stripe delivery</h2>
+<ul>
+<li>Retried the existing, real sandbox Checkout completion event. No synthetic event or manual signature was substituted.</li>
+<li>Stripe resend requested at 09:54:33 UTC; application verified the signature and returned <strong>HTTP 200</strong>.</li>
+<li>Receipt processed at 09:54:44 UTC with no reconciliation error. Stripe reports <strong>zero pending webhooks</strong> for the event.</li>
+<li>The existing endpoint and its managed signing secret were preserved. No additional payment, customer, subscription, or Checkout was created.</li>
+</ul>
+<h2>Application synchronization</h2>
+<table><tr><th>Test workspace</th><th>Verified result</th></tr>
+<tr><td>75 — paid Individual monthly</td><td>Active, access enabled, paid through November 29, 2026 at 21:00:02 UTC</td></tr>
+<tr><td>83 — unrelated unpaid</td><td>No subscription, no access</td></tr>
+<tr><td>84 — Enterprise draft</td><td>No subscription, no access</td></tr></table>
+<h2>Security and scope</h2>
+<p>The gateway exposes only exact POST <code>/api/stripe/webhook</code>. Other paths return 404, other methods 405, and missing signatures 400. Raw JSON bytes and the Stripe signature go to the existing verifier. The calculator, sign-in, administrative routes, and general API are not exposed through this tunnel.</p>
+<p>TypeScript and three focused gateway/tracing tests passed. Registration remains closed. Live Stripe, publication, and the custom domain were not changed.</p>
+<h2>Temporary operation and remaining work</h2>
+<p>The tunnel workflow must remain running. Its hostname changes on restart and it has no uptime guarantee. It is not production infrastructure. A changed hostname requires updating the development-only tunnel origin and restarting the application. Removing that setting and restarting restores the original preview destination.</p>
+<p>The original preview’s external HTTP 307 destination remains unknown. Successful tunnel delivery does not establish that Private preview caused it.</p>
+<p>Remaining Checkout payments, subscription changes, failed-payment entitlement recovery, negotiated annual pricing, authorized Super Admin Enterprise access, and remaining signed-in UI cases still require acceptance testing. No full acceptance or launch-readiness claim is made.</p>
+<small>All retained fixtures remain sandbox-only and subject to the previously approved resource limits.</small>
+</main></html>

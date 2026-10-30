@@ -103,3 +103,15 @@ The user explicitly required evidence rather than a preview-privacy assumption.
 **How to apply:** Inspect the failing response's redirect destination and
 distinguish application arrival from upstream rejection. Never disable security
 controls, open registration, publish, or change domains as a speculative fix.
+
+For an owner-approved temporary webhook tunnel, preserve the managed endpoint
+record and signing secret; change only its provider delivery URL.
+
+**Why:** The managed library's find-or-create routine deletes managed endpoints
+whose stored URLs differ from its requested URL. Giving it an ephemeral tunnel
+URL would unnecessarily recreate the endpoint and rotate its signing secret.
+
+**How to apply:** Keep the original managed lookup URL, apply a development-only
+delivery override afterward, and retain signature verification. Use a loopback
+gateway that exposes only the exact webhook POST path, never the application.
+Quick-tunnel hostnames change on restart; reverify configuration before retries.

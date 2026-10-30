@@ -11,6 +11,26 @@ env = { "CI" = "true" }
 [workflows]
 runButton = "Project"
 
+[[workflows.workflow]]
+name = "Project"
+mode = "parallel"
+author = "agent"
+
+[[workflows.workflow.tasks]]
+task = "workflow.run"
+args = "Stripe sandbox webhook tunnel"
+
+[[workflows.workflow]]
+name = "Stripe sandbox webhook tunnel"
+author = "agent"
+
+[[workflows.workflow.tasks]]
+task = "shell.exec"
+args = "cd artifacts/pricebook-calculator && NODE_ENV=development pnpm exec tsx script/webhook-tunnel.ts"
+
+[workflows.workflow.metadata]
+outputType = "console"
+
 [agent]
 stack = "PNPM_WORKSPACE"
 expertMode = true
@@ -21,8 +41,10 @@ timeoutMs = 20000
 
 [nix]
 channel = "stable-25_05"
+packages = ["cloudflared"]
 
 [userenv]
 
 [userenv.development]
 PLATFORM_BOOTSTRAP_CLERK_USER_ID = "user_3L3eW5TICIcVXmM5Pidnv7J8CSN"
+STRIPE_TEST_WEBHOOK_TUNNEL_ORIGIN = "https://triumph-writers-properties-jeffrey.trycloudflare.com"
