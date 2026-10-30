@@ -62,7 +62,10 @@ export async function prepareQuote(workspaceId:number,actorId:number,selection:S
   const prorationDate=Math.floor(Date.now()/1000);
   let amountDue=total;
   let items:any[]=lines;
-  if(subscription){
+  const noChange=!!subscription&&subscription.items.data.length===lines.length&&
+    subscription.items.data.every(item=>lines.some(line=>line.price===item.price.id&&line.quantity===(item.quantity??1)));
+  if(noChange)amountDue=0;
+  if(subscription&&!noChange){
     items=subscription.items.data.map(i=>({id:i.id,deleted:true})).concat(lines as any);
     const preview:any=await stripe.invoices.createPreview({
       customer:row.stripe_customer_id,subscription:subscription.id,
@@ -73,12 +76,14 @@ export async function prepareQuote(workspaceId:number,actorId:number,selection:S
   }
   const operationId=randomUUID(),mode=subscription?"change":"checkout";
   const saved={actorId,selection,terms,lines,items,prorationDate,subscriptionId:subscription?.id??null,
+    noChange,
     subscriptionFingerprint:subscription?JSON.stringify(subscription.items.data.map(i=>[i.id,i.price.id,i.quantity])):null,
     recurringTotalCents:total,amountDueCents:amountDue};
   await pool.query("INSERT INTO billing_operations(id,workspace_id,kind,selection) VALUES($1,$2,$3,$4)",[operationId,workspaceId,mode,JSON.stringify(saved)]);
   return {operationId,mode,selection,recurringTotalCents:total,amountDueCents:amountDue,currency:"USD",termsKey:terms.key,
     expiresAt:new Date(Date.now()+10*60000).toISOString(),message:mode==="checkout"?
       "These are configured pre-tax subtotals. Stripe test Checkout determines any applicable billing tax and shows the final total before payment. Access requires a signature-verified billing event.":
+      noChange?"This selection already matches the current subscription. No charge or Stripe update will be made.":
       "Review the actual Stripe invoice preview. New allowances apply only after verified payment; failed pending updates preserve the existing contract."};
 }
 export async function confirmQuote(workspaceId:number,actorId:number,operationId:string,adminReason?:string){
@@ -101,6 +106,11 @@ export async function confirmQuote(workspaceId:number,actorId:number,operationId
       if(!subscription||subscription.id!==saved.subscriptionId)throw new BillingActionError("The subscription changed. Request a fresh invoice preview.");
       const fingerprint=JSON.stringify(subscription.items.data.map(i=>[i.id,i.price.id,i.quantity]));
       if(fingerprint!==saved.subscriptionFingerprint)throw new BillingActionError("Subscription items changed since review. Request a new quote.");
+      if(saved.noChange){
+        await client.query("UPDATE billing_operations SET state='submitted' WHERE id=$1",[op.id]);
+        await client.query("COMMIT");
+        return {awaitingVerification:false,noChange:true,message:"The existing subscription is unchanged. No new charge or invoice was created."};
+      }
       if(op.state==="preview"){
         const preview=await stripe.invoices.createPreview({customer:current.stripe_customer_id,subscription:subscription.id,
           subscription_details:{items:saved.items,proration_behavior:"always_invoice",proration_date:saved.prorationDate}});

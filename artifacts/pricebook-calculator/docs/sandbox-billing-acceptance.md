@@ -1,5 +1,10 @@
 # Sandbox billing acceptance — interim evidence report
 
+**Latest continuation:** See `remaining-billing-acceptance.md`,
+`remaining-billing-acceptance.html`, and `remaining-billing-evidence.json` for the
+2026-10-30 matrix, lifecycle results, inventory and unresolved launch blockers.
+The earlier evidence below is retained as historical context.
+
 ## Update — 2026-10-30: webhook delivery unblocked
 
 This update supersedes the historical webhook/activation failures below. Overall

@@ -14,7 +14,8 @@ import {workspaceEntitlements,billingAudit} from "../server/billingState";
 import {projectId,resolveTerms} from "../server/stripeCatalog";
 
 export const stateFile="/tmp/pbc-approved-acceptance.json";
-export const limits={users:4,workspaces:13,products:8,prices:16,customers:11,subscriptions:14,checkouts:12,clocks:2};
+// Owner explicitly raised only the Checkout cap to 15 on 2026-10-30.
+export const limits={users:4,workspaces:13,products:8,prices:16,customers:11,subscriptions:14,checkouts:15,clocks:2};
 export const approvedPrices={
   individual:{currency:"USD",includedSeats:1,includedTenants:1,monthly:{baseCents:1200,seatCents:null,tenantCents:300},annual:{baseCents:12000,seatCents:null,tenantCents:3000}},
   business:{currency:"USD",includedSeats:3,includedTenants:2,monthly:{baseCents:2400,seatCents:400,tenantCents:300},annual:{baseCents:24000,seatCents:4000,tenantCents:3000}},
@@ -30,7 +31,13 @@ export async function initializeRun(){
   try{state=await loadState();}catch(error:any){if(error.code!=="ENOENT")throw error;}
   state??={tag:`pbc-acceptance-${randomUUID().slice(0,8)}`,accountId:context.accountId,
     approvedAt:"2026-10-29",limits,users:{},versions:{},workspaces:[],results:[]};
+  if(process.argv[2]!=="setup"&&!state.workspaces?.length)
+    throw new Error("Existing acceptance manifest unavailable. Recover tagged fixtures; do not silently start a new run.");
   assert.equal(state.accountId,context.accountId,"Refuse another Stripe account or stale connector.");
+  if(state.limits.checkouts===12){
+    assert.deepEqual(state.limits,{...limits,checkouts:12});
+    state.limits={...limits};
+  }
   assert.deepEqual(state.limits,limits,"Changed resource limits require owner approval.");
   await saveState(state);
   return {state,...context};

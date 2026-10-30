@@ -34,7 +34,16 @@ export async function initializeStripe(){
     }
     if(hook.url!==deliveryUrl)await sync.stripe.webhookEndpoints.update(hook.id,{url:deliveryUrl});
     stripeRuntime.webhookReady=true;
-    await sync.syncBackfill({object:"all"});
+    // Connector throttling is transient. Incremental backfill persists its
+    // cursors, so bounded retries resume safely without granting entitlements.
+    for(let attempt=0;;attempt++){
+      try{await sync.syncBackfill({object:"all"});break;}
+      catch(error){
+        const message=error instanceof Error?error.message:"";
+        if(attempt>=3||!/rate limit exceeded|too many requests/i.test(message))throw error;
+        await new Promise(resolve=>setTimeout(resolve,2000*2**attempt));
+      }
+    }
     stripeRuntime.syncReady=true;stripeRuntime.message="Stripe test connection verified; managed webhook registered and initial backfill complete. Actual webhook delivery remains to be verified. Live billing remains disabled.";
   }catch(error){
     stripeRuntime.message=error instanceof Error?error.message:"Stripe test initialization failed.";

@@ -33,6 +33,22 @@ test("unpaid renewals and unrelated invoices never extend verified coverage",()=
   assert.equal(paidCoverage([invoice(20,30)],"sub_fixture",20)?.getTime(),30000);
   assert.equal(evaluateCoverage({status:"past_due",stripe_verified_at:new Date(),paid_through:new Date(Date.now()-1)}),false);
 });
+test("paid mid-period replacements fund matching prices and quantities, including no-charge item recreation",()=>{
+  const item={id:"si_new",created:21,price:{id:"price_new"},quantity:2,current_period_start:10,current_period_end:30};
+  const line={amount:400,quantity:2,period:{start:20,end:30},
+    parent:{subscription_item_details:{subscription:"sub_fixture",subscription_item:"si_new",proration:true}},
+    pricing:{price_details:{price:"price_new"}}};
+  const invoice={status:"paid",paid:true,lines:{data:[line]}};
+  const check=(value:any)=>paidCoverage([value],"sub_fixture",10,[item]);
+  assert.equal(check(invoice)?.getTime(),30000);
+  assert.equal(check({...invoice,status:"open",paid:false}),null);
+  assert.equal(check({...invoice,lines:{data:[{...line,amount:-400}]}}),null);
+  assert.equal(check({...invoice,lines:{data:[{...line,quantity:1}]}}),null);
+  assert.equal(check({...invoice,lines:{data:[{...line,period:{start:22,end:30}}]}}),null);
+  assert.equal(check({...invoice,lines:{data:[{...line,parent:{subscription_item_details:{
+    subscription:"sub_fixture",subscription_item:"si_old",proration:true}}}]}})?.getTime(),30000);
+  assert.equal(check({...invoice,lines:{data:[{...line,pricing:{price_details:{price:"price_other"}}}]}}),null);
+});
 test("Basil item periods and invoice parents require funding for every purchased quantity",()=>{
   const items=[{id:"si_base",price:{id:"price_base"},quantity:1,current_period_start:10,current_period_end:30},
     {id:"si_tenant",price:{id:"price_tenant"},quantity:2,current_period_start:10,current_period_end:30}];

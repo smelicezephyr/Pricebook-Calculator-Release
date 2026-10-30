@@ -25,10 +25,18 @@ export function paidCoverage(invoices:any[],subscriptionId:string,currentPeriodS
         through=Math.max(through,line.period?.end??0);
         const priceId=providerId(line.price??line.pricing?.price_details?.price);
         for(const item of items??[]){
+          // Stripe retains the original billing-period start when replacing
+          // items mid-period, and can optimize same-price replacements without
+          // invoicing them again. Funding follows the purchased price/quantity
+          // and service interval, not an ephemeral subscription-item ID.
+          const isItemProration=(line.proration===true||details?.proration===true)&&
+            Number.isFinite(item.created);
+          const serviceStart=isItemProration?
+            Math.max(item.current_period_start??0,item.created):item.current_period_start;
           // A fixed preview proration date can precede item creation by seconds.
           // Require coverage of the item's actual period, not equal start dates.
           const coversPeriod=item.current_period_end?
-            line.period?.start<=item.current_period_start&&line.period?.end>=item.current_period_end:
+            line.period?.start<=serviceStart&&line.period?.end>=item.current_period_end:
             line.period?.start>=currentPeriodStart;
           if(coversPeriod&&priceId===providerId(item.price)&&(line.quantity??0)>=(item.quantity??1))
             funded.set(item.id,Math.max(funded.get(item.id)??0,line.period?.end??0));

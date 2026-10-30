@@ -4,6 +4,16 @@ import { ReplitConnectors } from "@replit/connectors-sdk";
 
 const connectors=new ReplitConnectors();
 export const STRIPE_API_VERSION="2025-03-31.basil";
+// Share pacing across every SDK client in this process. The sync library can
+// fan out customer reads; those bursts otherwise exceed the connector's
+// project-level request limit and leave initialization/reconciliation paused.
+let proxySlot=Promise.resolve();
+async function stripeProxy(path:string,options:Parameters<typeof connectors.proxy>[2]){
+  const ready=proxySlot.then(()=>new Promise<void>(resolve=>setTimeout(resolve,250)));
+  proxySlot=ready.catch(()=>{});
+  await ready;
+  return connectors.proxy("stripe",path,options);
+}
 /** The connector injects credentials. No API key is extracted or copied. */
 export async function getUncachableStripeClient(){
   if(process.env.NODE_ENV==="production")throw new Error("Production Stripe activation requires explicit launch approval.");
@@ -16,12 +26,12 @@ export async function getUncachableStripeClient(){
     if(url.hostname!=="api.stripe.com")throw new Error("Unexpected Stripe transport host.");
     const method=init?.method??"GET";
     if(!["GET","HEAD"].includes(method)){
-      const check=await connectors.proxy("stripe","/v1/balance",{method:"GET",headers:{"Connection-Id":connection.id}});
+      const check=await stripeProxy("/v1/balance",{method:"GET",headers:{"Connection-Id":connection.id}});
       if(!check.ok||(await check.json()).livemode!==false)throw new Error("Stripe writes require the existing test-mode connection. Live billing is disabled.");
     }
     const headers=Object.fromEntries(new Headers(init?.headers).entries());
     delete headers.authorization;
-    return connectors.proxy("stripe",url.pathname+url.search,{
+    return stripeProxy(url.pathname+url.search,{
       method,headers:{...headers,"Connection-Id":connection.id},...(init?.body?{body:typeof init.body==="string"?init.body:Buffer.from(init.body as any).toString("utf8")}:{})
     });
   };

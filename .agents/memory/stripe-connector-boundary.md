@@ -115,3 +115,23 @@ URL would unnecessarily recreate the endpoint and rotate its signing secret.
 delivery override afterward, and retain signature verification. Use a loopback
 gateway that exposes only the exact webhook POST path, never the application.
 Quick-tunnel hostnames change on restart; reverify configuration before retries.
+
+Do not restart or remove the working temporary webhook tunnel until billing
+acceptance testing is complete.
+
+**Why:** The user explicitly required preserving the established external
+delivery path while finishing the remaining sandbox tests.
+
+**How to apply:** Restart only the application when code changes require it;
+leave the tunnel workflow and hostname alone during acceptance.
+
+Pace connector requests across SDK instances in each process; bounded backfill
+retries alone do not resolve synchronization-library read fan-out.
+
+**Why:** Customer payment-method reads exceeded the project connector's RPS
+limit repeatedly, leaving webhook receipts accepted but fulfillment paused
+because startup synchronization never became ready.
+
+**How to apply:** Keep request pacing at the existing connector transport
+boundary and distinguish signed delivery from reconciler readiness. Never
+replace the connector or bypass signature checks to avoid throttling.

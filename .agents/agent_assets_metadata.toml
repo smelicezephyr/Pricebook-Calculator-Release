@@ -28,3 +28,17 @@ mtime_ms = 1793354135360
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/cfcbb7a2-58e7-47e8-aac0-26bd82e3d9f3/bab0b936-4a08-4448-a1c6-360a153cd5de"
 storage_version_token = "1793354149754090"
 content_type = "text/html"
+
+[[outputs]]
+id = "Hanqy-EjUGoyOWRomtAxW"
+uri = "file://artifacts/pricebook-calculator/docs/remaining-billing-acceptance.html"
+type = "html"
+title = "SaaS billing acceptance report — partial"
+description = "Actual Stripe invoices, seven verified backend changes, payment recovery, signed webhook evidence, resource totals, permanent webhook requirements, and explicit launch blockers."
+logical_id = "1a0a8f59-84be-4dbf-9478-dfcc4910eae7"
+content_hash = "sha256:86669003916a2f1faa441719fe2dd43ac396262f5226195a2c77e363d4b01acf"
+size = 95404
+mtime_ms = 1793357469943
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/1a0a8f59-84be-4dbf-9478-dfcc4910eae7/1af7fbc8-7b9b-4690-9cab-6e81077c6e21"
+storage_version_token = "1793357495304072"
+content_type = "text/html"

@@ -9,13 +9,22 @@ import {subscriptionPeriod,providerId} from "../server/stripeFulfillment";
 import {initializeRun,saveState,inventory,limits} from "./sandbox-acceptance";
 
 const sleep=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
-async function waitForCoverage(workspaceId:number,expected:boolean,additional?:{seats:number;tenants:number;plan?:string}){
+async function waitForCoverage(workspaceId:number,expected:boolean,additional?:{seats:number;tenants:number;plan?:string;interval?:string}){
   for(let i=0;i<30;i++){
     const e=await workspaceEntitlements(workspaceId);
-    if(e.hasAccess===expected&&(!additional||e.additionalSeats===additional.seats&&e.additionalTenants===additional.tenants&&(!additional.plan||e.planId===additional.plan)))return e;
+    const {rows:[local]}=additional?.interval?await pool.query("SELECT billing_interval FROM billing_workspace_subscriptions WHERE workspace_id=$1",[workspaceId]):{rows:[undefined]};
+    if(e.hasAccess===expected&&(!additional||e.additionalSeats===additional.seats&&e.additionalTenants===additional.tenants&&(!additional.plan||e.planId===additional.plan)&&(!additional.interval||local?.billing_interval===additional.interval)))return e;
     await sleep(2000);
   }
   throw new Error(`Actual webhook-driven coverage did not reach expected state for fixture ${workspaceId}; no synthetic event or manual grant will be substituted.`);
+}
+async function waitForStatus(workspaceId:number,status:string){
+  for(let i=0;i<40;i++){
+    const e=await workspaceEntitlements(workspaceId);
+    if(e.status===status)return e;
+    await sleep(2000);
+  }
+  throw new Error(`Webhook-driven status ${status} not synchronized for fixture ${workspaceId}.`);
 }
 async function clockTest(interval:"monthly"|"annual"){
   const {state,stripe}=await initializeRun();
@@ -57,7 +66,7 @@ async function clockTest(interval:"monthly"|"annual"){
   }
   const results:any=w.lifecycle??={};
   results.initialProviderStatus=(await stripe.subscriptions.retrieve(w.subscriptionId)).status;
-  results.initialAppEntitlement=await workspaceEntitlements(w.id);await saveState(state);
+  results.initialAppEntitlement=await waitForCoverage(w.id,true);await saveState(state);
   if(!w.badPaymentMethod){
     const bad=await stripe.paymentMethods.create({type:"card",card:{token:"tok_chargeCustomerFail"}},key("bad-payment-method"));
     await stripe.paymentMethods.attach(bad.id,{customer:w.customerId},key("attach-bad"));
@@ -88,12 +97,12 @@ async function clockTest(interval:"monthly"|"annual"){
   }
   failed=await stripe.subscriptions.retrieve(w.subscriptionId);
   results.failedProviderStatus=failed.status;results.failedInvoiceId=renewal.id;
-  results.failedAppEntitlement=await workspaceEntitlements(w.id);await saveState(state);
+  results.failedAppEntitlement=await waitForStatus(w.id,failed.status);await saveState(state);
   await stripe.subscriptions.update(w.subscriptionId,{default_payment_method:w.goodPaymentMethod},key("restore-good-method"));
   const recoveredInvoice=await stripe.invoices.pay(renewal.id,{payment_method:w.goodPaymentMethod},key("pay-recovery"));
   assert.equal(recoveredInvoice.status,"paid");
   results.recoveredProviderStatus=(await stripe.subscriptions.retrieve(w.subscriptionId)).status;
-  try{results.recoveredAppEntitlement=await waitForCoverage(w.id,true);}
+  try{results.recoveredAppEntitlement=await waitForStatus(w.id,"active");assert.equal(results.recoveredAppEntitlement.hasAccess,true);}
   catch(error:any){results.applicationSyncBlocker=error.message;}
   await saveState(state);
   console.info(JSON.stringify({case:w.key,workspaceId:w.id,results,inventory:await inventory(state,stripe)},null,2));
@@ -102,7 +111,9 @@ async function changes(){
   const {state,stripe}=await initializeRun();
   await initializeStripe();assert.ok(stripeRuntime.syncReady,stripeRuntime.message);
   const owner=state.users.owner.id;
-  const w=state.workspaces.find((w:any)=>w.key==="business-monthly");
+  const business=state.workspaces.find((w:any)=>w.key==="business-monthly");
+  const w=(await workspaceEntitlements(business.id)).hasAccess?business:
+    state.workspaces.find((w:any)=>w.key==="individual-monthly");
   assert.equal((await workspaceEntitlements(w.id)).hasAccess,true,"Real webhook activation required before change acceptance.");
   const steps=[
     {key:"increase-addons",workspace:w,planId:"business",interval:"monthly",additionalSeats:1,additionalTenants:1,expected:3100},
@@ -111,17 +122,37 @@ async function changes(){
     {key:"individual-to-business",workspace:w,planId:"business",interval:"monthly",additionalSeats:0,additionalTenants:0,expected:2400},
     {key:"business-to-annual",workspace:w,planId:"business",interval:"annual",additionalSeats:0,additionalTenants:0,expected:24000},
     {key:"business-to-monthly",workspace:w,planId:"business",interval:"monthly",additionalSeats:0,additionalTenants:0,expected:2400},
+    {key:"restore-individual-monthly",workspace:w,planId:"individual",interval:"monthly",additionalSeats:0,additionalTenants:0,expected:1200},
     {key:"negotiated-to-annual",workspace:state.workspaces.find((w:any)=>w.key==="negotiated"),planId:"business",interval:"annual",additionalSeats:1,additionalTenants:1,expected:22000},
   ] as const;
   state.changes??=[];
+  for(const previous of state.changes)
+    if(previous.invoiceAmountDueCents!==previous.actualInvoiceDueCents&&!previous.noChange)
+      previous.verified=false;
   for(const step of steps){
     if(state.changes.some((s:any)=>s.key===step.key&&s.verified))continue;
+    if(!(await workspaceEntitlements(step.workspace.id)).hasAccess){
+      state.blockedChanges??=[];
+      state.blockedChanges.push({key:step.key,workspaceId:step.workspace.id,reason:"Hosted Checkout payment has not been completed."});
+      await saveState(state);continue;
+    }
     const selection={planId:step.planId,interval:step.interval,additionalSeats:step.additionalSeats,additionalTenants:step.additionalTenants};
     const q=await prepareQuote(step.workspace.id,owner,selection);
     assert.equal(q.mode,"change");assert.equal(q.recurringTotalCents,step.expected);
-    await confirmQuote(step.workspace.id,owner,q.operationId);
-    const e=await waitForCoverage(step.workspace.id,true,{seats:step.additionalSeats,tenants:step.additionalTenants,plan:step.planId});
-    const record={key:step.key,workspaceId:step.workspace.id,expectedRecurringCents:step.expected,invoiceAmountDueCents:q.amountDueCents,verified:true,entitlement:e};
+    const confirmed=await confirmQuote(step.workspace.id,owner,q.operationId);
+    const e=await waitForCoverage(step.workspace.id,true,{seats:step.additionalSeats,tenants:step.additionalTenants,plan:step.planId,interval:step.interval});
+    const {rows:[local]}=await pool.query("SELECT stripe_subscription_id FROM billing_workspace_subscriptions WHERE workspace_id=$1",[step.workspace.id]);
+    const sub=await stripe.subscriptions.retrieve(local.stripe_subscription_id,{expand:["latest_invoice"]});
+    assert.equal(sub.livemode,false);assert.equal(sub.metadata.workspace_id,String(step.workspace.id));
+    const invoice=sub.latest_invoice as any;
+    const actualRecurring=sub.items.data.reduce((sum,item)=>sum+(item.price.unit_amount??0)*(item.quantity??1),0);
+    assert.equal(actualRecurring,step.expected);
+    assert.ok(sub.items.data.every(item=>item.price.recurring?.interval===(step.interval==="annual"?"year":"month")));
+    const record={key:step.key,workspaceId:step.workspace.id,subscriptionId:sub.id,
+      expectedRecurringCents:step.expected,actualRecurringCents:actualRecurring,
+      invoiceAmountDueCents:q.amountDueCents,invoiceId:invoice?.id,actualInvoiceDueCents:invoice?.amount_due,
+      actualInvoicePaidCents:invoice?.amount_paid,invoiceStatus:invoice?.status,verified:true,entitlement:e};
+    Object.assign(record,{noChange:"noChange" in confirmed&&confirmed.noChange===true});
     state.changes.push(record);await saveState(state);console.info(JSON.stringify(record));
   }
   await changeCancellation(w.id,owner,true);
