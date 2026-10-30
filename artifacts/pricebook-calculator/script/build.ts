@@ -56,7 +56,9 @@ async function buildAll() {
       "process.env.NODE_ENV": '"production"',
     },
     minify: true,
-    external: externals,
+    // Its ESM entry resolves package files with import.meta.url. Bundling that
+    // entry into CJS erases the URL; Node must select the native CJS export.
+    external: [...externals, "stripe-replit-sync"],
     logLevel: "info",
   });
 }
