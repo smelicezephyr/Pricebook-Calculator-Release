@@ -1,4 +1,4 @@
-<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pricebook Calc — Remaining Billing Acceptance</title><style>body{font:15px/1.6 system-ui,sans-serif;background:#f3f5f8;color:#172230}main{max-width:1200px;margin:30px auto;background:white;padding:30px}table{border-collapse:collapse;width:100%;font-size:13px;overflow-wrap:anywhere}td,th{border:1px solid #ccd5df;padding:9px;text-align:left;vertical-align:top}th{background:#eaf0f6}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}.scroll{overflow:auto}h1{line-height:1.2}@media print{body{background:white}main{padding:0}}</style><main><h1>Remaining SaaS billing acceptance</h1><p>2026-10-30T10:51:09.937Z — <strong>PARTIAL / NOT ACCEPTED FOR LAUNCH</strong></p><p>Actual Stripe test-mode operations are distinguished from service checks, historical UI evidence and blocked tests. All fixtures retained. No live Stripe, real charges, publication, domain changes, or public registration.</p><h2>Inventory and approved limits</h2><table><thead><tr><th>Resource</th><th>Actual retained</th><th>Approved maximum</th></tr></thead><tbody><tr><td>users</td><td>4</td><td>4</td></tr><tr><td>workspaces</td><td>12</td><td>13</td></tr><tr><td>products</td><td>8</td><td>8</td></tr><tr><td>prices</td><td>16</td><td>16</td></tr><tr><td>customers</td><td>10</td><td>11</td></tr><tr><td>subscriptions</td><td>3</td><td>14</td></tr><tr><td>checkouts</td><td>8</td><td>15</td></tr><tr><td>clocks</td><td>2</td><td>2</td></tr></tbody></table><p>Checkout maximum increased from12 to15 with explicit owner approval. Seven expired originals are retained; no replacement Checkout resources were consumed merely to expire again without an interactive payment flow.</p><h2>Acceptance matrix</h2><div class="scroll"><table><thead><tr><th>Test</th><th>Expected</th><th>Result</th><th>Actual evidence / blocker</th></tr></thead><tbody><tr><td>Individual monthly hosted Checkout</td><td>$12 paid; verified activation</td><td>PASS</td><td>Completed real hosted payment; current subscription subsequently exercised by plan-change tests.</td></tr><tr><td>Seven remaining hosted Checkouts</td><td>Paid annual/Business/add-on/negotiated purchases</td><td>BLOCKED</td><td>All seven original sessions expired. Browser continuation rejected because its connector authority changed; no new tester or authentication bypass was used. Cap increased to 15; replacements not consumed without a usable interactive flow.</td></tr><tr><td>Plan upgrade / downgrade / add-ons / intervals</td><td>Correct paid quantities, access and invoice amounts</td><td>PASS — BACKEND</td><td>increase-addons: historical unaccepted attempt; quoted due 3100, latest invoice due 1866; increase-addons: PASS; quoted due 0, latest invoice due 0; decrease-addons: PASS; quoted due 0, latest invoice due 0; business-to-individual: PASS; quoted due 0, latest invoice due 0; individual-to-business: PASS; quoted due 0, latest invoice due 0; business-to-annual: PASS; quoted due 20956, latest invoice due 20956; business-to-monthly: PASS; quoted due 0, latest invoice due 0; restore-individual-monthly: PASS; quoted due 0, latest invoice due 0</td></tr><tr><td>Unchanged subscription selection</td><td>Zero charge, no provider update or new invoice</td><td>PASS — ACTUAL SERVICE TEST</td><td>Quoted 0 cents; item IDs and latest invoice remained unchanged.</td></tr><tr><td>Standard Business monthly/annual recurring charges</td><td>$24 / $240 before tax</td><td>PASS</td><td>Real test-clock subscriptions and invoices; distinct from hosted Checkout completion.</td></tr><tr><td>Negotiated pricing resolution and isolation</td><td>$22 monthly / $220 annually with one seat and tenant</td><td>PASS — SERVICE/CATALOG</td><td>Resolved 2200/22000 cents; standard remains 3100 cents. Existing tagged prices reused.</td></tr><tr><td>Negotiated invoice and global-price mutation isolation</td><td>Negotiated invoices unaffected by later global changes</td><td>BLOCKED</td><td>Negotiated hosted Checkout unpaid. No negotiated active subscription or additional global mutation was manufactured.</td></tr><tr><td>Monthly renewal / decline / recovery</td><td>Provider and application track actual payment</td><td>SEE EVIDENCE</td><td>Provider past_due then active; app failed access false, recovered access true; invoice in_1UWDA78FS570URztTyBvsC50. Manual finalization: false.</td></tr><tr><td>Annual renewal / decline / recovery</td><td>Provider and application track actual payment</td><td>SEE EVIDENCE</td><td>Provider past_due then active; app failed access false, recovered access true; invoice in_1UWD3n8FS570URzt0VGBX9wD. Manual finalization: false.</td></tr><tr><td>Cancellation and reversal</td><td>Paid access retained; renewal restored</td><td>SEE EVIDENCE</td><td>{&quot;workspaceId&quot;:75,&quot;subscriptionId&quot;:&quot;sub_1UW0Qa8FS570URzth3YCtNVC&quot;,&quot;providerCancellation&quot;:true,&quot;canceledEntitlement&quot;:{&quot;workspaceId&quot;:75,&quot;status&quot;:&quot;active&quot;,&quot;planId&quot;:&quot;business&quot;,&quot;hasAccess&quot;:true,&quot;administratorExempt&quot;:false,&quot;customerPreview&quot;:false,&quot;reason&quot;:&quot;Workspace coverage is authorized.&quot;,&quot;includedSeats&quot;:3,&quot;includedTenants&quot;:2,&quot;additionalSeats&quot;:0,&quot;additionalTenants&quot;:0,&quot;seatLimit&quot;:3,&quot;tenantLimit&quot;:2,&quot;seatsUsed&quot;:1,&quot;tenantsUsed&quot;:0,&quot;canInvite&quot;:true,&quot;overSeatLimit&quot;:false,&quot;overTenantLimit&quot;:false,&quot;expiresAt&quot;:&quot;2026-11-29T21:00:02.000Z&quot;},&quot;preservedPaidAccess&quot;:true,&quot;restoredRenewal&quot;:true,&quot;restoredEntitlement&quot;:{&quot;workspaceId&quot;:75,&quot;status&quot;:&quot;active&quot;,&quot;planId&quot;:&quot;business&quot;,&quot;hasAccess&quot;:true,&quot;administratorExempt&quot;:false,&quot;customerPreview&quot;:false,&quot;reason&quot;:&quot;Workspace coverage is authorized.&quot;,&quot;includedSeats&quot;:3,&quot;includedTenants&quot;:2,&quot;additionalSeats&quot;:0,&quot;additionalTenants&quot;:0,&quot;seatLimit&quot;:3,&quot;tenantLimit&quot;:2,&quot;seatsUsed&quot;:1,&quot;tenantsUsed&quot;:0,&quot;canInvite&quot;:true,&quot;overSeatLimit&quot;:false,&quot;overTenantLimit&quot;:false,&quot;expiresAt&quot;:&quot;2026-11-29T21:00:02.000Z&quot;},&quot;portalSessionCreated&quot;:true}</td></tr><tr><td>Future subscription expiration</td><td>Access ends at paid-through boundary</td><td>BLOCKED</td><td>Stripe test clocks do not advance application wall time. Future expiration was not proven by changing database timestamps or mocking the app clock.</td></tr><tr><td>Independent owned workspace billing</td><td>Separate customer/subscription/entitlements</td><td>PASS — BACKEND</td><td>Paid fixtures 75,85,86 are separately billed under the same ordinary owner; unpaid83 and Enterprise84 remain blocked. Signed-in cross-workspace data journey not reverified.</td></tr><tr><td>Customer Portal and invoice history</td><td>Owner reaches correct customer and invoice data</td><td>PARTIAL</td><td>Restricted Portal session/configuration and Stripe invoice retrieval verified. Interactive navigation and payment-method editing remain blocked by browser continuation.</td></tr><tr><td>Enterprise draft / ordinary-owner denial</td><td>No self-provisioning or draft access</td><td>PARTIAL</td><td>Draft84 remains inaccessible; earlier signed-in owner GET returned403. Enterprise authorization POST, actual Super Admin action and activated allowances not proven.</td></tr><tr><td>Authorized Enterprise provisioning / limits</td><td>Real Super Admin grants isolated5-seat3-tenant access</td><td>BLOCKED</td><td>Requires interactive authorized Super Admin sign-in. No identity was promoted, impersonated, or bypassed.</td></tr><tr><td>Signed-in selection / dashboard / switching / restrictions</td><td>Authenticated customer and administrator journeys</td><td>BLOCKED FOR NEW PASS</td><td>Earlier owner sign-in, switching, unpaid restrictions and admin denial retained as historical evidence. Current browser continuation unavailable; no fresh UI pass claimed.</td></tr><tr><td>Business invitations and user-seat UX</td><td>Invite members within licensed capacity</td><td>FAIL — MISSING FEATURE</td><td>No implemented Business invitation route/UI exists. Seeded members or canInvite=true are not evidence of invitation functionality.</td></tr><tr><td>Tenant limits and licensed capacity</td><td>Enforcement without destructive data loss</td><td>PARTIAL — REGRESSION</td><td>Backend capacity tests pass; no real ServiceTitan credentials/calls were introduced. Signed-in limit-boundary journey remains untested.</td></tr><tr><td>Signed webhook ingress and isolation</td><td>Real signatures,200 responses, no broad tunnel routes</td><td>PASS</td><td>Actual receipts listed below; existing managed endpoint and secret preserved. Tunnel process/hostname not restarted.</td></tr><tr><td>Permanent webhook / external307</td><td>Document facts, no speculative privacy changes</td><td>DOCUMENTED</td><td>See permanent-webhook-requirements.md. Original failing Location remains unknown; no publication/domain/security changes.</td></tr></tbody></table></div><h2>Focused fixes and validation</h2><p>A real mid-period paid upgrade exposed incorrect entitlement funding for replacement subscription items. Coverage now recognizes paid prorations for matching purchased prices, quantities and service intervals, including no-charge item recreation, while rejecting unpaid, negative, wrong-price and under-quantity lines. Unchanged selection reviews now return zero and skip provider updates; an actual fixture service test confirmed unchanged item IDs and latest invoice. Connector request fan-out also exposed project throttling; process-wide pacing and bounded backfill retries preserve the existing managed connection and security model.</p><p>Final validation: TypeScript passed; all 33 backend regression tests passed; production build passed with the existing large-bundle advisory only. No new signed-in browser run is claimed.</p><h2>Permanent webhook requirements — planning only</h2><ul><li>Use a stable HTTPS destination from an actual future approved deployment, not a development or quick-tunnel hostname.</li><li>Verify direct Stripe POST delivery without login, host, HTTPS or routing redirects.</li><li>Make only the webhook network-reachable without interactive login; retain raw-body signature verification and all application identity, workspace and subscription guards.</li><li>Review test/live connector, catalog and signing-secret separation before any separately approved live rollout.</li><li>Monitor delivery failures, receipt queues, reconciliation, throttling and replay safety.</li><li>Do not assume private-deployment access tokens are compatible with Stripe until their delivery mechanism is verified.</li><li>Original external307 Location remains unknown; do not assume Private preview caused it. Keep the current tunnel until acceptance ends. No publication or domain change is performed.</li></ul><h2>Launch blockers</h2><ul><li>Seven real hosted payments and negotiated invoice/global-mutation isolation need completion.</li><li>Real authorized Super Admin Enterprise provisioning and allowance boundaries need interactive sign-in.</li><li>Business invitation functionality is missing.</li><li>Signed-in customer/admin/Portal/capacity/isolation journeys remain incomplete.</li><li>Future wall-clock expiration is not an accepted integration test.</li><li>A permanent webhook destination, production catalog and explicit live rollout approval are still required.</li></ul><h2>Current application outcomes and Stripe objects</h2><pre>[
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pricebook Calc — Remaining Billing Acceptance</title><style>body{font:15px/1.6 system-ui,sans-serif;background:#f3f5f8;color:#172230}main{max-width:1200px;margin:30px auto;background:white;padding:30px}table{border-collapse:collapse;width:100%;font-size:13px;overflow-wrap:anywhere}td,th{border:1px solid #ccd5df;padding:9px;text-align:left;vertical-align:top}th{background:#eaf0f6}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}.scroll{overflow:auto}h1{line-height:1.2}@media print{body{background:white}main{padding:0}}</style><main><h1>Remaining SaaS billing acceptance</h1><p>2026-10-30T11:54:34.890Z — <strong>PARTIAL / NOT ACCEPTED FOR LAUNCH</strong></p><p>Actual Stripe test-mode operations are distinguished from service checks, historical UI evidence and blocked tests. All fixtures retained. No live Stripe, real charges, publication, domain changes, or public registration.</p><h2>Inventory and approved limits</h2><table><thead><tr><th>Resource</th><th>Actual retained</th><th>Approved maximum</th></tr></thead><tbody><tr><td>users</td><td>4</td><td>4</td></tr><tr><td>workspaces</td><td>12</td><td>13</td></tr><tr><td>products</td><td>11</td><td>11</td></tr><tr><td>prices</td><td>22</td><td>22</td></tr><tr><td>customers</td><td>10</td><td>11</td></tr><tr><td>subscriptions</td><td>10</td><td>14</td></tr><tr><td>checkouts</td><td>15</td><td>15</td></tr><tr><td>clocks</td><td>2</td><td>2</td></tr></tbody></table><p>Checkout maximum increased from12 to15 with explicit owner approval. Seven expired originals are retained; no replacement Checkout resources were consumed merely to expire again without an interactive payment flow.</p><h2>Acceptance matrix</h2><div class="scroll"><table><thead><tr><th>Test</th><th>Expected</th><th>Result</th><th>Actual evidence / blocker</th></tr></thead><tbody><tr><td>Individual monthly hosted Checkout</td><td>$12 paid; verified activation</td><td>PASS</td><td>Completed real hosted payment; current subscription subsequently exercised by plan-change tests.</td></tr><tr><td>Seven remaining hosted Checkouts</td><td>Paid annual/Business/add-on/negotiated purchases</td><td>BLOCKED</td><td>All seven original sessions expired. Browser continuation rejected because its connector authority changed; no new tester or authentication bypass was used. Cap increased to 15; replacements not consumed without a usable interactive flow.</td></tr><tr><td>Plan upgrade / downgrade / add-ons / intervals</td><td>Correct paid quantities, access and invoice amounts</td><td>PASS — BACKEND</td><td>increase-addons: historical unaccepted attempt; quoted due 3100, latest invoice due 1866; increase-addons: PASS; quoted due 0, latest invoice due 0; decrease-addons: PASS; quoted due 0, latest invoice due 0; business-to-individual: PASS; quoted due 0, latest invoice due 0; individual-to-business: PASS; quoted due 0, latest invoice due 0; business-to-annual: PASS; quoted due 20956, latest invoice due 20956; business-to-monthly: PASS; quoted due 0, latest invoice due 0; restore-individual-monthly: PASS; quoted due 0, latest invoice due 0</td></tr><tr><td>Unchanged subscription selection</td><td>Zero charge, no provider update or new invoice</td><td>PASS — ACTUAL SERVICE TEST</td><td>Quoted 0 cents; item IDs and latest invoice remained unchanged.</td></tr><tr><td>Standard Business monthly/annual recurring charges</td><td>$24 / $240 before tax</td><td>PASS</td><td>Real test-clock subscriptions and invoices; distinct from hosted Checkout completion.</td></tr><tr><td>Negotiated pricing resolution and isolation</td><td>$22 monthly / $220 annually with one seat and tenant</td><td>PASS — SERVICE/CATALOG</td><td>Resolved 2200/22000 cents; standard remains 3300 cents. Existing tagged prices reused.</td></tr><tr><td>Negotiated invoice and global-price mutation isolation</td><td>Negotiated invoices unaffected by later global changes</td><td>BLOCKED</td><td>Negotiated hosted Checkout unpaid. No negotiated active subscription or additional global mutation was manufactured.</td></tr><tr><td>Monthly renewal / decline / recovery</td><td>Provider and application track actual payment</td><td>SEE EVIDENCE</td><td>Provider past_due then active; app failed access false, recovered access true; invoice in_1UWDA78FS570URztTyBvsC50. Manual finalization: false.</td></tr><tr><td>Annual renewal / decline / recovery</td><td>Provider and application track actual payment</td><td>SEE EVIDENCE</td><td>Provider past_due then active; app failed access false, recovered access true; invoice in_1UWD3n8FS570URzt0VGBX9wD. Manual finalization: false.</td></tr><tr><td>Cancellation and reversal</td><td>Paid access retained; renewal restored</td><td>SEE EVIDENCE</td><td>{&quot;workspaceId&quot;:75,&quot;subscriptionId&quot;:&quot;sub_1UW0Qa8FS570URzth3YCtNVC&quot;,&quot;providerCancellation&quot;:true,&quot;canceledEntitlement&quot;:{&quot;workspaceId&quot;:75,&quot;status&quot;:&quot;active&quot;,&quot;planId&quot;:&quot;business&quot;,&quot;hasAccess&quot;:true,&quot;administratorExempt&quot;:false,&quot;customerPreview&quot;:false,&quot;reason&quot;:&quot;Workspace coverage is authorized.&quot;,&quot;includedSeats&quot;:3,&quot;includedTenants&quot;:2,&quot;additionalSeats&quot;:0,&quot;additionalTenants&quot;:0,&quot;seatLimit&quot;:3,&quot;tenantLimit&quot;:2,&quot;seatsUsed&quot;:1,&quot;tenantsUsed&quot;:0,&quot;canInvite&quot;:true,&quot;overSeatLimit&quot;:false,&quot;overTenantLimit&quot;:false,&quot;expiresAt&quot;:&quot;2026-11-29T21:00:02.000Z&quot;},&quot;preservedPaidAccess&quot;:true,&quot;restoredRenewal&quot;:true,&quot;restoredEntitlement&quot;:{&quot;workspaceId&quot;:75,&quot;status&quot;:&quot;active&quot;,&quot;planId&quot;:&quot;business&quot;,&quot;hasAccess&quot;:true,&quot;administratorExempt&quot;:false,&quot;customerPreview&quot;:false,&quot;reason&quot;:&quot;Workspace coverage is authorized.&quot;,&quot;includedSeats&quot;:3,&quot;includedTenants&quot;:2,&quot;additionalSeats&quot;:0,&quot;additionalTenants&quot;:0,&quot;seatLimit&quot;:3,&quot;tenantLimit&quot;:2,&quot;seatsUsed&quot;:1,&quot;tenantsUsed&quot;:0,&quot;canInvite&quot;:true,&quot;overSeatLimit&quot;:false,&quot;overTenantLimit&quot;:false,&quot;expiresAt&quot;:&quot;2026-11-29T21:00:02.000Z&quot;},&quot;portalSessionCreated&quot;:true}</td></tr><tr><td>Future subscription expiration</td><td>Access ends at paid-through boundary</td><td>BLOCKED</td><td>Stripe test clocks do not advance application wall time. Future expiration was not proven by changing database timestamps or mocking the app clock.</td></tr><tr><td>Independent owned workspace billing</td><td>Separate customer/subscription/entitlements</td><td>PASS — BACKEND</td><td>Paid fixtures 75,85,86 are separately billed under the same ordinary owner; unpaid83 and Enterprise84 remain blocked. Signed-in cross-workspace data journey not reverified.</td></tr><tr><td>Customer Portal and invoice history</td><td>Owner reaches correct customer and invoice data</td><td>PARTIAL</td><td>Restricted Portal session/configuration and Stripe invoice retrieval verified. Interactive navigation and payment-method editing remain blocked by browser continuation.</td></tr><tr><td>Enterprise draft / ordinary-owner denial</td><td>No self-provisioning or draft access</td><td>PARTIAL</td><td>Draft84 remains inaccessible; earlier signed-in owner GET returned403. Enterprise authorization POST, actual Super Admin action and activated allowances not proven.</td></tr><tr><td>Authorized Enterprise provisioning / limits</td><td>Real Super Admin grants isolated5-seat3-tenant access</td><td>BLOCKED</td><td>Requires interactive authorized Super Admin sign-in. No identity was promoted, impersonated, or bypassed.</td></tr><tr><td>Signed-in selection / dashboard / switching / restrictions</td><td>Authenticated customer and administrator journeys</td><td>BLOCKED FOR NEW PASS</td><td>Earlier owner sign-in, switching, unpaid restrictions and admin denial retained as historical evidence. Current browser continuation unavailable; no fresh UI pass claimed.</td></tr><tr><td>Business invitations and user-seat UX</td><td>Invite members within licensed capacity</td><td>FAIL — MISSING FEATURE</td><td>No implemented Business invitation route/UI exists. Seeded members or canInvite=true are not evidence of invitation functionality.</td></tr><tr><td>Tenant limits and licensed capacity</td><td>Enforcement without destructive data loss</td><td>PARTIAL — REGRESSION</td><td>Backend capacity tests pass; no real ServiceTitan credentials/calls were introduced. Signed-in limit-boundary journey remains untested.</td></tr><tr><td>Signed webhook ingress and isolation</td><td>Real signatures,200 responses, no broad tunnel routes</td><td>PASS</td><td>Actual receipts listed below; existing managed endpoint and secret preserved. Tunnel process/hostname not restarted.</td></tr><tr><td>Permanent webhook / external307</td><td>Document facts, no speculative privacy changes</td><td>DOCUMENTED</td><td>See permanent-webhook-requirements.md. Original failing Location remains unknown; no publication/domain/security changes.</td></tr></tbody></table></div><h2>Focused fixes and validation</h2><p>A real mid-period paid upgrade exposed incorrect entitlement funding for replacement subscription items. Coverage now recognizes paid prorations for matching purchased prices, quantities and service intervals, including no-charge item recreation, while rejecting unpaid, negative, wrong-price and under-quantity lines. Unchanged selection reviews now return zero and skip provider updates; an actual fixture service test confirmed unchanged item IDs and latest invoice. Connector request fan-out also exposed project throttling; process-wide pacing and bounded backfill retries preserve the existing managed connection and security model.</p><p>Final validation: TypeScript passed; all 33 backend regression tests passed; production build passed with the existing large-bundle advisory only. No new signed-in browser run is claimed.</p><h2>Permanent webhook requirements — planning only</h2><ul><li>Use a stable HTTPS destination from an actual future approved deployment, not a development or quick-tunnel hostname.</li><li>Verify direct Stripe POST delivery without login, host, HTTPS or routing redirects.</li><li>Make only the webhook network-reachable without interactive login; retain raw-body signature verification and all application identity, workspace and subscription guards.</li><li>Review test/live connector, catalog and signing-secret separation before any separately approved live rollout.</li><li>Monitor delivery failures, receipt queues, reconciliation, throttling and replay safety.</li><li>Do not assume private-deployment access tokens are compatible with Stripe until their delivery mechanism is verified.</li><li>Original external307 Location remains unknown; do not assume Private preview caused it. Keep the current tunnel until acceptance ends. No publication or domain change is performed.</li></ul><h2>Launch blockers</h2><ul><li>Seven real hosted payments and negotiated invoice/global-mutation isolation need completion.</li><li>Real authorized Super Admin Enterprise provisioning and allowance boundaries need interactive sign-in.</li><li>Business invitation functionality is missing.</li><li>Signed-in customer/admin/Portal/capacity/isolation journeys remain incomplete.</li><li>Future wall-clock expiration is not an accepted integration test.</li><li>A permanent webhook destination, production catalog and explicit live rollout approval are still required.</li></ul><h2>Current application outcomes and Stripe objects</h2><pre>[
   {
     &quot;workspaceId&quot;: 75,
     &quot;key&quot;: &quot;individual-monthly&quot;,
@@ -113,34 +113,54 @@
     &quot;key&quot;: &quot;individual-annual&quot;,
     &quot;customerId&quot;: &quot;cus_VX4SGNrcVlTPIW&quot;,
     &quot;checkout&quot;: {
-      &quot;id&quot;: &quot;cs_test_a1UN59FcehyORIkPCR41K0NB9QTUledv32ubaaOPC7BplwvqW080UgEeSs&quot;,
-      &quot;status&quot;: &quot;expired&quot;,
-      &quot;paymentStatus&quot;: &quot;unpaid&quot;,
+      &quot;id&quot;: &quot;cs_test_a11bUn9Q5VCXjAOl3YYW6It8cIliKZStzFvMb7WvO98TXJXKfvB5XwVRFn&quot;,
+      &quot;status&quot;: &quot;complete&quot;,
+      &quot;paymentStatus&quot;: &quot;paid&quot;,
       &quot;subtotalCents&quot;: 12000,
       &quot;totalCents&quot;: 12000
     },
-    &quot;subscription&quot;: null,
-    &quot;invoices&quot;: [],
+    &quot;subscription&quot;: {
+      &quot;id&quot;: &quot;sub_1UWEDN8FS570URztQWe044tg&quot;,
+      &quot;status&quot;: &quot;active&quot;,
+      &quot;cancelAtPeriodEnd&quot;: false,
+      &quot;items&quot;: [
+        {
+          &quot;id&quot;: &quot;si_VXIp7ymDV3m90V&quot;,
+          &quot;priceId&quot;: &quot;price_1UW0Jc8FS570URztJGjtgIw8&quot;,
+          &quot;quantity&quot;: 1,
+          &quot;unitAmountCents&quot;: 12000,
+          &quot;interval&quot;: &quot;year&quot;
+        }
+      ]
+    },
+    &quot;invoices&quot;: [
+      {
+        &quot;id&quot;: &quot;in_1UWEDM8FS570URztFNeLONy1&quot;,
+        &quot;status&quot;: &quot;paid&quot;,
+        &quot;amountDueCents&quot;: 12000,
+        &quot;amountPaidCents&quot;: 12000
+      }
+    ],
     &quot;entitlement&quot;: {
       &quot;workspaceId&quot;: 76,
-      &quot;status&quot;: &quot;none&quot;,
-      &quot;planId&quot;: null,
-      &quot;hasAccess&quot;: false,
+      &quot;status&quot;: &quot;active&quot;,
+      &quot;planId&quot;: &quot;individual&quot;,
+      &quot;hasAccess&quot;: true,
       &quot;administratorExempt&quot;: false,
       &quot;customerPreview&quot;: false,
-      &quot;reason&quot;: &quot;This workspace requires a verified paid subscription or explicitly authorized Enterprise/complimentary access.&quot;,
-      &quot;includedSeats&quot;: null,
-      &quot;includedTenants&quot;: null,
+      &quot;reason&quot;: &quot;Workspace coverage is authorized.&quot;,
+      &quot;includedSeats&quot;: 1,
+      &quot;includedTenants&quot;: 1,
       &quot;additionalSeats&quot;: 0,
       &quot;additionalTenants&quot;: 0,
-      &quot;seatLimit&quot;: null,
-      &quot;tenantLimit&quot;: null,
+      &quot;seatLimit&quot;: 1,
+      &quot;tenantLimit&quot;: 1,
       &quot;seatsUsed&quot;: 1,
       &quot;tenantsUsed&quot;: 0,
       &quot;canInvite&quot;: false,
       &quot;overSeatLimit&quot;: false,
       &quot;overTenantLimit&quot;: false,
-      &quot;expiresAt&quot;: null
+      &quot;expiresAt&quot;: &quot;2027-10-30T11:43:20.000Z&quot;
     }
   },
   {
@@ -148,34 +168,54 @@
     &quot;key&quot;: &quot;business-monthly&quot;,
     &quot;customerId&quot;: &quot;cus_VX4T6oJyadoFmv&quot;,
     &quot;checkout&quot;: {
-      &quot;id&quot;: &quot;cs_test_a1ldJkBSJ9xxmmNETYIUsUcpTS7O8QFKCYmxLc2c9eWQn0MLZH4RPfvw21&quot;,
-      &quot;status&quot;: &quot;expired&quot;,
-      &quot;paymentStatus&quot;: &quot;unpaid&quot;,
+      &quot;id&quot;: &quot;cs_test_a1XhKjUfVh6Xq2oR7nIFMg4trPqVt5tkcxawoLhOn5WLHaXrMW0OTU0N8a&quot;,
+      &quot;status&quot;: &quot;complete&quot;,
+      &quot;paymentStatus&quot;: &quot;paid&quot;,
       &quot;subtotalCents&quot;: 2400,
       &quot;totalCents&quot;: 2400
     },
-    &quot;subscription&quot;: null,
-    &quot;invoices&quot;: [],
+    &quot;subscription&quot;: {
+      &quot;id&quot;: &quot;sub_1UWDzP8FS570URztLizRvGns&quot;,
+      &quot;status&quot;: &quot;active&quot;,
+      &quot;cancelAtPeriodEnd&quot;: false,
+      &quot;items&quot;: [
+        {
+          &quot;id&quot;: &quot;si_VXIa9HlU0diPg9&quot;,
+          &quot;priceId&quot;: &quot;price_1UW0K38FS570URzt3XSqkQZx&quot;,
+          &quot;quantity&quot;: 1,
+          &quot;unitAmountCents&quot;: 2400,
+          &quot;interval&quot;: &quot;month&quot;
+        }
+      ]
+    },
+    &quot;invoices&quot;: [
+      {
+        &quot;id&quot;: &quot;in_1UWDzN8FS570URzts4FxCeIB&quot;,
+        &quot;status&quot;: &quot;paid&quot;,
+        &quot;amountDueCents&quot;: 2400,
+        &quot;amountPaidCents&quot;: 2400
+      }
+    ],
     &quot;entitlement&quot;: {
       &quot;workspaceId&quot;: 77,
-      &quot;status&quot;: &quot;none&quot;,
-      &quot;planId&quot;: null,
-      &quot;hasAccess&quot;: false,
+      &quot;status&quot;: &quot;active&quot;,
+      &quot;planId&quot;: &quot;business&quot;,
+      &quot;hasAccess&quot;: true,
       &quot;administratorExempt&quot;: false,
       &quot;customerPreview&quot;: false,
-      &quot;reason&quot;: &quot;This workspace requires a verified paid subscription or explicitly authorized Enterprise/complimentary access.&quot;,
-      &quot;includedSeats&quot;: null,
-      &quot;includedTenants&quot;: null,
+      &quot;reason&quot;: &quot;Workspace coverage is authorized.&quot;,
+      &quot;includedSeats&quot;: 3,
+      &quot;includedTenants&quot;: 2,
       &quot;additionalSeats&quot;: 0,
       &quot;additionalTenants&quot;: 0,
-      &quot;seatLimit&quot;: null,
-      &quot;tenantLimit&quot;: null,
+      &quot;seatLimit&quot;: 3,
+      &quot;tenantLimit&quot;: 2,
       &quot;seatsUsed&quot;: 1,
       &quot;tenantsUsed&quot;: 0,
-      &quot;canInvite&quot;: false,
+      &quot;canInvite&quot;: true,
       &quot;overSeatLimit&quot;: false,
       &quot;overTenantLimit&quot;: false,
-      &quot;expiresAt&quot;: null
+      &quot;expiresAt&quot;: &quot;2026-11-30T11:28:53.000Z&quot;
     }
   },
   {
@@ -183,34 +223,54 @@
     &quot;key&quot;: &quot;business-annual&quot;,
     &quot;customerId&quot;: &quot;cus_VX4TMhkuoVaE5g&quot;,
     &quot;checkout&quot;: {
-      &quot;id&quot;: &quot;cs_test_a12uwRidW9LXgBhfJzu8EXTo0o5KpQD1d5h6aKlcYWmiSIzIQowTPxAgCe&quot;,
-      &quot;status&quot;: &quot;expired&quot;,
-      &quot;paymentStatus&quot;: &quot;unpaid&quot;,
+      &quot;id&quot;: &quot;cs_test_a1lcJsjZLtoZiXU47nkkHff9jBlk2dhf33oCh1rGnvK4PPhjZZBtVn1kBg&quot;,
+      &quot;status&quot;: &quot;complete&quot;,
+      &quot;paymentStatus&quot;: &quot;paid&quot;,
       &quot;subtotalCents&quot;: 24000,
       &quot;totalCents&quot;: 24000
     },
-    &quot;subscription&quot;: null,
-    &quot;invoices&quot;: [],
+    &quot;subscription&quot;: {
+      &quot;id&quot;: &quot;sub_1UWE1y8FS570URztBGvNnhUl&quot;,
+      &quot;status&quot;: &quot;active&quot;,
+      &quot;cancelAtPeriodEnd&quot;: false,
+      &quot;items&quot;: [
+        {
+          &quot;id&quot;: &quot;si_VXIdu15iVrgCtc&quot;,
+          &quot;priceId&quot;: &quot;price_1UW0K98FS570URztVlqwK4E5&quot;,
+          &quot;quantity&quot;: 1,
+          &quot;unitAmountCents&quot;: 24000,
+          &quot;interval&quot;: &quot;year&quot;
+        }
+      ]
+    },
+    &quot;invoices&quot;: [
+      {
+        &quot;id&quot;: &quot;in_1UWE1x8FS570URztIKc8RtbJ&quot;,
+        &quot;status&quot;: &quot;paid&quot;,
+        &quot;amountDueCents&quot;: 24000,
+        &quot;amountPaidCents&quot;: 24000
+      }
+    ],
     &quot;entitlement&quot;: {
       &quot;workspaceId&quot;: 78,
-      &quot;status&quot;: &quot;none&quot;,
-      &quot;planId&quot;: null,
-      &quot;hasAccess&quot;: false,
+      &quot;status&quot;: &quot;active&quot;,
+      &quot;planId&quot;: &quot;business&quot;,
+      &quot;hasAccess&quot;: true,
       &quot;administratorExempt&quot;: false,
       &quot;customerPreview&quot;: false,
-      &quot;reason&quot;: &quot;This workspace requires a verified paid subscription or explicitly authorized Enterprise/complimentary access.&quot;,
-      &quot;includedSeats&quot;: null,
-      &quot;includedTenants&quot;: null,
+      &quot;reason&quot;: &quot;Workspace coverage is authorized.&quot;,
+      &quot;includedSeats&quot;: 3,
+      &quot;includedTenants&quot;: 2,
       &quot;additionalSeats&quot;: 0,
       &quot;additionalTenants&quot;: 0,
-      &quot;seatLimit&quot;: null,
-      &quot;tenantLimit&quot;: null,
+      &quot;seatLimit&quot;: 3,
+      &quot;tenantLimit&quot;: 2,
       &quot;seatsUsed&quot;: 1,
       &quot;tenantsUsed&quot;: 0,
-      &quot;canInvite&quot;: false,
+      &quot;canInvite&quot;: true,
       &quot;overSeatLimit&quot;: false,
       &quot;overTenantLimit&quot;: false,
-      &quot;expiresAt&quot;: null
+      &quot;expiresAt&quot;: &quot;2027-10-30T11:31:33.000Z&quot;
     }
   },
   {
@@ -218,34 +278,61 @@
     &quot;key&quot;: &quot;individual-tenant&quot;,
     &quot;customerId&quot;: &quot;cus_VX4TDjqlu0G8wa&quot;,
     &quot;checkout&quot;: {
-      &quot;id&quot;: &quot;cs_test_b1HqeGEiJ0WkF0coLSE96C8AmKUDV5RZar2RFfN1PHAhn6cNGJp9ic3Lbm&quot;,
-      &quot;status&quot;: &quot;expired&quot;,
-      &quot;paymentStatus&quot;: &quot;unpaid&quot;,
+      &quot;id&quot;: &quot;cs_test_b1z7W2gON01iu4z5uHzQIRSBPYevUw6zVicPh4y7wEXNMps5xTE2ZiBZqy&quot;,
+      &quot;status&quot;: &quot;complete&quot;,
+      &quot;paymentStatus&quot;: &quot;paid&quot;,
       &quot;subtotalCents&quot;: 1500,
       &quot;totalCents&quot;: 1500
     },
-    &quot;subscription&quot;: null,
-    &quot;invoices&quot;: [],
+    &quot;subscription&quot;: {
+      &quot;id&quot;: &quot;sub_1UWE4a8FS570URztFasJxGZK&quot;,
+      &quot;status&quot;: &quot;active&quot;,
+      &quot;cancelAtPeriodEnd&quot;: false,
+      &quot;items&quot;: [
+        {
+          &quot;id&quot;: &quot;si_VXIfIuzMhnq7pe&quot;,
+          &quot;priceId&quot;: &quot;price_1UW0JY8FS570URzt4a24T9zg&quot;,
+          &quot;quantity&quot;: 1,
+          &quot;unitAmountCents&quot;: 1200,
+          &quot;interval&quot;: &quot;month&quot;
+        },
+        {
+          &quot;id&quot;: &quot;si_VXIf56ogcZG48F&quot;,
+          &quot;priceId&quot;: &quot;price_1UW0Ja8FS570URzthQh9gHHi&quot;,
+          &quot;quantity&quot;: 1,
+          &quot;unitAmountCents&quot;: 300,
+          &quot;interval&quot;: &quot;month&quot;
+        }
+      ]
+    },
+    &quot;invoices&quot;: [
+      {
+        &quot;id&quot;: &quot;in_1UWE4Y8FS570URztYFlUd20d&quot;,
+        &quot;status&quot;: &quot;paid&quot;,
+        &quot;amountDueCents&quot;: 1500,
+        &quot;amountPaidCents&quot;: 1500
+      }
+    ],
     &quot;entitlement&quot;: {
       &quot;workspaceId&quot;: 79,
-      &quot;status&quot;: &quot;none&quot;,
-      &quot;planId&quot;: null,
-      &quot;hasAccess&quot;: false,
+      &quot;status&quot;: &quot;active&quot;,
+      &quot;planId&quot;: &quot;individual&quot;,
+      &quot;hasAccess&quot;: true,
       &quot;administratorExempt&quot;: false,
       &quot;customerPreview&quot;: false,
-      &quot;reason&quot;: &quot;This workspace requires a verified paid subscription or explicitly authorized Enterprise/complimentary access.&quot;,
-      &quot;includedSeats&quot;: null,
-      &quot;includedTenants&quot;: null,
+      &quot;reason&quot;: &quot;Workspace coverage is authorized.&quot;,
+      &quot;includedSeats&quot;: 1,
+      &quot;includedTenants&quot;: 1,
       &quot;additionalSeats&quot;: 0,
-      &quot;additionalTenants&quot;: 0,
-      &quot;seatLimit&quot;: null,
-      &quot;tenantLimit&quot;: null,
+      &quot;additionalTenants&quot;: 1,
+      &quot;seatLimit&quot;: 1,
+      &quot;tenantLimit&quot;: 2,
       &quot;seatsUsed&quot;: 1,
       &quot;tenantsUsed&quot;: 0,
       &quot;canInvite&quot;: false,
       &quot;overSeatLimit&quot;: false,
       &quot;overTenantLimit&quot;: false,
-      &quot;expiresAt&quot;: null
+      &quot;expiresAt&quot;: &quot;2026-11-30T11:34:14.000Z&quot;
     }
   },
   {
@@ -253,34 +340,61 @@
     &quot;key&quot;: &quot;business-seat&quot;,
     &quot;customerId&quot;: &quot;cus_VX4TSRaDhUGGEX&quot;,
     &quot;checkout&quot;: {
-      &quot;id&quot;: &quot;cs_test_b1LTfX406SZsdA31Fjv5rnNMJznbitIcF2rNVKRs2Sc2SYXNedgtGYw1bk&quot;,
-      &quot;status&quot;: &quot;expired&quot;,
-      &quot;paymentStatus&quot;: &quot;unpaid&quot;,
+      &quot;id&quot;: &quot;cs_test_b110Gf5Io7cYAhwwfDMd34Mh3xzzgL7MPjPIN9N1WN35dtep5LXYMtaHUi&quot;,
+      &quot;status&quot;: &quot;complete&quot;,
+      &quot;paymentStatus&quot;: &quot;paid&quot;,
       &quot;subtotalCents&quot;: 2800,
       &quot;totalCents&quot;: 2800
     },
-    &quot;subscription&quot;: null,
-    &quot;invoices&quot;: [],
+    &quot;subscription&quot;: {
+      &quot;id&quot;: &quot;sub_1UWE7G8FS570URztbq6jAz5N&quot;,
+      &quot;status&quot;: &quot;active&quot;,
+      &quot;cancelAtPeriodEnd&quot;: false,
+      &quot;items&quot;: [
+        {
+          &quot;id&quot;: &quot;si_VXIiZQhBQyU11v&quot;,
+          &quot;priceId&quot;: &quot;price_1UW0K38FS570URzt3XSqkQZx&quot;,
+          &quot;quantity&quot;: 1,
+          &quot;unitAmountCents&quot;: 2400,
+          &quot;interval&quot;: &quot;month&quot;
+        },
+        {
+          &quot;id&quot;: &quot;si_VXIif3OXWqKjWy&quot;,
+          &quot;priceId&quot;: &quot;price_1UW0K58FS570URztNd9akOXY&quot;,
+          &quot;quantity&quot;: 1,
+          &quot;unitAmountCents&quot;: 400,
+          &quot;interval&quot;: &quot;month&quot;
+        }
+      ]
+    },
+    &quot;invoices&quot;: [
+      {
+        &quot;id&quot;: &quot;in_1UWE7F8FS570URztLfKogLnZ&quot;,
+        &quot;status&quot;: &quot;paid&quot;,
+        &quot;amountDueCents&quot;: 2800,
+        &quot;amountPaidCents&quot;: 2800
+      }
+    ],
     &quot;entitlement&quot;: {
       &quot;workspaceId&quot;: 80,
-      &quot;status&quot;: &quot;none&quot;,
-      &quot;planId&quot;: null,
-      &quot;hasAccess&quot;: false,
+      &quot;status&quot;: &quot;active&quot;,
+      &quot;planId&quot;: &quot;business&quot;,
+      &quot;hasAccess&quot;: true,
       &quot;administratorExempt&quot;: false,
       &quot;customerPreview&quot;: false,
-      &quot;reason&quot;: &quot;This workspace requires a verified paid subscription or explicitly authorized Enterprise/complimentary access.&quot;,
-      &quot;includedSeats&quot;: null,
-      &quot;includedTenants&quot;: null,
-      &quot;additionalSeats&quot;: 0,
+      &quot;reason&quot;: &quot;Workspace coverage is authorized.&quot;,
+      &quot;includedSeats&quot;: 3,
+      &quot;includedTenants&quot;: 2,
+      &quot;additionalSeats&quot;: 1,
       &quot;additionalTenants&quot;: 0,
-      &quot;seatLimit&quot;: null,
-      &quot;tenantLimit&quot;: null,
+      &quot;seatLimit&quot;: 4,
+      &quot;tenantLimit&quot;: 2,
       &quot;seatsUsed&quot;: 1,
       &quot;tenantsUsed&quot;: 0,
-      &quot;canInvite&quot;: false,
+      &quot;canInvite&quot;: true,
       &quot;overSeatLimit&quot;: false,
       &quot;overTenantLimit&quot;: false,
-      &quot;expiresAt&quot;: null
+      &quot;expiresAt&quot;: &quot;2026-11-30T11:37:01.000Z&quot;
     }
   },
   {
@@ -288,34 +402,68 @@
     &quot;key&quot;: &quot;business-addons&quot;,
     &quot;customerId&quot;: &quot;cus_VX4UubP20Bs9Xh&quot;,
     &quot;checkout&quot;: {
-      &quot;id&quot;: &quot;cs_test_b132ehXUxVpT0OUmcddCwuizroytkQkSdUCbVjywleUl9nJckfnABHlmq9&quot;,
-      &quot;status&quot;: &quot;expired&quot;,
-      &quot;paymentStatus&quot;: &quot;unpaid&quot;,
+      &quot;id&quot;: &quot;cs_test_b1uXeLeq4bFnbTyF3F9MSnqZLV4lVak7V46tfUxuGzJhjx7pDXmBw8m8ab&quot;,
+      &quot;status&quot;: &quot;complete&quot;,
+      &quot;paymentStatus&quot;: &quot;paid&quot;,
       &quot;subtotalCents&quot;: 3100,
       &quot;totalCents&quot;: 3100
     },
-    &quot;subscription&quot;: null,
-    &quot;invoices&quot;: [],
+    &quot;subscription&quot;: {
+      &quot;id&quot;: &quot;sub_1UWE9B8FS570URztiFb25INy&quot;,
+      &quot;status&quot;: &quot;active&quot;,
+      &quot;cancelAtPeriodEnd&quot;: false,
+      &quot;items&quot;: [
+        {
+          &quot;id&quot;: &quot;si_VXIkHmYiKlo5v7&quot;,
+          &quot;priceId&quot;: &quot;price_1UW0K38FS570URzt3XSqkQZx&quot;,
+          &quot;quantity&quot;: 1,
+          &quot;unitAmountCents&quot;: 2400,
+          &quot;interval&quot;: &quot;month&quot;
+        },
+        {
+          &quot;id&quot;: &quot;si_VXIkgAq8Qs4M42&quot;,
+          &quot;priceId&quot;: &quot;price_1UW0K58FS570URztNd9akOXY&quot;,
+          &quot;quantity&quot;: 1,
+          &quot;unitAmountCents&quot;: 400,
+          &quot;interval&quot;: &quot;month&quot;
+        },
+        {
+          &quot;id&quot;: &quot;si_VXIkCXMY9SpWRv&quot;,
+          &quot;priceId&quot;: &quot;price_1UW0K78FS570URztT4EA5kRy&quot;,
+          &quot;quantity&quot;: 1,
+          &quot;unitAmountCents&quot;: 300,
+          &quot;interval&quot;: &quot;month&quot;
+        }
+      ]
+    },
+    &quot;invoices&quot;: [
+      {
+        &quot;id&quot;: &quot;in_1UWE998FS570URztETkwvTS4&quot;,
+        &quot;status&quot;: &quot;paid&quot;,
+        &quot;amountDueCents&quot;: 3100,
+        &quot;amountPaidCents&quot;: 3100
+      }
+    ],
     &quot;entitlement&quot;: {
       &quot;workspaceId&quot;: 81,
-      &quot;status&quot;: &quot;none&quot;,
-      &quot;planId&quot;: null,
-      &quot;hasAccess&quot;: false,
+      &quot;status&quot;: &quot;active&quot;,
+      &quot;planId&quot;: &quot;business&quot;,
+      &quot;hasAccess&quot;: true,
       &quot;administratorExempt&quot;: false,
       &quot;customerPreview&quot;: false,
-      &quot;reason&quot;: &quot;This workspace requires a verified paid subscription or explicitly authorized Enterprise/complimentary access.&quot;,
-      &quot;includedSeats&quot;: null,
-      &quot;includedTenants&quot;: null,
-      &quot;additionalSeats&quot;: 0,
-      &quot;additionalTenants&quot;: 0,
-      &quot;seatLimit&quot;: null,
-      &quot;tenantLimit&quot;: null,
+      &quot;reason&quot;: &quot;Workspace coverage is authorized.&quot;,
+      &quot;includedSeats&quot;: 3,
+      &quot;includedTenants&quot;: 2,
+      &quot;additionalSeats&quot;: 1,
+      &quot;additionalTenants&quot;: 1,
+      &quot;seatLimit&quot;: 4,
+      &quot;tenantLimit&quot;: 3,
       &quot;seatsUsed&quot;: 1,
       &quot;tenantsUsed&quot;: 0,
-      &quot;canInvite&quot;: false,
+      &quot;canInvite&quot;: true,
       &quot;overSeatLimit&quot;: false,
       &quot;overTenantLimit&quot;: false,
-      &quot;expiresAt&quot;: null
+      &quot;expiresAt&quot;: &quot;2026-11-30T11:38:59.000Z&quot;
     }
   },
   {
@@ -323,34 +471,68 @@
     &quot;key&quot;: &quot;negotiated&quot;,
     &quot;customerId&quot;: &quot;cus_VX4UzQnkJiKNgj&quot;,
     &quot;checkout&quot;: {
-      &quot;id&quot;: &quot;cs_test_b100fC42l5ZpNt57VPxiKWomAsCGkNXH5o3FV25NaOPj5Hc14mGuVbqQsi&quot;,
-      &quot;status&quot;: &quot;expired&quot;,
-      &quot;paymentStatus&quot;: &quot;unpaid&quot;,
+      &quot;id&quot;: &quot;cs_test_b1Cffjo4a6Tcu9T8fRGJUrFtWmcBxjWFxBj2CNEEB7hAeMkfa0TzAESlIG&quot;,
+      &quot;status&quot;: &quot;complete&quot;,
+      &quot;paymentStatus&quot;: &quot;paid&quot;,
       &quot;subtotalCents&quot;: 2200,
       &quot;totalCents&quot;: 2200
     },
-    &quot;subscription&quot;: null,
-    &quot;invoices&quot;: [],
+    &quot;subscription&quot;: {
+      &quot;id&quot;: &quot;sub_1UWEBR8FS570URzteXaVjloN&quot;,
+      &quot;status&quot;: &quot;active&quot;,
+      &quot;cancelAtPeriodEnd&quot;: false,
+      &quot;items&quot;: [
+        {
+          &quot;id&quot;: &quot;si_VXIngW8RhPFSqo&quot;,
+          &quot;priceId&quot;: &quot;price_1UW0LC8FS570URztGJ9a5BM1&quot;,
+          &quot;quantity&quot;: 1,
+          &quot;unitAmountCents&quot;: 1800,
+          &quot;interval&quot;: &quot;month&quot;
+        },
+        {
+          &quot;id&quot;: &quot;si_VXInXpPMEvN697&quot;,
+          &quot;priceId&quot;: &quot;price_1UW0LE8FS570URztTBTBek7Y&quot;,
+          &quot;quantity&quot;: 1,
+          &quot;unitAmountCents&quot;: 200,
+          &quot;interval&quot;: &quot;month&quot;
+        },
+        {
+          &quot;id&quot;: &quot;si_VXInSbHlGPTjSX&quot;,
+          &quot;priceId&quot;: &quot;price_1UW0LH8FS570URztz9M6eCHh&quot;,
+          &quot;quantity&quot;: 1,
+          &quot;unitAmountCents&quot;: 200,
+          &quot;interval&quot;: &quot;month&quot;
+        }
+      ]
+    },
+    &quot;invoices&quot;: [
+      {
+        &quot;id&quot;: &quot;in_1UWEBP8FS570URztR9gCVABO&quot;,
+        &quot;status&quot;: &quot;paid&quot;,
+        &quot;amountDueCents&quot;: 2200,
+        &quot;amountPaidCents&quot;: 2200
+      }
+    ],
     &quot;entitlement&quot;: {
       &quot;workspaceId&quot;: 82,
-      &quot;status&quot;: &quot;none&quot;,
-      &quot;planId&quot;: null,
-      &quot;hasAccess&quot;: false,
+      &quot;status&quot;: &quot;active&quot;,
+      &quot;planId&quot;: &quot;business&quot;,
+      &quot;hasAccess&quot;: true,
       &quot;administratorExempt&quot;: false,
       &quot;customerPreview&quot;: false,
-      &quot;reason&quot;: &quot;This workspace requires a verified paid subscription or explicitly authorized Enterprise/complimentary access.&quot;,
-      &quot;includedSeats&quot;: null,
-      &quot;includedTenants&quot;: null,
-      &quot;additionalSeats&quot;: 0,
-      &quot;additionalTenants&quot;: 0,
-      &quot;seatLimit&quot;: null,
-      &quot;tenantLimit&quot;: null,
+      &quot;reason&quot;: &quot;Workspace coverage is authorized.&quot;,
+      &quot;includedSeats&quot;: 3,
+      &quot;includedTenants&quot;: 2,
+      &quot;additionalSeats&quot;: 1,
+      &quot;additionalTenants&quot;: 1,
+      &quot;seatLimit&quot;: 4,
+      &quot;tenantLimit&quot;: 3,
       &quot;seatsUsed&quot;: 1,
       &quot;tenantsUsed&quot;: 0,
-      &quot;canInvite&quot;: false,
+      &quot;canInvite&quot;: true,
       &quot;overSeatLimit&quot;: false,
       &quot;overTenantLimit&quot;: false,
-      &quot;expiresAt&quot;: null
+      &quot;expiresAt&quot;: &quot;2026-11-30T11:41:19.000Z&quot;
     }
   },
   {
@@ -1020,7 +1202,7 @@
     },
     &quot;portalSessionCreated&quot;: true
   }
-}</pre><h2>Signed receipt ledger</h2><p>120 retained provider receipts; 120 processed; 0 receipt errors. Receipt acceptance occurs only after managed signature verification. Deliberately invalid diagnostic probes are not counted as real signed deliveries.</p><pre>[
+}</pre><h2>Signed receipt ledger</h2><p>191 retained provider receipts; 191 processed; 0 receipt errors. Receipt acceptance occurs only after managed signature verification. Deliberately invalid diagnostic probes are not counted as real signed deliveries.</p><pre>[
   {
     &quot;id&quot;: &quot;evt_1UW0Qc8FS570URztcqE1KdUk&quot;,
     &quot;type&quot;: &quot;checkout.session.completed&quot;,
@@ -1979,6 +2161,574 @@
     &quot;customer_id&quot;: &quot;cus_VX4SFDwv2VYYuE&quot;,
     &quot;received_at&quot;: &quot;2026-10-30T10:48:51.526Z&quot;,
     &quot;processed_at&quot;: &quot;2026-10-30T10:49:11.152Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWD3j8FS570URztHNzMWqsJ&quot;,
+    &quot;type&quot;: &quot;setup_intent.succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VXHcox3bO4AmcN&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T10:59:09.072Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T10:59:11.164Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWDzO8FS570URzt0SsYxQEu&quot;,
+    &quot;type&quot;: &quot;charge.succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4T6oJyadoFmv&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:28:57.286Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:29:10.593Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWDzQ8FS570URztoc73E86h&quot;,
+    &quot;type&quot;: &quot;invoice.finalized&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4T6oJyadoFmv&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:28:57.332Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:29:10.593Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWDzR8FS570URzt5mQvJcc2&quot;,
+    &quot;type&quot;: &quot;invoice.paid&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4T6oJyadoFmv&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:28:57.339Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:29:10.593Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWDzR8FS570URztSDWh85E2&quot;,
+    &quot;type&quot;: &quot;payment_method.attached&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4T6oJyadoFmv&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:28:57.382Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:29:10.593Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWDzR8FS570URztXTGjBeME&quot;,
+    &quot;type&quot;: &quot;customer.subscription.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4T6oJyadoFmv&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:28:57.596Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:29:10.593Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWDzO8FS570URzt0AIo1bcw&quot;,
+    &quot;type&quot;: &quot;payment_intent.succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4T6oJyadoFmv&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:28:57.736Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:29:10.593Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWDzO8FS570URzt0BrRc4UD&quot;,
+    &quot;type&quot;: &quot;payment_intent.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4T6oJyadoFmv&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:28:57.813Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:29:10.593Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWDzR8FS570URztFA6OzRei&quot;,
+    &quot;type&quot;: &quot;invoice.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4T6oJyadoFmv&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:28:57.903Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:29:10.593Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWDzR8FS570URztvongTA8Q&quot;,
+    &quot;type&quot;: &quot;checkout.session.completed&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4T6oJyadoFmv&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:28:57.941Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:29:10.593Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWDzR8FS570URzt1De4vSlH&quot;,
+    &quot;type&quot;: &quot;invoice.payment_succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4T6oJyadoFmv&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:28:58.022Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:29:10.593Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWE1x8FS570URzt02jVnOjM&quot;,
+    &quot;type&quot;: &quot;charge.succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TMhkuoVaE5g&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:31:36.212Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:31:40.597Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE1z8FS570URztmulyGG1L&quot;,
+    &quot;type&quot;: &quot;invoice.finalized&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TMhkuoVaE5g&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:31:36.214Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:31:40.597Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE1z8FS570URztSi1IFVfx&quot;,
+    &quot;type&quot;: &quot;invoice.paid&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TMhkuoVaE5g&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:31:36.216Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:31:40.597Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE208FS570URztqztmVvsy&quot;,
+    &quot;type&quot;: &quot;payment_method.attached&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TMhkuoVaE5g&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:31:36.288Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:31:40.597Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE208FS570URztBkHwcjeU&quot;,
+    &quot;type&quot;: &quot;customer.subscription.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TMhkuoVaE5g&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:31:36.546Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:31:40.597Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWE1x8FS570URzt08s9l4t1&quot;,
+    &quot;type&quot;: &quot;payment_intent.succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TMhkuoVaE5g&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:31:36.574Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:31:40.597Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWE1x8FS570URzt03cinEBn&quot;,
+    &quot;type&quot;: &quot;payment_intent.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TMhkuoVaE5g&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:31:36.630Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:31:40.597Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE208FS570URztsYZRl5QU&quot;,
+    &quot;type&quot;: &quot;invoice.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TMhkuoVaE5g&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:31:36.934Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:31:40.597Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE208FS570URzt7QGhsFis&quot;,
+    &quot;type&quot;: &quot;invoice.payment_succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TMhkuoVaE5g&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:31:36.935Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:31:40.597Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE208FS570URztcpmw5IUQ&quot;,
+    &quot;type&quot;: &quot;checkout.session.completed&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TMhkuoVaE5g&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:31:37.664Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:31:40.597Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWE4Z8FS570URzt0NHX16CB&quot;,
+    &quot;type&quot;: &quot;charge.succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TDjqlu0G8wa&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:34:18.329Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:34:25.600Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE4b8FS570URztpl9cYbEi&quot;,
+    &quot;type&quot;: &quot;invoice.finalized&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TDjqlu0G8wa&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:34:18.339Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:34:25.600Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE4c8FS570URzt7UfFKsh6&quot;,
+    &quot;type&quot;: &quot;invoice.paid&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TDjqlu0G8wa&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:34:18.396Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:34:25.600Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE4c8FS570URztqAwxFTc2&quot;,
+    &quot;type&quot;: &quot;payment_method.attached&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TDjqlu0G8wa&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:34:18.567Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:34:25.600Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE4c8FS570URztRPVSyO9z&quot;,
+    &quot;type&quot;: &quot;customer.subscription.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TDjqlu0G8wa&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:34:18.737Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:34:25.600Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWE4Z8FS570URzt0GxxQk1B&quot;,
+    &quot;type&quot;: &quot;payment_intent.succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TDjqlu0G8wa&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:34:18.823Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:34:25.600Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWE4Z8FS570URzt0YOMUqvV&quot;,
+    &quot;type&quot;: &quot;payment_intent.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TDjqlu0G8wa&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:34:18.920Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:34:25.600Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE4c8FS570URztrelTskhX&quot;,
+    &quot;type&quot;: &quot;invoice.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TDjqlu0G8wa&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:34:19.018Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:34:25.600Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE4c8FS570URztH5L2s3Uu&quot;,
+    &quot;type&quot;: &quot;invoice.payment_succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TDjqlu0G8wa&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:34:19.157Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:34:25.600Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE4c8FS570URztRh1CWdA0&quot;,
+    &quot;type&quot;: &quot;checkout.session.completed&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TDjqlu0G8wa&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:34:19.699Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:34:25.600Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWE7F8FS570URzt0hOHakLu&quot;,
+    &quot;type&quot;: &quot;charge.succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TSRaDhUGGEX&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:37:04.467Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:37:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE7I8FS570URztIOxOPEHl&quot;,
+    &quot;type&quot;: &quot;payment_method.attached&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TSRaDhUGGEX&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:37:04.603Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:37:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE7I8FS570URzt5F45DqDD&quot;,
+    &quot;type&quot;: &quot;invoice.finalized&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TSRaDhUGGEX&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:37:04.610Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:37:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE7I8FS570URztjKiQisPI&quot;,
+    &quot;type&quot;: &quot;invoice.paid&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TSRaDhUGGEX&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:37:04.616Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:37:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE7I8FS570URzt2QEJvC2I&quot;,
+    &quot;type&quot;: &quot;customer.subscription.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TSRaDhUGGEX&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:37:04.619Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:37:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWE7F8FS570URzt0YaGRwYR&quot;,
+    &quot;type&quot;: &quot;payment_intent.succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TSRaDhUGGEX&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:37:04.663Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:37:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWE7F8FS570URzt0O7ob6Yw&quot;,
+    &quot;type&quot;: &quot;payment_intent.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TSRaDhUGGEX&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:37:04.871Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:37:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE7I8FS570URztrxlHPZvT&quot;,
+    &quot;type&quot;: &quot;invoice.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TSRaDhUGGEX&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:37:04.974Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:37:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE7I8FS570URzthIhLgGQ7&quot;,
+    &quot;type&quot;: &quot;invoice.payment_succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TSRaDhUGGEX&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:37:05.073Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:37:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE7I8FS570URztnY9olLlW&quot;,
+    &quot;type&quot;: &quot;checkout.session.completed&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4TSRaDhUGGEX&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:37:05.407Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:37:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWE9A8FS570URzt11y4TzW3&quot;,
+    &quot;type&quot;: &quot;charge.succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UubP20Bs9Xh&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:39:03.307Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:39:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE9C8FS570URztiW2PqBHT&quot;,
+    &quot;type&quot;: &quot;invoice.finalized&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UubP20Bs9Xh&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:39:03.314Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:39:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE9D8FS570URztXkysdijx&quot;,
+    &quot;type&quot;: &quot;invoice.paid&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UubP20Bs9Xh&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:39:03.344Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:39:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE9D8FS570URzttV0cxFD1&quot;,
+    &quot;type&quot;: &quot;payment_method.attached&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UubP20Bs9Xh&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:39:03.449Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:39:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE9D8FS570URztN7uq3CSc&quot;,
+    &quot;type&quot;: &quot;customer.subscription.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UubP20Bs9Xh&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:39:03.671Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:39:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWE9A8FS570URzt171pdwpD&quot;,
+    &quot;type&quot;: &quot;payment_intent.succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UubP20Bs9Xh&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:39:03.885Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:39:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWE9A8FS570URzt1QFSXa0q&quot;,
+    &quot;type&quot;: &quot;payment_intent.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UubP20Bs9Xh&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:39:03.941Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:39:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE9D8FS570URztUQicVDYS&quot;,
+    &quot;type&quot;: &quot;invoice.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UubP20Bs9Xh&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:39:04.062Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:39:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE9D8FS570URzt6p6PRS0g&quot;,
+    &quot;type&quot;: &quot;checkout.session.completed&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UubP20Bs9Xh&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:39:04.082Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:39:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWE9D8FS570URztXwjvFa0s&quot;,
+    &quot;type&quot;: &quot;invoice.payment_succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UubP20Bs9Xh&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:39:04.192Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:39:10.606Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWEBT8FS570URzt7OulIGon&quot;,
+    &quot;type&quot;: &quot;invoice.finalized&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UzQnkJiKNgj&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:41:23.847Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:41:25.613Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWEBQ8FS570URzt0RC9Z0LH&quot;,
+    &quot;type&quot;: &quot;charge.succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UzQnkJiKNgj&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:41:23.847Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:41:25.613Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWEBT8FS570URzt774QEFtl&quot;,
+    &quot;type&quot;: &quot;payment_method.attached&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UzQnkJiKNgj&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:41:24.013Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:41:25.613Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWEBT8FS570URztoKcsgFbW&quot;,
+    &quot;type&quot;: &quot;invoice.paid&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UzQnkJiKNgj&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:41:24.019Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:41:25.613Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWEBQ8FS570URzt0Tis4sNC&quot;,
+    &quot;type&quot;: &quot;payment_intent.succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UzQnkJiKNgj&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:41:24.231Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:41:25.613Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWEBT8FS570URztZk4mkRxE&quot;,
+    &quot;type&quot;: &quot;customer.subscription.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UzQnkJiKNgj&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:41:24.309Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:41:25.613Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWEBQ8FS570URzt0oEOuVhC&quot;,
+    &quot;type&quot;: &quot;payment_intent.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UzQnkJiKNgj&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:41:24.333Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:41:25.613Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWEBU8FS570URztAzB5rm84&quot;,
+    &quot;type&quot;: &quot;invoice.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UzQnkJiKNgj&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:41:24.470Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:41:25.613Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWEBU8FS570URztMxxt27aN&quot;,
+    &quot;type&quot;: &quot;invoice.payment_succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UzQnkJiKNgj&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:41:24.591Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:41:25.613Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWEBT8FS570URzt90DfZAZR&quot;,
+    &quot;type&quot;: &quot;checkout.session.completed&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4UzQnkJiKNgj&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:41:24.637Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:41:25.613Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWEDO8FS570URztcQpS9HxS&quot;,
+    &quot;type&quot;: &quot;invoice.paid&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4SGNrcVlTPIW&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:43:23.152Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:43:25.612Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWEDM8FS570URzt1813RqMY&quot;,
+    &quot;type&quot;: &quot;charge.succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4SGNrcVlTPIW&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:43:23.154Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:43:25.612Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWEDO8FS570URzt2ILmZE2b&quot;,
+    &quot;type&quot;: &quot;invoice.finalized&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4SGNrcVlTPIW&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:43:23.154Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:43:25.612Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWEDO8FS570URzttPFQSBJW&quot;,
+    &quot;type&quot;: &quot;payment_method.attached&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4SGNrcVlTPIW&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:43:23.179Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:43:25.612Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWEDP8FS570URzto2BuUn8k&quot;,
+    &quot;type&quot;: &quot;customer.subscription.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4SGNrcVlTPIW&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:43:23.345Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:43:25.612Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWEDM8FS570URzt12gEoFOQ&quot;,
+    &quot;type&quot;: &quot;payment_intent.succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4SGNrcVlTPIW&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:43:23.446Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:43:25.612Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_3UWEDM8FS570URzt1iCYo6L9&quot;,
+    &quot;type&quot;: &quot;payment_intent.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4SGNrcVlTPIW&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:43:23.543Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:43:25.612Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWEDP8FS570URzt2WQqtJBp&quot;,
+    &quot;type&quot;: &quot;invoice.payment_succeeded&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4SGNrcVlTPIW&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:43:23.727Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:43:25.612Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWEDP8FS570URztwJ3VFiGT&quot;,
+    &quot;type&quot;: &quot;invoice.created&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4SGNrcVlTPIW&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:43:23.780Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:43:25.612Z&quot;,
+    &quot;last_error&quot;: null
+  },
+  {
+    &quot;id&quot;: &quot;evt_1UWEDP8FS570URztr8lNI2Bd&quot;,
+    &quot;type&quot;: &quot;checkout.session.completed&quot;,
+    &quot;customer_id&quot;: &quot;cus_VX4SGNrcVlTPIW&quot;,
+    &quot;received_at&quot;: &quot;2026-10-30T11:43:23.978Z&quot;,
+    &quot;processed_at&quot;: &quot;2026-10-30T11:43:25.612Z&quot;,
     &quot;last_error&quot;: null
   }
 ]</pre><h2>Closed launch controls</h2><pre>{

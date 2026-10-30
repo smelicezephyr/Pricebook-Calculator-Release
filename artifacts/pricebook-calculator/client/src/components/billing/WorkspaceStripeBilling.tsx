@@ -14,6 +14,7 @@ import {
   type BillingQuote, type BillingSelection, type ProviderBilling,
 } from "@/lib/stripeBilling";
 import { fmtCents } from "./BillingAdminPanel";
+import { useAuth } from "@/contexts/AuthContext";
 
 const MAX = 100000;
 const parseCount = (s: string): number | "invalid" => {
@@ -54,6 +55,7 @@ function Notice({ tone, children, testId }: { tone: "warn" | "info" | "error" | 
 }
 
 export default function WorkspaceStripeBilling({ workspaceId, owner }: { workspaceId: number; owner: boolean }) {
+  const {user}=useAuth();
   const qc = useQueryClient();
   const key = ["billing", "stripe", workspaceId] as const;
   const q = useQuery<ProviderBilling>({ queryKey: key, queryFn: getProviderBilling, enabled: owner, refetchOnWindowFocus: false });
@@ -79,6 +81,17 @@ export default function WorkspaceStripeBilling({ workspaceId, owner }: { workspa
 
   // Returning from Checkout never proves payment; start finite verification polling.
   useEffect(() => { if (owner && returned.current) setPolls(POLL_LIMIT); }, [owner]);
+  useEffect(()=>{
+    // A URL return flag starts verification, never grants access. Stop only
+    // after both server surfaces confirm this workspace's real paid coverage.
+    const sub=q.data?.subscription;
+    if(polls>0 && !q.data?.pendingCheckout && sub?.status==="active" && sub.paidThrough &&
+      new Date(sub.paidThrough).getTime()>Date.now() && user?.workspace?.id===workspaceId &&
+      user.entitlements?.hasAccess && !user.entitlements.administratorExempt){
+      setPolls(0);
+      setNote("Verified paid coverage is active for this workspace.");
+    }
+  },[q.data,user,workspaceId,polls]);
   useEffect(() => {
     if (polls <= 0) return;
     const t = window.setTimeout(async () => { await invalidateRef.current(); setPolls((p) => p - 1); }, POLL_MS);

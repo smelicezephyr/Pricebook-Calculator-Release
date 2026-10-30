@@ -34,6 +34,8 @@ import AdminHistory from "@/pages/AdminHistory";
 import AdminDashboard from "@/pages/AdminDashboard";
 import Login from "@/pages/Login";
 import Onboarding from "@/pages/Onboarding";
+import WorkspaceTeam from "@/pages/WorkspaceTeam";
+import AcceptInvitation from "@/pages/AcceptInvitation";
 import PlatformAdmin from "@/pages/PlatformAdmin";
 import { AccessDenied, AccountBlocked } from "@/pages/AccountGates";
 
@@ -234,6 +236,10 @@ function Router() {
     );
   }
 
+  if (location === "/accept-invitation") {
+    return <AcceptInvitation />;
+  }
+
   if (!user) {
     return (
       <Switch>
@@ -258,6 +264,20 @@ function Router() {
   }
   if (user.workspace?.status === "suspended") {
     if(location!=="/subscription")return <AccountBlocked kind="workspace" />;
+  }
+
+  if (!user.workspace) {
+    return <div className="min-h-screen grid place-items-center bg-slate-50 p-6">
+      <section className="max-w-md rounded-2xl border bg-white p-8 space-y-3">
+        <h1 className="text-xl font-semibold">No workspace access</h1>
+        <p>You are signed in, but do not currently belong to a workspace. Open a valid invitation link or contact your workspace owner. Public workspace registration remains closed.</p>
+        <button className="font-semibold text-blue-700 underline" onClick={()=>window.location.reload()}>Check access again</button>
+      </section>
+    </div>;
+  }
+
+  if (location === "/workspace-team") {
+    return <div className="min-h-screen bg-background p-4 md:p-8"><WorkspaceTeam /></div>;
   }
 
   if(location==="/subscription"||!user.entitlements?.hasAccess){

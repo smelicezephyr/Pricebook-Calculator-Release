@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useAuth, type CurrentUser } from "@/contexts/AuthContext";
 import { queryClient, apiRequest } from "@/lib/queryClient";
+import { workspaceSend } from "@/lib/workspaceApi";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -10,6 +11,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { useToast } from "@/hooks/use-toast";
+import { Link } from "wouter";
 import { Loader2, Shield, Users, Trash2, ChevronDown, ChevronUp, UserX, RefreshCw } from "lucide-react";
 import type { Tenant } from "@shared/schema";
 
@@ -99,15 +101,16 @@ export default function AdminUsers() {
 
   const deleteUserMutation = useMutation({
     mutationFn: async (userId: number) => {
-      await apiRequest("DELETE", `/api/admin/users/${userId}`);
+      await workspaceSend("DELETE", `/api/workspace/members/${userId}`);
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/admin/users"] });
       queryClient.invalidateQueries({ queryKey: ["/api/admin/user-tenant-map"] });
-      toast({ title: "User removed", description: "The user has been deleted and their access revoked." });
+      queryClient.invalidateQueries({queryKey:["/api/workspace/team"]});
+      toast({ title: "Membership removed", description: "Only this workspace access was revoked. The user's account and other workspaces were preserved." });
     },
-    onError: () => {
-      toast({ title: "Error", description: "Failed to delete user.", variant: "destructive" });
+    onError: (error) => {
+      toast({ title: "Error", description: error instanceof Error?error.message:"Failed to remove membership.", variant: "destructive" });
     },
   });
 
@@ -226,6 +229,9 @@ export default function AdminUsers() {
         <p className="text-muted-foreground text-sm mt-1">
           Manage roles and tenant access for everyone who has signed in.
         </p>
+        <Link href="/workspace-team" className="mt-3 inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-sm font-medium hover:bg-muted" data-testid="link-workspace-team">
+          <Users size={14} /> Manage workspace team and invitations
+        </Link>
       </div>
 
       <Card>
@@ -343,9 +349,9 @@ export default function AdminUsers() {
                           </AlertDialogTrigger>
                           <AlertDialogContent>
                             <AlertDialogHeader>
-                              <AlertDialogTitle>Delete and revoke access?</AlertDialogTitle>
+                              <AlertDialogTitle>Remove this workspace membership?</AlertDialogTitle>
                               <AlertDialogDescription>
-                                This will permanently delete <strong>{u.name}</strong> ({u.email}) and immediately invalidate their session. They will be signed out and required to sign in again with Google, at which point they will start with the default <strong>everyone</strong> role.
+                                Remove <strong>{u.name}</strong> ({u.email}) from this workspace. Their account, other workspace memberships, billing and saved data will remain intact. They will no longer be able to use this workspace.
                               </AlertDialogDescription>
                             </AlertDialogHeader>
                             <AlertDialogFooter>

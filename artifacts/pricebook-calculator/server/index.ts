@@ -24,6 +24,7 @@ import {initializeStripe,WebhookHandlers} from "./stripeRuntime";
 import {startBillingReconciler} from "./stripeFulfillment";
 import {registerStripeBilling} from "./stripeBillingRoutes";
 import {createWebhookTrace} from "./webhookTrace";
+import { registerInvitationEntry, registerInvitationAcceptance, registerWorkspaceTeam } from "./invitationRoutes";
 
 const app = express();
 const httpServer = createServer(app);
@@ -167,8 +168,10 @@ app.use((req, res, next) => {
       ),
     })),
   );
+  registerInvitationEntry(app);
   app.use("/api", bridgeClerkUser);
   app.use("/api", refreshPlatformIdentity);
+  registerInvitationAcceptance(app);
   // Platform authorization is independent of workspace membership and setup.
   registerBillingAdmin(app);
   registerStripeBilling(app,"admin");
@@ -192,6 +195,9 @@ app.use((req, res, next) => {
     next();
   });
 
+  // Management remains reachable for paid recovery/removal, but invitation
+  // creation and acceptance independently require real workspace coverage.
+  registerWorkspaceTeam(app);
   app.use("/api",enforceWorkspaceSubscription);
   registerCustomerBilling(app);
   registerStripeBilling(app,"customer");

@@ -45,7 +45,8 @@ const esc=(v:unknown)=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&l
   const changeMatrixPassed=requiredChanges.every(key=>changes.some((c:any)=>c.key===key&&c.verified));
   const evidence={generatedAt:new Date().toISOString(),accountId,testMode:true,counts,limits:state.limits,
     launch,pricing,hooks,cases,changes,blockedChanges:state.blockedChanges??[],
-    monthly:cleanMonthly,annual,cancellation:state.cancellation??null,noOpAcceptance:state.noOpAcceptance??null,receipts};
+    monthly:cleanMonthly,annual,cancellation:state.cancellation??null,noOpAcceptance:state.noOpAcceptance??null,
+    globalIsolation:state.globalIsolation??null,receipts};
   await writeFile("docs/remaining-billing-evidence.json",JSON.stringify(evidence,null,2));
   const rows=[
     ["Individual monthly hosted Checkout","$12 paid; verified activation","PASS","Completed real hosted payment; current subscription subsequently exercised by plan-change tests."],

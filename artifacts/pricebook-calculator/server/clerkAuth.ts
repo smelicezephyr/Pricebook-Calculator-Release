@@ -3,6 +3,7 @@ import type { RequestHandler } from "express";
 import { AccountLinkRequiredError, storage } from "./storage";
 import type { User } from "@shared/schema";
 import { pool } from "./db";
+import { acceptInvitation, InvitationError } from "./workspaceInvitations";
 
 function toRequestUser(user: User): Express.User {
   return {
@@ -44,6 +45,20 @@ export const bridgeClerkUser: RequestHandler = async (req, res, next) => {
     const googleAccount = clerkUser.externalAccounts.find(
       (account) => account.provider === "google",
     );
+    if(req.session.pendingWorkspaceInvite) {
+      const accepted=await acceptInvitation(req.session.pendingWorkspaceInvite,{
+        clerkUserId,email:primaryEmail.emailAddress,name:clerkUser.fullName||primaryEmail.emailAddress,
+        avatarUrl:clerkUser.imageUrl,
+      });
+      const invitedUser=await storage.getUserById(accepted.userId);
+      if(!invitedUser)throw new Error("Invited account could not be loaded.");
+      req.session.activeWorkspaceId=accepted.workspaceId;
+      delete req.session.billingCustomerPreview;
+      delete req.session.pendingWorkspaceInvite;
+      req.session.acceptedWorkspaceInvite=accepted;
+      req.user=toRequestUser(invitedUser);
+      return next();
+    }
     const {rows:[launch]}=await pool.query("SELECT public_registration_open FROM billing_launch_state WHERE id=1");
     if(!launch?.public_registration_open){
       const {rows:[legacy]}=await pool.query("SELECT id FROM users WHERE lower(email)=lower($1)",[primaryEmail.emailAddress]);
@@ -60,6 +75,8 @@ export const bridgeClerkUser: RequestHandler = async (req, res, next) => {
     req.user = toRequestUser(localUser);
     return next();
   } catch (error) {
+    if(error instanceof InvitationError)
+      return res.status(error.status).json({code:error.code,message:error.message});
     if (error instanceof AccountLinkRequiredError) {
       return res.status(409).json({
         code: "account_link_required",

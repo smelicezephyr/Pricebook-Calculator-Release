@@ -1,22 +1,22 @@
 {
-  "generatedAt": "2026-10-30T10:51:09.937Z",
+  "generatedAt": "2026-10-30T11:54:34.890Z",
   "accountId": "acct_1UVzWR8FS570URzt",
   "testMode": true,
   "counts": {
     "users": 4,
     "workspaces": 12,
-    "products": 8,
-    "prices": 16,
+    "products": 11,
+    "prices": 22,
     "customers": 10,
-    "subscriptions": 3,
-    "checkouts": 8,
+    "subscriptions": 10,
+    "checkouts": 15,
     "clocks": 2
   },
   "limits": {
     "users": 4,
     "workspaces": 13,
-    "products": 8,
-    "prices": 16,
+    "products": 11,
+    "prices": 22,
     "customers": 11,
     "subscriptions": 14,
     "checkouts": 15,
@@ -29,7 +29,7 @@
     "production_enforcement_enabled": false
   },
   "pricing": {
-    "standardMonthly": 3100,
+    "standardMonthly": 3300,
     "negotiatedMonthly": 2200,
     "negotiatedAnnual": 22000
   },
@@ -155,34 +155,54 @@
       "key": "individual-annual",
       "customerId": "cus_VX4SGNrcVlTPIW",
       "checkout": {
-        "id": "cs_test_a1UN59FcehyORIkPCR41K0NB9QTUledv32ubaaOPC7BplwvqW080UgEeSs",
-        "status": "expired",
-        "paymentStatus": "unpaid",
+        "id": "cs_test_a11bUn9Q5VCXjAOl3YYW6It8cIliKZStzFvMb7WvO98TXJXKfvB5XwVRFn",
+        "status": "complete",
+        "paymentStatus": "paid",
         "subtotalCents": 12000,
         "totalCents": 12000
       },
-      "subscription": null,
-      "invoices": [],
+      "subscription": {
+        "id": "sub_1UWEDN8FS570URztQWe044tg",
+        "status": "active",
+        "cancelAtPeriodEnd": false,
+        "items": [
+          {
+            "id": "si_VXIp7ymDV3m90V",
+            "priceId": "price_1UW0Jc8FS570URztJGjtgIw8",
+            "quantity": 1,
+            "unitAmountCents": 12000,
+            "interval": "year"
+          }
+        ]
+      },
+      "invoices": [
+        {
+          "id": "in_1UWEDM8FS570URztFNeLONy1",
+          "status": "paid",
+          "amountDueCents": 12000,
+          "amountPaidCents": 12000
+        }
+      ],
       "entitlement": {
         "workspaceId": 76,
-        "status": "none",
-        "planId": null,
-        "hasAccess": false,
+        "status": "active",
+        "planId": "individual",
+        "hasAccess": true,
         "administratorExempt": false,
         "customerPreview": false,
-        "reason": "This workspace requires a verified paid subscription or explicitly authorized Enterprise/complimentary access.",
-        "includedSeats": null,
-        "includedTenants": null,
+        "reason": "Workspace coverage is authorized.",
+        "includedSeats": 1,
+        "includedTenants": 1,
         "additionalSeats": 0,
         "additionalTenants": 0,
-        "seatLimit": null,
-        "tenantLimit": null,
+        "seatLimit": 1,
+        "tenantLimit": 1,
         "seatsUsed": 1,
         "tenantsUsed": 0,
         "canInvite": false,
         "overSeatLimit": false,
         "overTenantLimit": false,
-        "expiresAt": null
+        "expiresAt": "2027-10-30T11:43:20.000Z"
       }
     },
     {
@@ -190,34 +210,54 @@
       "key": "business-monthly",
       "customerId": "cus_VX4T6oJyadoFmv",
       "checkout": {
-        "id": "cs_test_a1ldJkBSJ9xxmmNETYIUsUcpTS7O8QFKCYmxLc2c9eWQn0MLZH4RPfvw21",
-        "status": "expired",
-        "paymentStatus": "unpaid",
+        "id": "cs_test_a1XhKjUfVh6Xq2oR7nIFMg4trPqVt5tkcxawoLhOn5WLHaXrMW0OTU0N8a",
+        "status": "complete",
+        "paymentStatus": "paid",
         "subtotalCents": 2400,
         "totalCents": 2400
       },
-      "subscription": null,
-      "invoices": [],
+      "subscription": {
+        "id": "sub_1UWDzP8FS570URztLizRvGns",
+        "status": "active",
+        "cancelAtPeriodEnd": false,
+        "items": [
+          {
+            "id": "si_VXIa9HlU0diPg9",
+            "priceId": "price_1UW0K38FS570URzt3XSqkQZx",
+            "quantity": 1,
+            "unitAmountCents": 2400,
+            "interval": "month"
+          }
+        ]
+      },
+      "invoices": [
+        {
+          "id": "in_1UWDzN8FS570URzts4FxCeIB",
+          "status": "paid",
+          "amountDueCents": 2400,
+          "amountPaidCents": 2400
+        }
+      ],
       "entitlement": {
         "workspaceId": 77,
-        "status": "none",
-        "planId": null,
-        "hasAccess": false,
+        "status": "active",
+        "planId": "business",
+        "hasAccess": true,
         "administratorExempt": false,
         "customerPreview": false,
-        "reason": "This workspace requires a verified paid subscription or explicitly authorized Enterprise/complimentary access.",
-        "includedSeats": null,
-        "includedTenants": null,
+        "reason": "Workspace coverage is authorized.",
+        "includedSeats": 3,
+        "includedTenants": 2,
         "additionalSeats": 0,
         "additionalTenants": 0,
-        "seatLimit": null,
-        "tenantLimit": null,
+        "seatLimit": 3,
+        "tenantLimit": 2,
         "seatsUsed": 1,
         "tenantsUsed": 0,
-        "canInvite": false,
+        "canInvite": true,
         "overSeatLimit": false,
         "overTenantLimit": false,
-        "expiresAt": null
+        "expiresAt": "2026-11-30T11:28:53.000Z"
       }
     },
     {
@@ -225,34 +265,54 @@
       "key": "business-annual",
       "customerId": "cus_VX4TMhkuoVaE5g",
       "checkout": {
-        "id": "cs_test_a12uwRidW9LXgBhfJzu8EXTo0o5KpQD1d5h6aKlcYWmiSIzIQowTPxAgCe",
-        "status": "expired",
-        "paymentStatus": "unpaid",
+        "id": "cs_test_a1lcJsjZLtoZiXU47nkkHff9jBlk2dhf33oCh1rGnvK4PPhjZZBtVn1kBg",
+        "status": "complete",
+        "paymentStatus": "paid",
         "subtotalCents": 24000,
         "totalCents": 24000
       },
-      "subscription": null,
-      "invoices": [],
+      "subscription": {
+        "id": "sub_1UWE1y8FS570URztBGvNnhUl",
+        "status": "active",
+        "cancelAtPeriodEnd": false,
+        "items": [
+          {
+            "id": "si_VXIdu15iVrgCtc",
+            "priceId": "price_1UW0K98FS570URztVlqwK4E5",
+            "quantity": 1,
+            "unitAmountCents": 24000,
+            "interval": "year"
+          }
+        ]
+      },
+      "invoices": [
+        {
+          "id": "in_1UWE1x8FS570URztIKc8RtbJ",
+          "status": "paid",
+          "amountDueCents": 24000,
+          "amountPaidCents": 24000
+        }
+      ],
       "entitlement": {
         "workspaceId": 78,
-        "status": "none",
-        "planId": null,
-        "hasAccess": false,
+        "status": "active",
+        "planId": "business",
+        "hasAccess": true,
         "administratorExempt": false,
         "customerPreview": false,
-        "reason": "This workspace requires a verified paid subscription or explicitly authorized Enterprise/complimentary access.",
-        "includedSeats": null,
-        "includedTenants": null,
+        "reason": "Workspace coverage is authorized.",
+        "includedSeats": 3,
+        "includedTenants": 2,
         "additionalSeats": 0,
         "additionalTenants": 0,
-        "seatLimit": null,
-        "tenantLimit": null,
+        "seatLimit": 3,
+        "tenantLimit": 2,
         "seatsUsed": 1,
         "tenantsUsed": 0,
-        "canInvite": false,
+        "canInvite": true,
         "overSeatLimit": false,
         "overTenantLimit": false,
-        "expiresAt": null
+        "expiresAt": "2027-10-30T11:31:33.000Z"
       }
     },
     {
@@ -260,34 +320,61 @@
       "key": "individual-tenant",
       "customerId": "cus_VX4TDjqlu0G8wa",
       "checkout": {
-        "id": "cs_test_b1HqeGEiJ0WkF0coLSE96C8AmKUDV5RZar2RFfN1PHAhn6cNGJp9ic3Lbm",
-        "status": "expired",
-        "paymentStatus": "unpaid",
+        "id": "cs_test_b1z7W2gON01iu4z5uHzQIRSBPYevUw6zVicPh4y7wEXNMps5xTE2ZiBZqy",
+        "status": "complete",
+        "paymentStatus": "paid",
         "subtotalCents": 1500,
         "totalCents": 1500
       },
-      "subscription": null,
-      "invoices": [],
+      "subscription": {
+        "id": "sub_1UWE4a8FS570URztFasJxGZK",
+        "status": "active",
+        "cancelAtPeriodEnd": false,
+        "items": [
+          {
+            "id": "si_VXIfIuzMhnq7pe",
+            "priceId": "price_1UW0JY8FS570URzt4a24T9zg",
+            "quantity": 1,
+            "unitAmountCents": 1200,
+            "interval": "month"
+          },
+          {
+            "id": "si_VXIf56ogcZG48F",
+            "priceId": "price_1UW0Ja8FS570URzthQh9gHHi",
+            "quantity": 1,
+            "unitAmountCents": 300,
+            "interval": "month"
+          }
+        ]
+      },
+      "invoices": [
+        {
+          "id": "in_1UWE4Y8FS570URztYFlUd20d",
+          "status": "paid",
+          "amountDueCents": 1500,
+          "amountPaidCents": 1500
+        }
+      ],
       "entitlement": {
         "workspaceId": 79,
-        "status": "none",
-        "planId": null,
-        "hasAccess": false,
+        "status": "active",
+        "planId": "individual",
+        "hasAccess": true,
         "administratorExempt": false,
         "customerPreview": false,
-        "reason": "This workspace requires a verified paid subscription or explicitly authorized Enterprise/complimentary access.",
-        "includedSeats": null,
-        "includedTenants": null,
+        "reason": "Workspace coverage is authorized.",
+        "includedSeats": 1,
+        "includedTenants": 1,
         "additionalSeats": 0,
-        "additionalTenants": 0,
-        "seatLimit": null,
-        "tenantLimit": null,
+        "additionalTenants": 1,
+        "seatLimit": 1,
+        "tenantLimit": 2,
         "seatsUsed": 1,
         "tenantsUsed": 0,
         "canInvite": false,
         "overSeatLimit": false,
         "overTenantLimit": false,
-        "expiresAt": null
+        "expiresAt": "2026-11-30T11:34:14.000Z"
       }
     },
     {
@@ -295,34 +382,61 @@
       "key": "business-seat",
       "customerId": "cus_VX4TSRaDhUGGEX",
       "checkout": {
-        "id": "cs_test_b1LTfX406SZsdA31Fjv5rnNMJznbitIcF2rNVKRs2Sc2SYXNedgtGYw1bk",
-        "status": "expired",
-        "paymentStatus": "unpaid",
+        "id": "cs_test_b110Gf5Io7cYAhwwfDMd34Mh3xzzgL7MPjPIN9N1WN35dtep5LXYMtaHUi",
+        "status": "complete",
+        "paymentStatus": "paid",
         "subtotalCents": 2800,
         "totalCents": 2800
       },
-      "subscription": null,
-      "invoices": [],
+      "subscription": {
+        "id": "sub_1UWE7G8FS570URztbq6jAz5N",
+        "status": "active",
+        "cancelAtPeriodEnd": false,
+        "items": [
+          {
+            "id": "si_VXIiZQhBQyU11v",
+            "priceId": "price_1UW0K38FS570URzt3XSqkQZx",
+            "quantity": 1,
+            "unitAmountCents": 2400,
+            "interval": "month"
+          },
+          {
+            "id": "si_VXIif3OXWqKjWy",
+            "priceId": "price_1UW0K58FS570URztNd9akOXY",
+            "quantity": 1,
+            "unitAmountCents": 400,
+            "interval": "month"
+          }
+        ]
+      },
+      "invoices": [
+        {
+          "id": "in_1UWE7F8FS570URztLfKogLnZ",
+          "status": "paid",
+          "amountDueCents": 2800,
+          "amountPaidCents": 2800
+        }
+      ],
       "entitlement": {
         "workspaceId": 80,
-        "status": "none",
-        "planId": null,
-        "hasAccess": false,
+        "status": "active",
+        "planId": "business",
+        "hasAccess": true,
         "administratorExempt": false,
         "customerPreview": false,
-        "reason": "This workspace requires a verified paid subscription or explicitly authorized Enterprise/complimentary access.",
-        "includedSeats": null,
-        "includedTenants": null,
-        "additionalSeats": 0,
+        "reason": "Workspace coverage is authorized.",
+        "includedSeats": 3,
+        "includedTenants": 2,
+        "additionalSeats": 1,
         "additionalTenants": 0,
-        "seatLimit": null,
-        "tenantLimit": null,
+        "seatLimit": 4,
+        "tenantLimit": 2,
         "seatsUsed": 1,
         "tenantsUsed": 0,
-        "canInvite": false,
+        "canInvite": true,
         "overSeatLimit": false,
         "overTenantLimit": false,
-        "expiresAt": null
+        "expiresAt": "2026-11-30T11:37:01.000Z"
       }
     },
     {
@@ -330,34 +444,68 @@
       "key": "business-addons",
       "customerId": "cus_VX4UubP20Bs9Xh",
       "checkout": {
-        "id": "cs_test_b132ehXUxVpT0OUmcddCwuizroytkQkSdUCbVjywleUl9nJckfnABHlmq9",
-        "status": "expired",
-        "paymentStatus": "unpaid",
+        "id": "cs_test_b1uXeLeq4bFnbTyF3F9MSnqZLV4lVak7V46tfUxuGzJhjx7pDXmBw8m8ab",
+        "status": "complete",
+        "paymentStatus": "paid",
         "subtotalCents": 3100,
         "totalCents": 3100
       },
-      "subscription": null,
-      "invoices": [],
+      "subscription": {
+        "id": "sub_1UWE9B8FS570URztiFb25INy",
+        "status": "active",
+        "cancelAtPeriodEnd": false,
+        "items": [
+          {
+            "id": "si_VXIkHmYiKlo5v7",
+            "priceId": "price_1UW0K38FS570URzt3XSqkQZx",
+            "quantity": 1,
+            "unitAmountCents": 2400,
+            "interval": "month"
+          },
+          {
+            "id": "si_VXIkgAq8Qs4M42",
+            "priceId": "price_1UW0K58FS570URztNd9akOXY",
+            "quantity": 1,
+            "unitAmountCents": 400,
+            "interval": "month"
+          },
+          {
+            "id": "si_VXIkCXMY9SpWRv",
+            "priceId": "price_1UW0K78FS570URztT4EA5kRy",
+            "quantity": 1,
+            "unitAmountCents": 300,
+            "interval": "month"
+          }
+        ]
+      },
+      "invoices": [
+        {
+          "id": "in_1UWE998FS570URztETkwvTS4",
+          "status": "paid",
+          "amountDueCents": 3100,
+          "amountPaidCents": 3100
+        }
+      ],
       "entitlement": {
         "workspaceId": 81,
-        "status": "none",
-        "planId": null,
-        "hasAccess": false,
+        "status": "active",
+        "planId": "business",
+        "hasAccess": true,
         "administratorExempt": false,
         "customerPreview": false,
-        "reason": "This workspace requires a verified paid subscription or explicitly authorized Enterprise/complimentary access.",
-        "includedSeats": null,
-        "includedTenants": null,
-        "additionalSeats": 0,
-        "additionalTenants": 0,
-        "seatLimit": null,
-        "tenantLimit": null,
+        "reason": "Workspace coverage is authorized.",
+        "includedSeats": 3,
+        "includedTenants": 2,
+        "additionalSeats": 1,
+        "additionalTenants": 1,
+        "seatLimit": 4,
+        "tenantLimit": 3,
         "seatsUsed": 1,
         "tenantsUsed": 0,
-        "canInvite": false,
+        "canInvite": true,
         "overSeatLimit": false,
         "overTenantLimit": false,
-        "expiresAt": null
+        "expiresAt": "2026-11-30T11:38:59.000Z"
       }
     },
     {
@@ -365,34 +513,68 @@
       "key": "negotiated",
       "customerId": "cus_VX4UzQnkJiKNgj",
       "checkout": {
-        "id": "cs_test_b100fC42l5ZpNt57VPxiKWomAsCGkNXH5o3FV25NaOPj5Hc14mGuVbqQsi",
-        "status": "expired",
-        "paymentStatus": "unpaid",
+        "id": "cs_test_b1Cffjo4a6Tcu9T8fRGJUrFtWmcBxjWFxBj2CNEEB7hAeMkfa0TzAESlIG",
+        "status": "complete",
+        "paymentStatus": "paid",
         "subtotalCents": 2200,
         "totalCents": 2200
       },
-      "subscription": null,
-      "invoices": [],
+      "subscription": {
+        "id": "sub_1UWEBR8FS570URzteXaVjloN",
+        "status": "active",
+        "cancelAtPeriodEnd": false,
+        "items": [
+          {
+            "id": "si_VXIngW8RhPFSqo",
+            "priceId": "price_1UW0LC8FS570URztGJ9a5BM1",
+            "quantity": 1,
+            "unitAmountCents": 1800,
+            "interval": "month"
+          },
+          {
+            "id": "si_VXInXpPMEvN697",
+            "priceId": "price_1UW0LE8FS570URztTBTBek7Y",
+            "quantity": 1,
+            "unitAmountCents": 200,
+            "interval": "month"
+          },
+          {
+            "id": "si_VXInSbHlGPTjSX",
+            "priceId": "price_1UW0LH8FS570URztz9M6eCHh",
+            "quantity": 1,
+            "unitAmountCents": 200,
+            "interval": "month"
+          }
+        ]
+      },
+      "invoices": [
+        {
+          "id": "in_1UWEBP8FS570URztR9gCVABO",
+          "status": "paid",
+          "amountDueCents": 2200,
+          "amountPaidCents": 2200
+        }
+      ],
       "entitlement": {
         "workspaceId": 82,
-        "status": "none",
-        "planId": null,
-        "hasAccess": false,
+        "status": "active",
+        "planId": "business",
+        "hasAccess": true,
         "administratorExempt": false,
         "customerPreview": false,
-        "reason": "This workspace requires a verified paid subscription or explicitly authorized Enterprise/complimentary access.",
-        "includedSeats": null,
-        "includedTenants": null,
-        "additionalSeats": 0,
-        "additionalTenants": 0,
-        "seatLimit": null,
-        "tenantLimit": null,
+        "reason": "Workspace coverage is authorized.",
+        "includedSeats": 3,
+        "includedTenants": 2,
+        "additionalSeats": 1,
+        "additionalTenants": 1,
+        "seatLimit": 4,
+        "tenantLimit": 3,
         "seatsUsed": 1,
         "tenantsUsed": 0,
-        "canInvite": false,
+        "canInvite": true,
         "overSeatLimit": false,
         "overTenantLimit": false,
-        "expiresAt": null
+        "expiresAt": "2026-11-30T11:41:19.000Z"
       }
     },
     {
@@ -1098,6 +1280,40 @@
       "overTenantLimit": false,
       "expiresAt": "2026-11-29T21:00:02.000Z"
     }
+  },
+  "globalIsolation": {
+    "versionId": 46,
+    "globalMonthlyCents": 3300,
+    "globalBaseMonthlyCents": 2600,
+    "globalBaseAnnualCents": 26000,
+    "negotiatedMonthlyCents": 2200,
+    "agreementKey": "agreement:13",
+    "subscriptionId": "sub_1UWEBR8FS570URzteXaVjloN",
+    "invoiceId": "in_1UWEBP8FS570URztR9gCVABO",
+    "actualPaidCents": 2200,
+    "unchangedSubscriptionItems": true,
+    "entitlement": {
+      "workspaceId": 82,
+      "status": "active",
+      "planId": "business",
+      "hasAccess": true,
+      "administratorExempt": false,
+      "customerPreview": false,
+      "reason": "Workspace coverage is authorized.",
+      "includedSeats": 3,
+      "includedTenants": 2,
+      "additionalSeats": 1,
+      "additionalTenants": 1,
+      "seatLimit": 4,
+      "tenantLimit": 3,
+      "seatsUsed": 1,
+      "tenantsUsed": 0,
+      "canInvite": true,
+      "overSeatLimit": false,
+      "overTenantLimit": false,
+      "expiresAt": "2026-11-30T11:41:19.000Z"
+    },
+    "method": "Owner-approved sandbox catalog maintenance; not authenticated Super Admin UI acceptance."
   },
   "receipts": [
     {
@@ -2058,6 +2274,574 @@
       "customer_id": "cus_VX4SFDwv2VYYuE",
       "received_at": "2026-10-30T10:48:51.526Z",
       "processed_at": "2026-10-30T10:49:11.152Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWD3j8FS570URztHNzMWqsJ",
+      "type": "setup_intent.succeeded",
+      "customer_id": "cus_VXHcox3bO4AmcN",
+      "received_at": "2026-10-30T10:59:09.072Z",
+      "processed_at": "2026-10-30T10:59:11.164Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWDzO8FS570URzt0SsYxQEu",
+      "type": "charge.succeeded",
+      "customer_id": "cus_VX4T6oJyadoFmv",
+      "received_at": "2026-10-30T11:28:57.286Z",
+      "processed_at": "2026-10-30T11:29:10.593Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWDzQ8FS570URztoc73E86h",
+      "type": "invoice.finalized",
+      "customer_id": "cus_VX4T6oJyadoFmv",
+      "received_at": "2026-10-30T11:28:57.332Z",
+      "processed_at": "2026-10-30T11:29:10.593Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWDzR8FS570URzt5mQvJcc2",
+      "type": "invoice.paid",
+      "customer_id": "cus_VX4T6oJyadoFmv",
+      "received_at": "2026-10-30T11:28:57.339Z",
+      "processed_at": "2026-10-30T11:29:10.593Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWDzR8FS570URztSDWh85E2",
+      "type": "payment_method.attached",
+      "customer_id": "cus_VX4T6oJyadoFmv",
+      "received_at": "2026-10-30T11:28:57.382Z",
+      "processed_at": "2026-10-30T11:29:10.593Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWDzR8FS570URztXTGjBeME",
+      "type": "customer.subscription.created",
+      "customer_id": "cus_VX4T6oJyadoFmv",
+      "received_at": "2026-10-30T11:28:57.596Z",
+      "processed_at": "2026-10-30T11:29:10.593Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWDzO8FS570URzt0AIo1bcw",
+      "type": "payment_intent.succeeded",
+      "customer_id": "cus_VX4T6oJyadoFmv",
+      "received_at": "2026-10-30T11:28:57.736Z",
+      "processed_at": "2026-10-30T11:29:10.593Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWDzO8FS570URzt0BrRc4UD",
+      "type": "payment_intent.created",
+      "customer_id": "cus_VX4T6oJyadoFmv",
+      "received_at": "2026-10-30T11:28:57.813Z",
+      "processed_at": "2026-10-30T11:29:10.593Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWDzR8FS570URztFA6OzRei",
+      "type": "invoice.created",
+      "customer_id": "cus_VX4T6oJyadoFmv",
+      "received_at": "2026-10-30T11:28:57.903Z",
+      "processed_at": "2026-10-30T11:29:10.593Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWDzR8FS570URztvongTA8Q",
+      "type": "checkout.session.completed",
+      "customer_id": "cus_VX4T6oJyadoFmv",
+      "received_at": "2026-10-30T11:28:57.941Z",
+      "processed_at": "2026-10-30T11:29:10.593Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWDzR8FS570URzt1De4vSlH",
+      "type": "invoice.payment_succeeded",
+      "customer_id": "cus_VX4T6oJyadoFmv",
+      "received_at": "2026-10-30T11:28:58.022Z",
+      "processed_at": "2026-10-30T11:29:10.593Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWE1x8FS570URzt02jVnOjM",
+      "type": "charge.succeeded",
+      "customer_id": "cus_VX4TMhkuoVaE5g",
+      "received_at": "2026-10-30T11:31:36.212Z",
+      "processed_at": "2026-10-30T11:31:40.597Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE1z8FS570URztmulyGG1L",
+      "type": "invoice.finalized",
+      "customer_id": "cus_VX4TMhkuoVaE5g",
+      "received_at": "2026-10-30T11:31:36.214Z",
+      "processed_at": "2026-10-30T11:31:40.597Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE1z8FS570URztSi1IFVfx",
+      "type": "invoice.paid",
+      "customer_id": "cus_VX4TMhkuoVaE5g",
+      "received_at": "2026-10-30T11:31:36.216Z",
+      "processed_at": "2026-10-30T11:31:40.597Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE208FS570URztqztmVvsy",
+      "type": "payment_method.attached",
+      "customer_id": "cus_VX4TMhkuoVaE5g",
+      "received_at": "2026-10-30T11:31:36.288Z",
+      "processed_at": "2026-10-30T11:31:40.597Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE208FS570URztBkHwcjeU",
+      "type": "customer.subscription.created",
+      "customer_id": "cus_VX4TMhkuoVaE5g",
+      "received_at": "2026-10-30T11:31:36.546Z",
+      "processed_at": "2026-10-30T11:31:40.597Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWE1x8FS570URzt08s9l4t1",
+      "type": "payment_intent.succeeded",
+      "customer_id": "cus_VX4TMhkuoVaE5g",
+      "received_at": "2026-10-30T11:31:36.574Z",
+      "processed_at": "2026-10-30T11:31:40.597Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWE1x8FS570URzt03cinEBn",
+      "type": "payment_intent.created",
+      "customer_id": "cus_VX4TMhkuoVaE5g",
+      "received_at": "2026-10-30T11:31:36.630Z",
+      "processed_at": "2026-10-30T11:31:40.597Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE208FS570URztsYZRl5QU",
+      "type": "invoice.created",
+      "customer_id": "cus_VX4TMhkuoVaE5g",
+      "received_at": "2026-10-30T11:31:36.934Z",
+      "processed_at": "2026-10-30T11:31:40.597Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE208FS570URzt7QGhsFis",
+      "type": "invoice.payment_succeeded",
+      "customer_id": "cus_VX4TMhkuoVaE5g",
+      "received_at": "2026-10-30T11:31:36.935Z",
+      "processed_at": "2026-10-30T11:31:40.597Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE208FS570URztcpmw5IUQ",
+      "type": "checkout.session.completed",
+      "customer_id": "cus_VX4TMhkuoVaE5g",
+      "received_at": "2026-10-30T11:31:37.664Z",
+      "processed_at": "2026-10-30T11:31:40.597Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWE4Z8FS570URzt0NHX16CB",
+      "type": "charge.succeeded",
+      "customer_id": "cus_VX4TDjqlu0G8wa",
+      "received_at": "2026-10-30T11:34:18.329Z",
+      "processed_at": "2026-10-30T11:34:25.600Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE4b8FS570URztpl9cYbEi",
+      "type": "invoice.finalized",
+      "customer_id": "cus_VX4TDjqlu0G8wa",
+      "received_at": "2026-10-30T11:34:18.339Z",
+      "processed_at": "2026-10-30T11:34:25.600Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE4c8FS570URzt7UfFKsh6",
+      "type": "invoice.paid",
+      "customer_id": "cus_VX4TDjqlu0G8wa",
+      "received_at": "2026-10-30T11:34:18.396Z",
+      "processed_at": "2026-10-30T11:34:25.600Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE4c8FS570URztqAwxFTc2",
+      "type": "payment_method.attached",
+      "customer_id": "cus_VX4TDjqlu0G8wa",
+      "received_at": "2026-10-30T11:34:18.567Z",
+      "processed_at": "2026-10-30T11:34:25.600Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE4c8FS570URztRPVSyO9z",
+      "type": "customer.subscription.created",
+      "customer_id": "cus_VX4TDjqlu0G8wa",
+      "received_at": "2026-10-30T11:34:18.737Z",
+      "processed_at": "2026-10-30T11:34:25.600Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWE4Z8FS570URzt0GxxQk1B",
+      "type": "payment_intent.succeeded",
+      "customer_id": "cus_VX4TDjqlu0G8wa",
+      "received_at": "2026-10-30T11:34:18.823Z",
+      "processed_at": "2026-10-30T11:34:25.600Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWE4Z8FS570URzt0YOMUqvV",
+      "type": "payment_intent.created",
+      "customer_id": "cus_VX4TDjqlu0G8wa",
+      "received_at": "2026-10-30T11:34:18.920Z",
+      "processed_at": "2026-10-30T11:34:25.600Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE4c8FS570URztrelTskhX",
+      "type": "invoice.created",
+      "customer_id": "cus_VX4TDjqlu0G8wa",
+      "received_at": "2026-10-30T11:34:19.018Z",
+      "processed_at": "2026-10-30T11:34:25.600Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE4c8FS570URztH5L2s3Uu",
+      "type": "invoice.payment_succeeded",
+      "customer_id": "cus_VX4TDjqlu0G8wa",
+      "received_at": "2026-10-30T11:34:19.157Z",
+      "processed_at": "2026-10-30T11:34:25.600Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE4c8FS570URztRh1CWdA0",
+      "type": "checkout.session.completed",
+      "customer_id": "cus_VX4TDjqlu0G8wa",
+      "received_at": "2026-10-30T11:34:19.699Z",
+      "processed_at": "2026-10-30T11:34:25.600Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWE7F8FS570URzt0hOHakLu",
+      "type": "charge.succeeded",
+      "customer_id": "cus_VX4TSRaDhUGGEX",
+      "received_at": "2026-10-30T11:37:04.467Z",
+      "processed_at": "2026-10-30T11:37:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE7I8FS570URztIOxOPEHl",
+      "type": "payment_method.attached",
+      "customer_id": "cus_VX4TSRaDhUGGEX",
+      "received_at": "2026-10-30T11:37:04.603Z",
+      "processed_at": "2026-10-30T11:37:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE7I8FS570URzt5F45DqDD",
+      "type": "invoice.finalized",
+      "customer_id": "cus_VX4TSRaDhUGGEX",
+      "received_at": "2026-10-30T11:37:04.610Z",
+      "processed_at": "2026-10-30T11:37:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE7I8FS570URztjKiQisPI",
+      "type": "invoice.paid",
+      "customer_id": "cus_VX4TSRaDhUGGEX",
+      "received_at": "2026-10-30T11:37:04.616Z",
+      "processed_at": "2026-10-30T11:37:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE7I8FS570URzt2QEJvC2I",
+      "type": "customer.subscription.created",
+      "customer_id": "cus_VX4TSRaDhUGGEX",
+      "received_at": "2026-10-30T11:37:04.619Z",
+      "processed_at": "2026-10-30T11:37:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWE7F8FS570URzt0YaGRwYR",
+      "type": "payment_intent.succeeded",
+      "customer_id": "cus_VX4TSRaDhUGGEX",
+      "received_at": "2026-10-30T11:37:04.663Z",
+      "processed_at": "2026-10-30T11:37:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWE7F8FS570URzt0O7ob6Yw",
+      "type": "payment_intent.created",
+      "customer_id": "cus_VX4TSRaDhUGGEX",
+      "received_at": "2026-10-30T11:37:04.871Z",
+      "processed_at": "2026-10-30T11:37:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE7I8FS570URztrxlHPZvT",
+      "type": "invoice.created",
+      "customer_id": "cus_VX4TSRaDhUGGEX",
+      "received_at": "2026-10-30T11:37:04.974Z",
+      "processed_at": "2026-10-30T11:37:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE7I8FS570URzthIhLgGQ7",
+      "type": "invoice.payment_succeeded",
+      "customer_id": "cus_VX4TSRaDhUGGEX",
+      "received_at": "2026-10-30T11:37:05.073Z",
+      "processed_at": "2026-10-30T11:37:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE7I8FS570URztnY9olLlW",
+      "type": "checkout.session.completed",
+      "customer_id": "cus_VX4TSRaDhUGGEX",
+      "received_at": "2026-10-30T11:37:05.407Z",
+      "processed_at": "2026-10-30T11:37:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWE9A8FS570URzt11y4TzW3",
+      "type": "charge.succeeded",
+      "customer_id": "cus_VX4UubP20Bs9Xh",
+      "received_at": "2026-10-30T11:39:03.307Z",
+      "processed_at": "2026-10-30T11:39:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE9C8FS570URztiW2PqBHT",
+      "type": "invoice.finalized",
+      "customer_id": "cus_VX4UubP20Bs9Xh",
+      "received_at": "2026-10-30T11:39:03.314Z",
+      "processed_at": "2026-10-30T11:39:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE9D8FS570URztXkysdijx",
+      "type": "invoice.paid",
+      "customer_id": "cus_VX4UubP20Bs9Xh",
+      "received_at": "2026-10-30T11:39:03.344Z",
+      "processed_at": "2026-10-30T11:39:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE9D8FS570URzttV0cxFD1",
+      "type": "payment_method.attached",
+      "customer_id": "cus_VX4UubP20Bs9Xh",
+      "received_at": "2026-10-30T11:39:03.449Z",
+      "processed_at": "2026-10-30T11:39:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE9D8FS570URztN7uq3CSc",
+      "type": "customer.subscription.created",
+      "customer_id": "cus_VX4UubP20Bs9Xh",
+      "received_at": "2026-10-30T11:39:03.671Z",
+      "processed_at": "2026-10-30T11:39:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWE9A8FS570URzt171pdwpD",
+      "type": "payment_intent.succeeded",
+      "customer_id": "cus_VX4UubP20Bs9Xh",
+      "received_at": "2026-10-30T11:39:03.885Z",
+      "processed_at": "2026-10-30T11:39:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWE9A8FS570URzt1QFSXa0q",
+      "type": "payment_intent.created",
+      "customer_id": "cus_VX4UubP20Bs9Xh",
+      "received_at": "2026-10-30T11:39:03.941Z",
+      "processed_at": "2026-10-30T11:39:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE9D8FS570URztUQicVDYS",
+      "type": "invoice.created",
+      "customer_id": "cus_VX4UubP20Bs9Xh",
+      "received_at": "2026-10-30T11:39:04.062Z",
+      "processed_at": "2026-10-30T11:39:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE9D8FS570URzt6p6PRS0g",
+      "type": "checkout.session.completed",
+      "customer_id": "cus_VX4UubP20Bs9Xh",
+      "received_at": "2026-10-30T11:39:04.082Z",
+      "processed_at": "2026-10-30T11:39:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWE9D8FS570URztXwjvFa0s",
+      "type": "invoice.payment_succeeded",
+      "customer_id": "cus_VX4UubP20Bs9Xh",
+      "received_at": "2026-10-30T11:39:04.192Z",
+      "processed_at": "2026-10-30T11:39:10.606Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWEBT8FS570URzt7OulIGon",
+      "type": "invoice.finalized",
+      "customer_id": "cus_VX4UzQnkJiKNgj",
+      "received_at": "2026-10-30T11:41:23.847Z",
+      "processed_at": "2026-10-30T11:41:25.613Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWEBQ8FS570URzt0RC9Z0LH",
+      "type": "charge.succeeded",
+      "customer_id": "cus_VX4UzQnkJiKNgj",
+      "received_at": "2026-10-30T11:41:23.847Z",
+      "processed_at": "2026-10-30T11:41:25.613Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWEBT8FS570URzt774QEFtl",
+      "type": "payment_method.attached",
+      "customer_id": "cus_VX4UzQnkJiKNgj",
+      "received_at": "2026-10-30T11:41:24.013Z",
+      "processed_at": "2026-10-30T11:41:25.613Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWEBT8FS570URztoKcsgFbW",
+      "type": "invoice.paid",
+      "customer_id": "cus_VX4UzQnkJiKNgj",
+      "received_at": "2026-10-30T11:41:24.019Z",
+      "processed_at": "2026-10-30T11:41:25.613Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWEBQ8FS570URzt0Tis4sNC",
+      "type": "payment_intent.succeeded",
+      "customer_id": "cus_VX4UzQnkJiKNgj",
+      "received_at": "2026-10-30T11:41:24.231Z",
+      "processed_at": "2026-10-30T11:41:25.613Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWEBT8FS570URztZk4mkRxE",
+      "type": "customer.subscription.created",
+      "customer_id": "cus_VX4UzQnkJiKNgj",
+      "received_at": "2026-10-30T11:41:24.309Z",
+      "processed_at": "2026-10-30T11:41:25.613Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWEBQ8FS570URzt0oEOuVhC",
+      "type": "payment_intent.created",
+      "customer_id": "cus_VX4UzQnkJiKNgj",
+      "received_at": "2026-10-30T11:41:24.333Z",
+      "processed_at": "2026-10-30T11:41:25.613Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWEBU8FS570URztAzB5rm84",
+      "type": "invoice.created",
+      "customer_id": "cus_VX4UzQnkJiKNgj",
+      "received_at": "2026-10-30T11:41:24.470Z",
+      "processed_at": "2026-10-30T11:41:25.613Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWEBU8FS570URztMxxt27aN",
+      "type": "invoice.payment_succeeded",
+      "customer_id": "cus_VX4UzQnkJiKNgj",
+      "received_at": "2026-10-30T11:41:24.591Z",
+      "processed_at": "2026-10-30T11:41:25.613Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWEBT8FS570URzt90DfZAZR",
+      "type": "checkout.session.completed",
+      "customer_id": "cus_VX4UzQnkJiKNgj",
+      "received_at": "2026-10-30T11:41:24.637Z",
+      "processed_at": "2026-10-30T11:41:25.613Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWEDO8FS570URztcQpS9HxS",
+      "type": "invoice.paid",
+      "customer_id": "cus_VX4SGNrcVlTPIW",
+      "received_at": "2026-10-30T11:43:23.152Z",
+      "processed_at": "2026-10-30T11:43:25.612Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWEDM8FS570URzt1813RqMY",
+      "type": "charge.succeeded",
+      "customer_id": "cus_VX4SGNrcVlTPIW",
+      "received_at": "2026-10-30T11:43:23.154Z",
+      "processed_at": "2026-10-30T11:43:25.612Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWEDO8FS570URzt2ILmZE2b",
+      "type": "invoice.finalized",
+      "customer_id": "cus_VX4SGNrcVlTPIW",
+      "received_at": "2026-10-30T11:43:23.154Z",
+      "processed_at": "2026-10-30T11:43:25.612Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWEDO8FS570URzttPFQSBJW",
+      "type": "payment_method.attached",
+      "customer_id": "cus_VX4SGNrcVlTPIW",
+      "received_at": "2026-10-30T11:43:23.179Z",
+      "processed_at": "2026-10-30T11:43:25.612Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWEDP8FS570URzto2BuUn8k",
+      "type": "customer.subscription.created",
+      "customer_id": "cus_VX4SGNrcVlTPIW",
+      "received_at": "2026-10-30T11:43:23.345Z",
+      "processed_at": "2026-10-30T11:43:25.612Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWEDM8FS570URzt12gEoFOQ",
+      "type": "payment_intent.succeeded",
+      "customer_id": "cus_VX4SGNrcVlTPIW",
+      "received_at": "2026-10-30T11:43:23.446Z",
+      "processed_at": "2026-10-30T11:43:25.612Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_3UWEDM8FS570URzt1iCYo6L9",
+      "type": "payment_intent.created",
+      "customer_id": "cus_VX4SGNrcVlTPIW",
+      "received_at": "2026-10-30T11:43:23.543Z",
+      "processed_at": "2026-10-30T11:43:25.612Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWEDP8FS570URzt2WQqtJBp",
+      "type": "invoice.payment_succeeded",
+      "customer_id": "cus_VX4SGNrcVlTPIW",
+      "received_at": "2026-10-30T11:43:23.727Z",
+      "processed_at": "2026-10-30T11:43:25.612Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWEDP8FS570URztwJ3VFiGT",
+      "type": "invoice.created",
+      "customer_id": "cus_VX4SGNrcVlTPIW",
+      "received_at": "2026-10-30T11:43:23.780Z",
+      "processed_at": "2026-10-30T11:43:25.612Z",
+      "last_error": null
+    },
+    {
+      "id": "evt_1UWEDP8FS570URztr8lNI2Bd",
+      "type": "checkout.session.completed",
+      "customer_id": "cus_VX4SGNrcVlTPIW",
+      "received_at": "2026-10-30T11:43:23.978Z",
+      "processed_at": "2026-10-30T11:43:25.612Z",
       "last_error": null
     }
   ]

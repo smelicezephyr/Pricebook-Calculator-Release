@@ -16,7 +16,21 @@ export const attachWorkspace: RequestHandler = async (req, _res, next) => {
       }
       req.workspace=await storage.getWorkspace(rows[0].id);
     }else{
-      req.workspace = await storage.ensureWorkspaceForUser(req.user.id, req.user.name);
+      // Invitees may authenticate before explicitly accepting. Do not create an
+      // unrelated owned workspace merely to render the invitation/auth screen.
+      if(req.session.pendingWorkspaceInvite && req.path==="/auth/me") return next();
+      const {rows:[accessible]}=await pool.query(`SELECT w.id FROM workspaces w WHERE w.owner_user_id=$1
+        OR EXISTS(SELECT 1 FROM workspace_memberships m WHERE m.workspace_id=w.id AND m.user_id=$1)
+        ORDER BY (w.owner_user_id=$1) DESC,w.id LIMIT 1`,[req.user.id]);
+      if(accessible)req.workspace=await storage.getWorkspace(accessible.id);
+      else{
+        const {rows:[launch]}=await pool.query("SELECT public_registration_open FROM billing_launch_state WHERE id=1");
+        // A revoked invitee remains an existing identity, not permission to create
+        // a fresh private workspace while registration is closed.
+        if(!launch?.public_registration_open)return next();
+        req.workspace=await storage.ensureWorkspaceForUser(req.user.id,req.user.name);
+      }
+      if(!req.workspace)return next();
       req.session.activeWorkspaceId=req.workspace.id;
     }
     const {rows:[membership]}=await pool.query("SELECT role,app_role,push_permission FROM workspace_memberships WHERE workspace_id=$1 AND user_id=$2",[req.workspace!.id,req.user.id]);

@@ -3,6 +3,18 @@ name: Stripe connector authentication boundary
 description: Secure proxy transport, explicit environment selection, and Managed Payments compatibility.
 ---
 
+Sandbox resource approvals must be based on the existing catalog synchronizer's
+full version materialization, not the number of monetary fields being changed.
+
+**Why:** A base-price-only change still materializes unchanged components and
+both intervals. A proposal counting only the two changed base prices understated
+the provider resources required and had to be corrected before any mutation.
+
+**How to apply:** Inspect the current synchronization and idempotency scope before
+quoting resource increases. Request the complete required increase explicitly;
+never treat a smaller price-only approval as authorization for extra products
+or use resource approval as a reason to replace the billing architecture.
+
 Use the existing generic Stripe connector without extracting its credentials or
 asking for a redundant API key. The managed synchronization library's public
 Stripe client can use a custom SDK HTTP transport backed by the connector proxy.

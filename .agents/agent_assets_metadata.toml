@@ -42,3 +42,17 @@ mtime_ms = 1793357469943
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/1a0a8f59-84be-4dbf-9478-dfcc4910eae7/1af7fbc8-7b9b-4690-9cab-6e81077c6e21"
 storage_version_token = "1793357495304072"
 content_type = "text/html"
+
+[[outputs]]
+id = "vbBtq9byEfAMasIiJzi5n"
+uri = "file://artifacts/pricebook-calculator/docs/saas-blockers-acceptance.html"
+type = "html"
+title = "Pricebook Calc — Updated SaaS Acceptance Report"
+description = "Actual hosted payments, signed webhook evidence, corrected invitation UI results, resource limits, remaining launch gaps and an embedded manual checklist. Overall status: partial, not accepted for launch."
+logical_id = "36934fa8-6afe-4827-930d-742f58bcb5c8"
+content_hash = "sha256:723d195d16419cea9712b6b2239ce4e3c656b314ea2443d8c09af99fdd6b444d"
+size = 38204
+mtime_ms = 1793361611203
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/36934fa8-6afe-4827-930d-742f58bcb5c8/0e2b9249-f7d4-4df3-8650-7eda4c99465b"
+storage_version_token = "1793361760324044"
+content_type = "text/html"

@@ -141,6 +141,7 @@ export function Navigation() {
             <div className={clsx(highlightSettings && "rounded-xl ring-4 ring-primary/60 animate-pulse")}>
               {navLink("/settings", "Settings", Settings)}
             </div>
+            {(user?.workspaceRole === "owner" || user?.workspaceRole === "admin" || isAdmin) && navLink("/workspace-team", "Team", Users)}
 
             {/* ServiceTitan section — user or admin only */}
             {isUserOrAdmin && (

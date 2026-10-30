@@ -3,6 +3,7 @@ import type { PoolClient } from "pg";
 import { pool } from "./db";
 import type { Entitlements, PriceDefinition } from "@shared/billing";
 import {pricingMode} from "./billingEnvironment";
+import { initializeWorkspaceInvitations } from "./invitationSchema";
 
 declare module "express-session" {
   interface SessionData {
@@ -16,6 +17,7 @@ declare global {
   }
 }
 export async function initializeBillingFoundation() {
+  await initializeWorkspaceInvitations();
   await pool.query(`INSERT INTO billing_plans(id,label) VALUES
     ('individual','Individual'),('business','Business'),('enterprise','Enterprise') ON CONFLICT DO NOTHING`);
   await pool.query("INSERT INTO billing_launch_state(id) VALUES(1) ON CONFLICT DO NOTHING");
@@ -52,7 +54,8 @@ export async function workspaceEntitlements(workspaceId:number, administrator=fa
        AND a.pricing_mode=$2 WHERE s.workspace_id=$1`,[workspaceId,pricingMode()]),
     pool.query(`SELECT (SELECT count(DISTINCT user_id)::int FROM
       (SELECT user_id FROM workspace_memberships WHERE workspace_id=$1 UNION
-       SELECT owner_user_id FROM workspaces WHERE id=$1) members) seats,
+       SELECT owner_user_id FROM workspaces WHERE id=$1) members)
+       +(SELECT count(*)::int FROM workspace_invitations WHERE workspace_id=$1 AND status='pending' AND expires_at>now()) seats,
       (SELECT count(DISTINCT tenant_id)::int FROM tenants WHERE workspace_id=$1) tenants`,[workspaceId]),
   ]);
   const pricing=row?.contracted_pricing as PriceDefinition|null;

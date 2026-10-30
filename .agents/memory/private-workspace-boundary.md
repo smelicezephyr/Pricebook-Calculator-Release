@@ -7,7 +7,22 @@ Keep the existing Replit-managed Clerk authentication. Clerk manages identity on
 
 **Why:** The user clarified that removing Clerk from account onboarding does not mean replacing its underlying authentication infrastructure. Existing authenticated accounts must remain intact.
 
-**How to apply:** New authenticated users receive a private workspace, never access to another customer's existing tenants. Keep the custom onboarding wizard; add the separately authorized SaaS subscription selection before it. Do not request custom Google OAuth credentials.
+**How to apply:** Publicly registered users receive a private workspace, never automatic access to another customer's tenants. Invited users instead join only the explicitly invited workspace through their verified Clerk identity. Keep the custom onboarding wizard and separately authorized subscription selection. Do not request custom Google OAuth credentials.
+
+Workspace invitations are an approved, email-bound exception to closed public
+enrollment, not permission to open registration or replace authentication.
+Removing a membership must preserve the identity, its other workspaces and data.
+An invitee without remaining memberships must not automatically receive a new
+owned workspace while public registration is closed.
+
+**Why:** The user requested invitations within the existing identity/membership
+architecture while preserving closed registration, separately billed workspaces,
+existing accounts and strict sandbox resource limits. Automatic fallback
+workspace creation would create unintended onboarding and billing resources.
+
+**How to apply:** Keep invitation acceptance verified and transactional, distinguish
+membership removal from account deletion, and keep invitation entry reachable
+without granting calculator access or an administrative subscription exemption.
 
 Treat ServiceTitan scope acknowledgement as user confirmation that they reviewed a checklist, not as a technical permission check. A successful connection test currently proves OAuth and Categories (Read) access only; do not report every listed scope as verified.
 

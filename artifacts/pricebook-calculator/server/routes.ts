@@ -556,15 +556,9 @@ export async function registerRoutes(
   });
 
   app.delete("/api/admin/users/:id", requireAdmin, async (req, res) => {
-    const id = Number(req.params.id);
-    if (isNaN(id)) return res.status(400).json({ message: "Invalid user ID" });
-    if (req.user!.id === id) return res.status(400).json({ message: "You cannot delete your own account" });
-    const target = await storage.getUserById(id);
-    if (target?.platformRole === "super_admin") {
-      return res.status(403).json({ message: "Platform administrators cannot be deleted through workspace administration." });
-    }
-    await storage.deleteUser(id);
-    res.json({ success: true });
+    // Workspace administration must never delete an identity shared with other workspaces.
+    res.status(410).json({code:"use_workspace_membership_removal",
+      message:"Account deletion is not available from workspace administration. Use the Team page to remove only this workspace membership."});
   });
 
   app.delete("/api/admin/clear-history", requireAdmin, async (req, res) => {

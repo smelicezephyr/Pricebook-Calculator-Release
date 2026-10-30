@@ -1,4 +1,5 @@
-import { pgTable, text, serial, numeric, real, timestamp, boolean, integer, uniqueIndex, varchar, json } from "drizzle-orm/pg-core";
+import { pgTable, text, serial, bigserial, numeric, real, timestamp, boolean, integer, uniqueIndex, varchar, json, check } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
@@ -97,6 +98,22 @@ export const workspaceMemberships = pgTable("workspace_memberships", {
   createdAt: timestamp("created_at").defaultNow(),
 }, (table) => ({
   uniqueWorkspaceUser: uniqueIndex("unique_workspace_user").on(table.workspaceId, table.userId),
+}));
+
+export const workspaceInvitations = pgTable("workspace_invitations", {
+  id: bigserial("id",{mode:"number"}).primaryKey(),
+  workspaceId: integer("workspace_id").notNull().references(()=>workspaces.id),
+  email: text("email").notNull(),
+  tokenHash: text("token_hash").notNull().unique(),
+  createdBy: integer("created_by").notNull().references(()=>users.id),
+  createdAt: timestamp("created_at",{withTimezone:true}).notNull().defaultNow(),
+  expiresAt: timestamp("expires_at",{withTimezone:true}).notNull(),
+  status: text("status",{enum:["pending","accepted","revoked"]}).notNull().default("pending"),
+  acceptedBy: integer("accepted_by").references(()=>users.id),
+  acceptedAt: timestamp("accepted_at",{withTimezone:true}),
+},table=>({
+  pendingEmail: uniqueIndex("workspace_invitation_pending_email").on(table.workspaceId,table.email).where(sql`${table.status}='pending'`),
+  validStatus: check("workspace_invitations_status_check",sql`${table.status} IN ('pending','accepted','revoked')`),
 }));
 
 export const platformAuditLogs = pgTable("platform_audit_logs", {
