@@ -4,3 +4,4 @@
 - [Pre-launch SaaS scope](prelaunch-saas.md) — Stripe test-mode commercialization is authorized; prices are admin-configured and live billing/publication require explicit approval.
 - [Stripe connector boundary](stripe-connector-boundary.md) — Proxy API access is not direct SDK authentication; do not treat missing native credentials as a broken connection.
 - [Stripe paid coverage](stripe-paid-coverage.md) — Funding follows purchased prices, quantities and service periods; unchanged-price item recreation may not produce a new invoice.
+- [Invitation email provider](invitation-email-provider.md) — Use this Resend account's actual DNS records; receiving MX is not needed for invitation sending.
