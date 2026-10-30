@@ -11,6 +11,13 @@ Keep the existing Replit-managed Clerk authentication. Clerk manages identity on
 
 Workspace invitations are an approved, email-bound exception to closed public
 enrollment, not permission to open registration or replace authentication.
+Invitation emails must use a pricebook-calc.com sender only after verification;
+until then, use development-safe delivery. Domain/DNS changes are not authorized
+by the invitation email work.
+
+**Why:** The user requires branded, verified sending while explicitly preserving
+the domain and DNS and prohibiting unsolicited or bulk email.
+
 Removing a membership must preserve the identity, its other workspaces and data.
 An invitee without remaining memberships must not automatically receive a new
 owned workspace while public registration is closed.
