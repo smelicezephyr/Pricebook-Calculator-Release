@@ -7,3 +7,4 @@
 - [Invitation email provider](invitation-email-provider.md) — Use this Resend account's actual DNS records; receiving MX is not needed for invitation sending.
 - [Production module boundaries](production-module-boundaries.md) — Preserve native package exports and package-relative assets; build success alone is not a startup test.
 - [Custom domain operations](custom-domain-operations.md) — Replit-purchased domain; diagnose TLS and deployment routing separately, with approval before domain changes.
+- [Identity recovery boundary](identity-recovery-boundary.md) — Copied Clerk bindings may be stale; verify the correct tenant and require explicit, identity-verified recovery.
