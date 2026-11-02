@@ -3,8 +3,8 @@ name: Pre-launch SaaS boundaries
 description: User-authorized commercialization scope and explicit launch/payment approval requirements.
 ---
 
-Pricebook Calc is unpublished and has no production subscribers or paying
-customers. Treat billing as a new commercialization build, not a migration of an
+Pricebook Calc has no production subscribers or paying customers. Treat billing
+as a new commercialization build, not a migration of an
 existing subscription business. Preserve development accounts, workspaces,
 credentials, saved calculations, and other data.
 
@@ -48,6 +48,17 @@ enforcement without explicit owner approval after launch-readiness checks.
 **How to apply:** Test mode and administrator configuration do not imply launch
 approval. Require readiness for authentication, isolation, billing, invitations,
 licensing, customer-specific pricing and production security before approval.
+
+A controlled publishing retry is not commercial-launch approval. Keep registration,
+Checkout, live billing and production enforcement disabled during deployment
+verification. Do not change authentication, access policy, DNS, custom domains, or
+the working sandbox webhook destination/tunnel as publishing workarounds.
+
+**Why:** The owner explicitly separated controlled publishing from launching the
+SaaS and required unresolved verification issues to be reported, not bypassed.
+
+**How to apply:** Verify runtime health and authenticated acceptance separately.
+Do not infer launch approval or provider-write permission from a successful build.
 
 Keep temporary sandbox pricing and Stripe identifiers separate from live
 commercial pricing; test fixtures must not become production prices automatically.

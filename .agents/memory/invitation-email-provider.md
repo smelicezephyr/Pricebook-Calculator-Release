@@ -15,3 +15,11 @@ credentials also cannot read domain verification or email delivery status.
 required records without changing DNS or the website's existing records. Receiving
 MX is not required for outgoing invitations; do not route incoming domain mail to
 Resend without explicit approval. Provider acceptance is not inbox-delivery proof.
+
+The owner reports adding a support inbox in Resend.
+
+**Why:** This is an owner-reported email setup change, not proof of outbound-domain
+verification or a request to change the application's sender/reply-to settings.
+
+**How to apply:** Keep inbox setup separate from sending-domain and invitation
+delivery acceptance; do not silently change the application's mail configuration.
