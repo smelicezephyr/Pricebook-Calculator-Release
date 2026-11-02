@@ -59,6 +59,8 @@ SaaS and required unresolved verification issues to be reported, not bypassed.
 
 **How to apply:** Verify runtime health and authenticated acceptance separately.
 Do not infer launch approval or provider-write permission from a successful build.
+After a successful publish, do not republish unless a verified correction requires
+deployment and the owner explicitly authorizes that publishing attempt.
 
 Keep temporary sandbox pricing and Stripe identifiers separate from live
 commercial pricing; test fixtures must not become production prices automatically.
