@@ -3,7 +3,7 @@ import { useTenants } from "@/hooks/use-tenants";
 import { useAuth } from "@/contexts/AuthContext";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { insertSettingsSchema, ZEPHYR_STANDARDS } from "@shared/schema";
+import { insertSettingsSchema, PRICING_DEFAULTS } from "@shared/schema";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Location } from "@shared/schema";
 import { Button } from "@/components/ui/button";
@@ -29,13 +29,13 @@ function safeNum(raw: string | null | undefined, fallback: number): number {
 
 function computeLaborRateOutputs(values: SettingsFormValues) {
   const highestTechRate = safeNum(values.highestTechRate, 0);
-  const annualPaidHours = ZEPHYR_STANDARDS.ANNUAL_PAID_HOURS;
-  const billableUtil = ZEPHYR_STANDARDS.BILLABLE_UTILIZATION_PCT / 100;
-  const annualTruckCost = ZEPHYR_STANDARDS.ANNUAL_TRUCK_FIELD_COST;
-  const overheadPct = safeNum(values.targetOverheadPercent, 35) / 100;
-  const opProfitPct = safeNum(values.targetOperatingProfitPercent, 14) / 100;
-  const roundingIncrement = ZEPHYR_STANDARDS.ROUNDING_INCREMENT;
-  const burdenPct = safeNum(values.laborBurdenPercent, 20) / 100;
+  const annualPaidHours = safeNum(values.annualPaidHours, PRICING_DEFAULTS.ANNUAL_PAID_HOURS);
+  const billableUtil = safeNum(values.billableUtilizationPercent, PRICING_DEFAULTS.BILLABLE_UTILIZATION_PCT) / 100;
+  const annualTruckCost = safeNum(values.annualTruckFieldCost, PRICING_DEFAULTS.ANNUAL_TRUCK_FIELD_COST);
+  const overheadPct = safeNum(values.targetOverheadPercent, PRICING_DEFAULTS.TARGET_OVERHEAD_PCT) / 100;
+  const opProfitPct = safeNum(values.targetOperatingProfitPercent, PRICING_DEFAULTS.TARGET_OPERATING_PROFIT_PCT) / 100;
+  const roundingIncrement = safeNum(values.laborRateRoundingIncrement, PRICING_DEFAULTS.ROUNDING_INCREMENT);
+  const burdenPct = safeNum(values.laborBurdenPercent, PRICING_DEFAULTS.LABOR_BURDEN_PCT) / 100;
 
   const annualBillableHours = annualPaidHours * billableUtil;
   const burdenedHourlyWage = highestTechRate * (1 + burdenPct);
@@ -52,16 +52,16 @@ function computeLaborRateOutputs(values: SettingsFormValues) {
   return { annualBillableHours, directCostPerBillableHour, recommendedLaborRate, impliedWageMultiplier };
 }
 
-// Constant strings so the form always submits the Zephyr standard values
-const ZEPHYR_FORM_DEFAULTS = {
-  annualPaidHours: String(ZEPHYR_STANDARDS.ANNUAL_PAID_HOURS),
-  billableUtilizationPercent: String(ZEPHYR_STANDARDS.BILLABLE_UTILIZATION_PCT),
-  annualTruckFieldCost: String(ZEPHYR_STANDARDS.ANNUAL_TRUCK_FIELD_COST),
-  laborRateRoundingIncrement: String(ZEPHYR_STANDARDS.ROUNDING_INCREMENT),
-  targetOverheadPercent: String(ZEPHYR_STANDARDS.TARGET_OVERHEAD_PCT),
-  laborBurdenPercent: String(ZEPHYR_STANDARDS.LABOR_BURDEN_PCT),
-  commissionBurdenPercent: String(ZEPHYR_STANDARDS.LABOR_BURDEN_PCT),
-  targetOperatingProfitPercent: String(ZEPHYR_STANDARDS.TARGET_OPERATING_PROFIT_PCT),
+// Neutral starting defaults for new workspaces (editable per workspace)
+const INITIAL_PRICING_FORM_DEFAULTS = {
+  annualPaidHours: String(PRICING_DEFAULTS.ANNUAL_PAID_HOURS),
+  billableUtilizationPercent: String(PRICING_DEFAULTS.BILLABLE_UTILIZATION_PCT),
+  annualTruckFieldCost: String(PRICING_DEFAULTS.ANNUAL_TRUCK_FIELD_COST),
+  laborRateRoundingIncrement: String(PRICING_DEFAULTS.ROUNDING_INCREMENT),
+  targetOverheadPercent: String(PRICING_DEFAULTS.TARGET_OVERHEAD_PCT),
+  laborBurdenPercent: String(PRICING_DEFAULTS.LABOR_BURDEN_PCT),
+  commissionBurdenPercent: String(PRICING_DEFAULTS.LABOR_BURDEN_PCT),
+  targetOperatingProfitPercent: String(PRICING_DEFAULTS.TARGET_OPERATING_PROFIT_PCT),
 };
 
 export default function Settings() {
@@ -87,7 +87,7 @@ export default function Settings() {
       commissionPercent: "10.00",
       financingFeePercent: "6.00",
       grossMarginMinPercent: "52.00",
-      ...ZEPHYR_FORM_DEFAULTS,
+      ...INITIAL_PRICING_FORM_DEFAULTS,
     },
   });
 
@@ -105,8 +105,14 @@ export default function Settings() {
         commissionPercent: settings.commissionPercent,
         financingFeePercent: settings.financingFeePercent,
         grossMarginMinPercent: settings.grossMarginMinPercent,
-        // Always override locked fields with Zephyr constants
-        ...ZEPHYR_FORM_DEFAULTS,
+        annualPaidHours: settings.annualPaidHours ?? INITIAL_PRICING_FORM_DEFAULTS.annualPaidHours,
+        billableUtilizationPercent: settings.billableUtilizationPercent ?? INITIAL_PRICING_FORM_DEFAULTS.billableUtilizationPercent,
+        annualTruckFieldCost: settings.annualTruckFieldCost ?? INITIAL_PRICING_FORM_DEFAULTS.annualTruckFieldCost,
+        laborRateRoundingIncrement: settings.laborRateRoundingIncrement ?? INITIAL_PRICING_FORM_DEFAULTS.laborRateRoundingIncrement,
+        targetOverheadPercent: settings.targetOverheadPercent ?? INITIAL_PRICING_FORM_DEFAULTS.targetOverheadPercent,
+        laborBurdenPercent: settings.laborBurdenPercent ?? INITIAL_PRICING_FORM_DEFAULTS.laborBurdenPercent,
+        commissionBurdenPercent: settings.commissionBurdenPercent ?? INITIAL_PRICING_FORM_DEFAULTS.commissionBurdenPercent,
+        targetOperatingProfitPercent: settings.targetOperatingProfitPercent ?? INITIAL_PRICING_FORM_DEFAULTS.targetOperatingProfitPercent,
       });
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -178,8 +184,7 @@ export default function Settings() {
   }, [settings?.defaultTenantId, tenants.length]);
 
   const onSubmit = (data: SettingsFormValues) => {
-    // Ensure Zephyr constants are always submitted, regardless of any form state
-    updateSettings({ ...data, ...ZEPHYR_FORM_DEFAULTS }, getActiveTenantId());
+    updateSettings(data, getActiveTenantId());
   };
 
   const formatCurrency = (val: number) =>
@@ -426,14 +431,31 @@ export default function Settings() {
                     )}
                   />
                   
-                  <div className="space-y-1">
-                    <label className="text-sm font-medium leading-none">Payroll Burden</label>
-                    <div className="flex items-center gap-2 h-10 px-3 rounded-md border border-border bg-muted/50">
-                      <span className="text-sm font-mono font-semibold">{ZEPHYR_STANDARDS.LABOR_BURDEN_PCT}%</span>
-                      <span className="text-xs text-muted-foreground">— Zephyr standard (locked)</span>
-                    </div>
-                    <p className="text-[0.8rem] text-muted-foreground">Employer taxes &amp; benefits on top of wages.</p>
-                  </div>
+                  <FormField
+                    control={form.control}
+                    name="laborBurdenPercent"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>Payroll Burden</FormLabel>
+                        <FormControl>
+                          <div className="relative">
+                            <Input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              max="100"
+                              className="pr-8"
+                              data-testid="input-labor-burden-percent"
+                              {...field}
+                            />
+                            <span className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none">%</span>
+                          </div>
+                        </FormControl>
+                        <FormDescription>Employer taxes &amp; benefits on top of wages.</FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
 
                   <FormField
                     control={form.control}
@@ -486,91 +508,112 @@ export default function Settings() {
                 Inputs below are used to build a fully-loaded technician labor rate from the ground up. The Repair calculators use the Recommended Labor Rate as their default.
               </p>
 
-              {/* Zephyr Standard locked fields */}
+              {/* Workspace Operating Assumptions */}
               <div className="rounded-xl border border-border bg-muted/40 p-4 mb-4">
                 <div className="flex items-center gap-2 mb-3">
-                  <Lock size={14} className="text-muted-foreground" />
-                  <span className="text-xs font-bold text-muted-foreground uppercase tracking-wider">Zephyr Standards</span>
-                  <span className="ml-auto text-xs text-muted-foreground">Centrally-controlled operating assumptions — not editable</span>
+                  <span className="text-xs font-bold text-muted-foreground uppercase tracking-wider">Operating Assumptions</span>
+                  <span className="ml-auto text-xs text-muted-foreground">Workspace-configurable labor rate inputs</span>
                 </div>
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                  {/* Annual Paid Hours */}
-                  <div className="space-y-1">
-                    <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide flex items-center gap-1">
-                      Annual Paid Hours
-                    </p>
-                    <div className="flex items-center gap-1.5 bg-background border border-border rounded-md px-3 py-2 text-sm font-medium text-muted-foreground" data-testid="locked-annual-paid-hours">
-                      <Lock size={11} className="text-muted-foreground/60 shrink-0" />
-                      {ZEPHYR_STANDARDS.ANNUAL_PAID_HOURS.toLocaleString()} hrs
-                    </div>
-                    <p className="text-[10px] text-muted-foreground">40 hrs/wk × 52 wks</p>
-                  </div>
-                  {/* Billable Utilization */}
-                  <div className="space-y-1">
-                    <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide">
-                      Billable Utilization
-                    </p>
-                    <div className="flex items-center gap-1.5 bg-background border border-border rounded-md px-3 py-2 text-sm font-medium text-muted-foreground" data-testid="locked-billable-utilization">
-                      <Lock size={11} className="text-muted-foreground/60 shrink-0" />
-                      {ZEPHYR_STANDARDS.BILLABLE_UTILIZATION_PCT}%
-                    </div>
-                    <p className="text-[10px] text-muted-foreground">Billable portion of paid hours</p>
-                  </div>
-                  {/* Annual Truck / Field Cost */}
-                  <div className="space-y-1">
-                    <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide">
-                      Annual Truck / Field Cost
-                    </p>
-                    <div className="flex items-center gap-1.5 bg-background border border-border rounded-md px-3 py-2 text-sm font-medium text-muted-foreground" data-testid="locked-truck-cost">
-                      <Lock size={11} className="text-muted-foreground/60 shrink-0" />
-                      ${ZEPHYR_STANDARDS.ANNUAL_TRUCK_FIELD_COST.toLocaleString()}
-                    </div>
-                    <p className="text-[10px] text-muted-foreground">Fuel, insurance, maintenance</p>
-                  </div>
-                  {/* Rounding Increment */}
-                  <div className="space-y-1">
-                    <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide">
-                      Rounding Increment
-                    </p>
-                    <div className="flex items-center gap-1.5 bg-background border border-border rounded-md px-3 py-2 text-sm font-medium text-muted-foreground" data-testid="locked-rounding-increment">
-                      <Lock size={11} className="text-muted-foreground/60 shrink-0" />
-                      ${ZEPHYR_STANDARDS.ROUNDING_INCREMENT}
-                    </div>
-                    <p className="text-[10px] text-muted-foreground">Rate rounded up to nearest $5</p>
-                  </div>
+                  <FormField
+                    control={form.control}
+                    name="annualPaidHours"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide">Annual Paid Hours</FormLabel>
+                        <FormControl>
+                          <Input type="number" step="1" min="1" data-testid="input-annual-paid-hours" {...field} />
+                        </FormControl>
+                        <FormDescription className="text-[10px]">Default: 40 hrs/wk × 52 wks</FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                  <FormField
+                    control={form.control}
+                    name="billableUtilizationPercent"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide">Billable Utilization (%)</FormLabel>
+                        <FormControl>
+                          <Input type="number" step="0.5" min="1" max="100" data-testid="input-billable-utilization" {...field} />
+                        </FormControl>
+                        <FormDescription className="text-[10px]">Billable portion of paid hours</FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                  <FormField
+                    control={form.control}
+                    name="annualTruckFieldCost"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide">Annual Truck / Field Cost ($)</FormLabel>
+                        <FormControl>
+                          <Input type="number" step="100" min="0" data-testid="input-truck-cost" {...field} />
+                        </FormControl>
+                        <FormDescription className="text-[10px]">Fuel, insurance, maintenance</FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                  <FormField
+                    control={form.control}
+                    name="laborRateRoundingIncrement"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide">Rounding Increment ($)</FormLabel>
+                        <FormControl>
+                          <Input type="number" step="1" min="0" data-testid="input-rounding-increment" {...field} />
+                        </FormControl>
+                        <FormDescription className="text-[10px]">Rounds recommended rate up</FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
                 </div>
               </div>
 
-              {/* Leadership Targets — fixed Zephyr standard constants, locked for all roles */}
+              {/* Financial Targets */}
               <div className="rounded-xl border border-border bg-muted/40 p-4 mb-4">
                 <div className="flex items-center gap-2 mb-3">
-                  <Lock size={14} className="text-muted-foreground" />
                   <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-                    Leadership Targets
+                    Financial Targets
                   </span>
                   <span className="ml-auto text-xs text-muted-foreground">
-                    Zephyr standard constants — not editable
+                    Workspace-configurable overhead and operating profit targets
                   </span>
                 </div>
 
-                {/* Always locked — these are Zephyr standard constants */}
                 <div className="grid grid-cols-2 gap-4">
-                  <div className="space-y-1">
-                    <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide">Target Overhead</p>
-                    <div className="flex items-center gap-1.5 bg-background border border-border rounded-md px-3 py-2 text-sm font-medium text-muted-foreground" data-testid="locked-target-overhead">
-                      <Lock size={11} className="text-muted-foreground/60 shrink-0" />
-                      {ZEPHYR_STANDARDS.TARGET_OVERHEAD_PCT}%
-                    </div>
-                    <p className="text-[10px] text-muted-foreground">% of revenue for company overhead</p>
-                  </div>
-                  <div className="space-y-1">
-                    <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide">Target Operating Profit</p>
-                    <div className="flex items-center gap-1.5 bg-background border border-border rounded-md px-3 py-2 text-sm font-medium text-muted-foreground" data-testid="locked-target-op-profit">
-                      <Lock size={11} className="text-muted-foreground/60 shrink-0" />
-                      {ZEPHYR_STANDARDS.TARGET_OPERATING_PROFIT_PCT}%
-                    </div>
-                    <p className="text-[10px] text-muted-foreground">Target operating profit after costs and overhead</p>
-                  </div>
+                  <FormField
+                    control={form.control}
+                    name="targetOverheadPercent"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide">Target Overhead (%)</FormLabel>
+                        <FormControl>
+                          <Input type="number" step="0.5" min="0" max="99" data-testid="input-target-overhead" {...field} />
+                        </FormControl>
+                        <FormDescription className="text-[10px]">% of revenue for company overhead</FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                  <FormField
+                    control={form.control}
+                    name="targetOperatingProfitPercent"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide">Target Operating Profit (%)</FormLabel>
+                        <FormControl>
+                          <Input type="number" step="0.5" min="0" max="99" data-testid="input-target-op-profit" {...field} />
+                        </FormControl>
+                        <FormDescription className="text-[10px]">Target operating profit after costs and overhead</FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
                 </div>
               </div>
 
@@ -630,13 +673,22 @@ export default function Settings() {
                   )}
                 />
                 
-                <div className="space-y-1">
-                  <label className="text-sm font-medium leading-none">Commission Burden</label>
-                  <div className="flex items-center gap-2 h-10 px-3 rounded-md border border-border bg-muted/50">
-                    <span className="text-sm font-mono font-semibold">{ZEPHYR_STANDARDS.LABOR_BURDEN_PCT}%</span>
-                    <span className="text-xs text-muted-foreground">— Zephyr standard (locked)</span>
-                  </div>
-                </div>
+                <FormField
+                  control={form.control}
+                  name="commissionBurdenPercent"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>Commission Burden</FormLabel>
+                      <FormControl>
+                        <div className="relative">
+                          <Input {...field} type="number" step="0.01" min="0" max="100" className="pr-8" data-testid="input-commission-burden-percent" />
+                          <span className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground">%</span>
+                        </div>
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
                 
                 <FormField
                   control={form.control}

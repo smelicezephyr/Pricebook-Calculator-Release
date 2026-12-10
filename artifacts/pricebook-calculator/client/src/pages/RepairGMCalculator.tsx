@@ -16,7 +16,7 @@ import { toPng } from "html-to-image";
 import { useToast } from "@/hooks/use-toast";
 import { useTenants } from "@/hooks/use-tenants";
 import type { Settings } from "@shared/schema";
-import { ZEPHYR_STANDARDS } from "@shared/schema";
+import { PRICING_DEFAULTS } from "@shared/schema";
 import { calculateRepairPrice } from "@shared/pricing";
 
 function safeNum(raw: string | null | undefined, fallback: number): number {
@@ -27,13 +27,13 @@ function safeNum(raw: string | null | undefined, fallback: number): number {
 function computeRecommendedLaborRate(s: Settings): number {
   const highestTechRate = safeNum(s.highestTechRate, 0);
   if (highestTechRate <= 0) return 0;
-  const annualPaidHours = ZEPHYR_STANDARDS.ANNUAL_PAID_HOURS;
-  const billableUtil = ZEPHYR_STANDARDS.BILLABLE_UTILIZATION_PCT / 100;
-  const annualTruckCost = ZEPHYR_STANDARDS.ANNUAL_TRUCK_FIELD_COST;
-  const roundingIncrement = ZEPHYR_STANDARDS.ROUNDING_INCREMENT;
-  const overheadPct = safeNum(s.targetOverheadPercent, 35) / 100;
-  const opProfitPct = safeNum(s.targetOperatingProfitPercent, 14) / 100;
-  const burdenPct = safeNum(s.laborBurdenPercent, 20) / 100;
+  const annualPaidHours = safeNum(s.annualPaidHours, PRICING_DEFAULTS.ANNUAL_PAID_HOURS);
+  const billableUtil = safeNum(s.billableUtilizationPercent, PRICING_DEFAULTS.BILLABLE_UTILIZATION_PCT) / 100;
+  const annualTruckCost = safeNum(s.annualTruckFieldCost, PRICING_DEFAULTS.ANNUAL_TRUCK_FIELD_COST);
+  const roundingIncrement = safeNum(s.laborRateRoundingIncrement, PRICING_DEFAULTS.ROUNDING_INCREMENT);
+  const overheadPct = safeNum(s.targetOverheadPercent, PRICING_DEFAULTS.TARGET_OVERHEAD_PCT) / 100;
+  const opProfitPct = safeNum(s.targetOperatingProfitPercent, PRICING_DEFAULTS.TARGET_OPERATING_PROFIT_PCT) / 100;
+  const burdenPct = safeNum(s.laborBurdenPercent, PRICING_DEFAULTS.LABOR_BURDEN_PCT) / 100;
 
   const annualBillableHours = annualPaidHours * billableUtil;
   const burdenedHourlyWage = highestTechRate * (1 + burdenPct);
@@ -129,7 +129,8 @@ export default function RepairGMCalculator() {
   const highestTechRateVal = parseFloat(highestTechRate) || 0;
   const hoursVal = parseFloat(laborHours) || 0;
   const numTechsVal = Math.max(1, parseFloat(numTechs) || 1);
-  const burdenRate = ZEPHYR_STANDARDS.LABOR_BURDEN_PCT / 100;
+  const workspaceBurdenPct = safeNum(settings?.laborBurdenPercent, PRICING_DEFAULTS.LABOR_BURDEN_PCT);
+  const burdenRate = workspaceBurdenPct / 100;
   const taxRate = (parseFloat(salesTaxPercent) || 0) / 100;
   const commissionRate = (parseFloat(commissionPercent) || 0) / 100;
   const financingRate = (parseFloat(financingFeePercent) || 0) / 100;
@@ -141,7 +142,7 @@ export default function RepairGMCalculator() {
     estimatedLabor: 0,
     directLaborCost: 0,
     laborRate: 0,
-    solvedMarkupPct: 0,
+    solvedMarkupPct: null as number | null,
     breakdown: {
       materials: 0,
       equipment: 0,
@@ -168,7 +169,7 @@ export default function RepairGMCalculator() {
       laborHourlyRate: laborRateVal,
       highestTechRate: highestTechRateVal > 0 ? highestTechRateVal : undefined,
       numTechs: numTechsVal,
-      laborBurdenPercent: ZEPHYR_STANDARDS.LABOR_BURDEN_PCT,
+      laborBurdenPercent: workspaceBurdenPct,
       commissionPercent: parseFloat(commissionPercent) || 0,
       financingFeePercent: parseFloat(financingFeePercent) || 0,
       afterHours,
@@ -611,7 +612,7 @@ export default function RepairGMCalculator() {
                       hours: hoursVal,
                       numTechs: numTechsVal,
                       hourlyRate: (highestTechRateVal > 0 ? highestTechRateVal : laborRateVal) * (afterHours ? 1.5 : 1),
-                      burdenPercent: ZEPHYR_STANDARDS.LABOR_BURDEN_PCT,
+                      burdenPercent: workspaceBurdenPct,
                     }
                   : undefined
               }

@@ -517,10 +517,11 @@ class PushQueue extends EventEmitter {
       // 3. FIFO within the same fairness tier
       const { rows: candidates } = await client.query(
         `WITH active_jobs AS (
-           SELECT tenant_id, workspace_id
-           FROM push_history
-           WHERE status = 'in_progress'
-             AND (lease_expires_at IS NULL OR lease_expires_at > $1)
+           SELECT ph.tenant_id, ph.workspace_id, t.tenant_id AS external_tenant_id
+           FROM push_history ph
+           LEFT JOIN tenants t ON t.id = ph.tenant_id
+           WHERE ph.status = 'in_progress'
+             AND (ph.lease_expires_at IS NULL OR ph.lease_expires_at > $1)
          ),
          ws_active_counts AS (
            SELECT workspace_id, COUNT(*)::int AS active_cnt
@@ -535,12 +536,15 @@ class PushQueue extends EventEmitter {
          )
          SELECT ph.id, ph.workspace_id, ph.tenant_id
          FROM push_history ph
+         LEFT JOIN tenants pt ON pt.id = ph.tenant_id
          LEFT JOIN ws_active_counts wac ON wac.workspace_id IS NOT DISTINCT FROM ph.workspace_id
          LEFT JOIN ws_last_started wls ON wls.workspace_id IS NOT DISTINCT FROM ph.workspace_id
          WHERE ph.status = 'pending'
            AND ph.cancel_requested_at IS NULL
            AND NOT EXISTS (
-             SELECT 1 FROM active_jobs aj WHERE aj.tenant_id = ph.tenant_id
+             SELECT 1 FROM active_jobs aj
+             WHERE aj.tenant_id = ph.tenant_id
+                OR (aj.external_tenant_id IS NOT NULL AND pt.tenant_id IS NOT NULL AND aj.external_tenant_id = pt.tenant_id)
            )
          ORDER BY
            COALESCE(wac.active_cnt, 0) ASC,
@@ -604,6 +608,15 @@ class PushQueue extends EventEmitter {
       [historyId, workerId, now, leaseExpiresAt],
     );
     return (rowCount ?? 0) > 0;
+  }
+
+  async verifyLeaseOwnership(historyId: number, workerId: string): Promise<boolean> {
+    const { rows } = await pool.query(
+      `SELECT worker_id, status FROM push_history WHERE id = $1`,
+      [historyId],
+    );
+    const row = rows[0];
+    return Boolean(row && row.status === "in_progress" && row.worker_id === workerId);
   }
 
   async markExternalWritesStarted(historyId: number): Promise<void> {

@@ -1261,11 +1261,20 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
   const startedMs = historyItem.startedAt ? new Date(historyItem.startedAt).getTime() : Date.now();
   const queueWaitDurationMs = Math.max(0, startedMs - createdMs);
 
+  let leaseLost = false;
   const heartbeatIntervalMs = Math.max(5_000, Math.floor(DEFAULT_LEASE_DURATION_MS / 4));
   const heartbeatTimer = setInterval(() => {
-    void pushQueue.renewLease(historyId, job.workerId, DEFAULT_LEASE_DURATION_MS).catch((err) => {
-      console.error(`[PushQueue] Lease heartbeat failed for history ${historyId}:`, err);
-    });
+    void pushQueue
+      .renewLease(historyId, job.workerId, DEFAULT_LEASE_DURATION_MS)
+      .then((renewed) => {
+        if (!renewed) {
+          leaseLost = true;
+          console.warn(`[PushQueue] Lease lost for history ${historyId} (worker ${job.workerId}); halting writes.`);
+        }
+      })
+      .catch((err) => {
+        console.error(`[PushQueue] Lease heartbeat failed for history ${historyId}:`, err);
+      });
   }, heartbeatIntervalMs);
   if (typeof heartbeatTimer.unref === "function") {
     heartbeatTimer.unref();
@@ -1276,9 +1285,14 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
 
   const hooks: PushExecutionHooks = {
     queueWaitDurationMs,
-    checkCancelled: () => pushQueue.isCancellationRequestedInDb(historyId),
+    checkCancelled: async () => leaseLost || (await pushQueue.isCancellationRequestedInDb(historyId)),
     onExternalWritesStart: () => pushQueue.markExternalWritesStarted(historyId),
     onBatchPersist: async (snapshot) => {
+      const stillOwned = await pushQueue.renewLease(historyId, job.workerId, DEFAULT_LEASE_DURATION_MS);
+      if (!stillOwned) {
+        leaseLost = true;
+        return;
+      }
       await storage.updatePushHistory(historyId, {
         processedCount: snapshot.processedCount,
         updatedCount: snapshot.updatedCount,
@@ -1372,6 +1386,12 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
         );
 
     pendingPushExtras.delete(historyId);
+
+    // Lease ownership fence: if another worker reclaimed or recovery failed this job, do not overwrite DB state
+    if (leaseLost || !(await pushQueue.verifyLeaseOwnership(historyId, job.workerId))) {
+      console.warn(`[PushQueue] Skipping final status write for history ${historyId}; worker ${job.workerId} no longer owns lease.`);
+      return;
+    }
 
     const finalStatus: "completed" | "cancelled" = results.cancelled ? "cancelled" : "completed";
 

@@ -16,7 +16,7 @@ import { RefreshCw, Loader2, DollarSign, TrendingUp, Save, Moon } from "lucide-r
 import { toPng } from "html-to-image";
 import { useToast } from "@/hooks/use-toast";
 import type { Settings } from "@shared/schema";
-import { ZEPHYR_STANDARDS } from "@shared/schema";
+import { PRICING_DEFAULTS } from "@shared/schema";
 import { calculateRepairPrice } from "@shared/pricing";
 
 function safeNum(raw: string | null | undefined, fallback: number): number {
@@ -27,13 +27,13 @@ function safeNum(raw: string | null | undefined, fallback: number): number {
 function computeRecommendedLaborRate(s: Settings): number {
   const highestTechRate = safeNum(s.highestTechRate, 0);
   if (highestTechRate <= 0) return 0;
-  const annualPaidHours = ZEPHYR_STANDARDS.ANNUAL_PAID_HOURS;
-  const billableUtil = ZEPHYR_STANDARDS.BILLABLE_UTILIZATION_PCT / 100;
-  const annualTruckCost = ZEPHYR_STANDARDS.ANNUAL_TRUCK_FIELD_COST;
-  const roundingIncrement = ZEPHYR_STANDARDS.ROUNDING_INCREMENT;
-  const overheadPct = safeNum(s.targetOverheadPercent, 35) / 100;
-  const opProfitPct = safeNum(s.targetOperatingProfitPercent, 14) / 100;
-  const burdenPct = safeNum(s.laborBurdenPercent, 20) / 100;
+  const annualPaidHours = safeNum(s.annualPaidHours, PRICING_DEFAULTS.ANNUAL_PAID_HOURS);
+  const billableUtil = safeNum(s.billableUtilizationPercent, PRICING_DEFAULTS.BILLABLE_UTILIZATION_PCT) / 100;
+  const annualTruckCost = safeNum(s.annualTruckFieldCost, PRICING_DEFAULTS.ANNUAL_TRUCK_FIELD_COST);
+  const roundingIncrement = safeNum(s.laborRateRoundingIncrement, PRICING_DEFAULTS.ROUNDING_INCREMENT);
+  const overheadPct = safeNum(s.targetOverheadPercent, PRICING_DEFAULTS.TARGET_OVERHEAD_PCT) / 100;
+  const opProfitPct = safeNum(s.targetOperatingProfitPercent, PRICING_DEFAULTS.TARGET_OPERATING_PROFIT_PCT) / 100;
+  const burdenPct = safeNum(s.laborBurdenPercent, PRICING_DEFAULTS.LABOR_BURDEN_PCT) / 100;
 
   const annualBillableHours = annualPaidHours * billableUtil;
   const burdenedHourlyWage = highestTechRate * (1 + burdenPct);
@@ -90,6 +90,8 @@ export default function RepairCalculator() {
     }
   }, [settings]);
 
+  const workspaceBurdenPct = safeNum(settings?.laborBurdenPercent, PRICING_DEFAULTS.LABOR_BURDEN_PCT);
+
   useEffect(() => {
     setRepairState({
       partsCost,
@@ -97,14 +99,14 @@ export default function RepairCalculator() {
       laborRate,
       laborHours,
       numTechs,
-      burdenPercent: String(ZEPHYR_STANDARDS.LABOR_BURDEN_PCT),
+      burdenPercent: String(workspaceBurdenPct),
       salesTaxPercent,
       commissionPercent,
       financingFeePercent,
       highestTechRate,
       laborMode,
     });
-  }, [partsCost, materialMarkup, laborRate, laborHours, numTechs, salesTaxPercent, commissionPercent, financingFeePercent, highestTechRate, laborMode, setRepairState]);
+  }, [partsCost, materialMarkup, laborRate, laborHours, numTechs, workspaceBurdenPct, salesTaxPercent, commissionPercent, financingFeePercent, highestTechRate, laborMode, setRepairState]);
 
   const selectedTenant = tenantList.find(t => t.id === selectedTenantId);
   const afterHoursPricingMultiplier = (selectedTenant as any)?.afterHoursMultiplier ?? 1.5;
@@ -125,7 +127,7 @@ export default function RepairCalculator() {
     laborHourlyRate: baseLaborRateVal,
     highestTechRate: highestTechRateVal > 0 ? highestTechRateVal : undefined,
     numTechs: numTechsVal,
-    laborBurdenPercent: ZEPHYR_STANDARDS.LABOR_BURDEN_PCT,
+    laborBurdenPercent: workspaceBurdenPct,
     commissionPercent: parseFloat(commissionPercent) || 0,
     financingFeePercent: parseFloat(financingFeePercent) || 0,
     afterHours,
@@ -146,7 +148,7 @@ export default function RepairCalculator() {
   const burdenedCommission = repairRes.burdenedCommission;
   const subtotal4 = repairRes.subtotal4;
   const financingFee = repairRes.financingFee;
-  const burdenRate = ZEPHYR_STANDARDS.LABOR_BURDEN_PCT / 100;
+  const burdenRate = workspaceBurdenPct / 100;
   const totalBeforeRounding = afterHours && afterHoursPricingMultiplier > 0
     ? repairRes.price / afterHoursPricingMultiplier
     : repairRes.price;
@@ -642,7 +644,7 @@ export default function RepairCalculator() {
                         <div className="ml-5 space-y-0.5 pt-1 border-l-2 border-emerald-100/50 dark:border-emerald-900/30 pl-3">
                           {[
                             { label: numTechsVal > 1 ? `Labor (${numTechsVal} techs × ${laborHoursVal} hrs × ${formatCurrency(displayTechRate)}/hr)` : `Labor (${laborHoursVal} hrs × ${formatCurrency(displayTechRate)}/hr)`, value: directTechCost },
-                            { label: `Labor Burden (${ZEPHYR_STANDARDS.LABOR_BURDEN_PCT}%)`, value: techBurden },
+                            { label: `Labor Burden (${workspaceBurdenPct}%)`, value: techBurden },
                           ].map((sub) => (
                             <div key={sub.label} className="flex justify-between items-center py-0.5">
                               <span className="text-xs text-muted-foreground">{sub.label}</span>
@@ -678,7 +680,7 @@ export default function RepairCalculator() {
                   <div className="ml-5 space-y-0.5 pt-1 border-l-2 border-amber-100/50 dark:border-amber-900/30 pl-3">
                     {[
                       { label: `Commission (${commissionPercent}%)`, value: directCommission },
-                      { label: `Commission Burden (${ZEPHYR_STANDARDS.LABOR_BURDEN_PCT}%)`, value: commissionBurden },
+                      { label: `Commission Burden (${workspaceBurdenPct}%)`, value: commissionBurden },
                     ].map((sub) => (
                       <div key={sub.label} className="flex justify-between items-center py-0.5">
                         <span className="text-xs text-muted-foreground">{sub.label}</span>

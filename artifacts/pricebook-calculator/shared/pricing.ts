@@ -103,7 +103,7 @@ export interface RepairPricingResult {
   cogs: number;
   grossMarginAmount: number;
   grossMarginPercent: number;
-  impliedMarkupPercent: number;
+  impliedMarkupPercent: number | null;
   denominator: number;
 }
 
@@ -424,7 +424,7 @@ export function calculateRepairPrice(input: RepairPricingInput): RepairPricingRe
   let price = 0;
   let denominator = 1;
   let techLaborBurdened = 0;
-  let impliedMarkupPercent = 0;
+  let impliedMarkupPercent: number | null = null;
 
   if (input.calculationMode === "gm") {
     const g = (input.targetGmPercent ?? 0) / 100;
@@ -437,12 +437,11 @@ export function calculateRepairPrice(input: RepairPricingInput): RepairPricingRe
       laborBurden = directLaborCost * burdenRate;
       burdenedLaborCost = directLaborCost + laborBurden;
       price = denominator > 0 ? (subtotal1 + techLaborBurdened) / denominator : 0;
-      if (subtotal1 > 0 && denominator > 0) {
-        const impliedMarkedUpParts = price * denominator - techLaborBurdened;
-        impliedMarkupPercent = (impliedMarkedUpParts / subtotal1 - 1) * 100;
-      }
+      // Margin-solved repair pricing does not define a separate material markup percentage.
+      impliedMarkupPercent = null;
     } else {
       price = denominator > 0 ? subtotal1 / denominator : 0;
+      impliedMarkupPercent = null;
     }
 
     directCommission = price * commissionRate;

@@ -4,7 +4,7 @@ import { useTenants, useServiceTitan } from "@/hooks/use-tenants";
 import { useSettings } from "@/hooks/use-settings";
 import { useAuth } from "@/contexts/AuthContext";
 import type { Location, Settings } from "@shared/schema";
-import { ZEPHYR_STANDARDS } from "@shared/schema";
+import { PRICING_DEFAULTS } from "@shared/schema";
 import {
   calculateSystemPrice,
   calculateRepairPrice,
@@ -41,13 +41,13 @@ function safeNum(raw: string | null | undefined, fallback: number): number {
 function computeRecommendedLaborRate(s: Settings): number {
   const highestTechRate = safeNum(s.highestTechRate, 0);
   if (highestTechRate <= 0) return safeNum(s.laborHourlyRate, 0);
-  const annualPaidHours = ZEPHYR_STANDARDS.ANNUAL_PAID_HOURS;
-  const billableUtil = ZEPHYR_STANDARDS.BILLABLE_UTILIZATION_PCT / 100;
-  const annualTruckCost = ZEPHYR_STANDARDS.ANNUAL_TRUCK_FIELD_COST;
-  const roundingIncrement = ZEPHYR_STANDARDS.ROUNDING_INCREMENT;
-  const overheadPct = safeNum(s.targetOverheadPercent, 35) / 100;
-  const opProfitPct = safeNum(s.targetOperatingProfitPercent, 14) / 100;
-  const burdenPct = safeNum(s.laborBurdenPercent, 20) / 100;
+  const annualPaidHours = safeNum(s.annualPaidHours, PRICING_DEFAULTS.ANNUAL_PAID_HOURS);
+  const billableUtil = safeNum(s.billableUtilizationPercent, PRICING_DEFAULTS.BILLABLE_UTILIZATION_PCT) / 100;
+  const annualTruckCost = safeNum(s.annualTruckFieldCost, PRICING_DEFAULTS.ANNUAL_TRUCK_FIELD_COST);
+  const roundingIncrement = safeNum(s.laborRateRoundingIncrement, PRICING_DEFAULTS.ROUNDING_INCREMENT);
+  const overheadPct = safeNum(s.targetOverheadPercent, PRICING_DEFAULTS.TARGET_OVERHEAD_PCT) / 100;
+  const opProfitPct = safeNum(s.targetOperatingProfitPercent, PRICING_DEFAULTS.TARGET_OPERATING_PROFIT_PCT) / 100;
+  const burdenPct = safeNum(s.laborBurdenPercent, PRICING_DEFAULTS.LABOR_BURDEN_PCT) / 100;
   const annualBillableHours = annualPaidHours * billableUtil;
   const burdenedHourlyWage = highestTechRate * (1 + burdenPct);
   const laborCostPerBillableHour = burdenedHourlyWage / billableUtil;
@@ -469,7 +469,7 @@ export default function PushToServiceTitan() {
       laborHours: parseFloat(repairLaborHours) || 0,
       laborHourlyRate: parseFloat(repairLaborRate) || 0,
       highestTechRate: parseFloat(repairHighestTechRate) > 0 ? parseFloat(repairHighestTechRate) : undefined,
-      laborBurdenPercent: ZEPHYR_STANDARDS.LABOR_BURDEN_PCT,
+      laborBurdenPercent: safeNum(settings?.laborBurdenPercent, PRICING_DEFAULTS.LABOR_BURDEN_PCT),
       commissionPercent: parseFloat(repairCommissionPercent) || 0,
       financingFeePercent: parseFloat(repairFinancingFeePercent) || 0,
       roundUp,
@@ -945,7 +945,7 @@ export default function PushToServiceTitan() {
           laborHourlyRate: repairLaborRate,
           laborHours: repairLaborHours,
           laborPercent,
-          laborBurdenPercent: String(ZEPHYR_STANDARDS.LABOR_BURDEN_PCT),
+          laborBurdenPercent: String(safeNum(settings?.laborBurdenPercent, PRICING_DEFAULTS.LABOR_BURDEN_PCT)),
           commissionPercent: repairCommissionPercent,
           commissionBurdenPercent,
           financingFeePercent: repairFinancingFeePercent,
@@ -3379,8 +3379,8 @@ export default function PushToServiceTitan() {
                         <div className="space-y-2">
                           <Label>Burden %</Label>
                           <div className="flex items-center gap-2 h-10 px-3 rounded-md border border-border bg-muted/50">
-                            <span className="text-sm font-mono font-semibold">{ZEPHYR_STANDARDS.LABOR_BURDEN_PCT}%</span>
-                            <span className="text-xs text-muted-foreground">locked</span>
+                            <span className="text-sm font-mono font-semibold">{safeNum(settings?.laborBurdenPercent, PRICING_DEFAULTS.LABOR_BURDEN_PCT)}%</span>
+                            <span className="text-xs text-muted-foreground">workspace setting</span>
                           </div>
                         </div>
                         <div className="space-y-2">

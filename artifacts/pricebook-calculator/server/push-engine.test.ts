@@ -1149,3 +1149,148 @@ test("24. Strict calculation mode validation, impossible margins, tech rate cach
     mock.restore();
   }
 });
+
+test("25. Financial edge-case verification: System GM additional COGS/rebates/discounts, Repair production pay, Repair GM null markup", () => {
+  // 1) System GM with nonzero otherCogs ($500), M&E $1,000, Target GM 50%, all other expenses $0
+  // Existing AutoMECalculator.tsx policy: otherCogs are pass-through costs added after the margin solve:
+  // base = $1,000 / (1 - 0.50) = $2,000; price = $2,000 + $500 = $2,500; COGS = $1,000 + $500 = $1,500; achieved GM = 40.00%
+  const sysGmOtherCogs = calculateSystemPrice({
+    calculationMode: "gm", materialsCost: 1000, equipmentCost: 0, targetGmPercent: 50,
+    salesTaxPercent: 0, laborMode: "percent", laborHours: 0, laborHourlyRate: 0,
+    laborPercent: 0, laborBurdenPercent: 0, commissionPercent: 0, commissionBurdenPercent: 0,
+    financingFeePercent: 0, otherCogs: 500, rebates: 0, roundUp: false,
+  });
+  assert.equal(sysGmOtherCogs.roundedPrice, 2500);
+  assert.equal(Number(sysGmOtherCogs.grossMarginPercent.toFixed(2)), 40.00);
+
+  // 2) System GM with nonzero rebates ($300 OEM + $200 utility = $500):
+  // price = ($1,000 - $500 * 0.5) / 0.5 = $1,500; effectiveRevenue = $1,500 + $500 = $2,000; COGS = $1,000; achieved GM = 50.00%
+  const sysGmRebates = calculateSystemPrice({
+    calculationMode: "gm", materialsCost: 1000, equipmentCost: 0, targetGmPercent: 50,
+    salesTaxPercent: 0, laborMode: "percent", laborHours: 0, laborHourlyRate: 0,
+    laborPercent: 0, laborBurdenPercent: 0, commissionPercent: 0, commissionBurdenPercent: 0,
+    financingFeePercent: 0, otherCogs: 0, rebates: 500, roundUp: false,
+  });
+  assert.equal(sysGmRebates.roundedPrice, 1500);
+  assert.equal(Number(sysGmRebates.grossMarginPercent.toFixed(2)), 50.00);
+
+  // 3) System M&E with nonzero percent discount (10%):
+  // basePrice = $1,000 / 0.25 = $4,000; 10% discount = $400 -> $3,600
+  const sysMeDiscount = calculateSystemPrice({
+    calculationMode: "me", materialsCost: 1000, equipmentCost: 0, targetMePercent: 25,
+    salesTaxPercent: 0, laborMode: "percent", laborHours: 0, laborHourlyRate: 0,
+    laborPercent: 0, laborBurdenPercent: 0, commissionPercent: 0, commissionBurdenPercent: 0,
+    financingFeePercent: 0, discount: 10, discountMode: "percent", roundUp: false,
+  });
+  assert.equal(sysMeDiscount.roundedPrice, 3600);
+
+  // 4) Repair production pay (percent labor mode): technician compensation is via commission (10% * 1.20 burden = 12% of price),
+  // hourly labor = $0 (neither omitted nor double-counted).
+  // Repair Markup: parts=$550, tax=6.35% -> sub1=$584.925, markup=200% -> sub2=$1,754.775, denom=1-0.12-0.04=0.84 -> $2,089.02
+  // COGS = $584.925 + ($2,089.02 * 0.12 = $250.6824) = $835.6074 -> GM = ($2,089.02 - $835.6074) / $2,089.02 = 60.00%
+  const repProdMarkup = calculateRepairPrice({
+    calculationMode: "markup", partsCost: 550, materialMarkupPercent: 200, salesTaxPercent: 6.35,
+    laborMode: "percent", laborHours: 4, laborHourlyRate: 175, highestTechRate: 50,
+    laborBurdenPercent: 20, commissionPercent: 10, financingFeePercent: 4, roundUp: false,
+  });
+  assert.equal(repProdMarkup.roundedPrice, 2089.02);
+  assert.equal(repProdMarkup.directLaborCost, 0);
+  assert.equal(repProdMarkup.techLaborBurdened, 0);
+  assert.equal(Number(repProdMarkup.grossMarginPercent.toFixed(2)), 60.00);
+
+  // Repair GM production pay: parts=$550, tax=6.35% -> sub1=$584.925, Target GM 72%, comm 10% * 1.20 = 12% -> denom=0.16
+  // price = $584.925 / 0.16 = $3,655.78125 -> $3,655.78; COGS = $584.925 + $438.6936 = $1,023.6186 -> GM = 72.00%
+  const repProdGm = calculateRepairPrice({
+    calculationMode: "gm", partsCost: 550, targetGmPercent: 72, salesTaxPercent: 6.35,
+    laborMode: "percent", laborHours: 4, laborHourlyRate: 175, highestTechRate: 50,
+    laborBurdenPercent: 20, commissionPercent: 10, financingFeePercent: 4, roundUp: false,
+  });
+  assert.equal(repProdGm.roundedPrice, 3655.78);
+  assert.equal(Number(repProdGm.grossMarginPercent.toFixed(2)), 72.00);
+  assert.equal(repProdGm.impliedMarkupPercent, null, "Repair GM must return null (Not Applicable) for impliedMarkupPercent");
+});
+
+test("26. Real PostgreSQL multi-session concurrency, cross-workspace external tenant locking, lease fencing & idempotent migration", async () => {
+  const tag = `pg-fence-${randomUUID().slice(0, 8)}`;
+  const client = await pool.connect();
+  const createdUserIds: number[] = [];
+  const createdWsIds: number[] = [];
+  const createdTenantIds: number[] = [];
+  const createdHistoryIds: number[] = [];
+
+  try {
+    // Verify idempotent SQL migration executes cleanly twice without altering existing rows
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const migrationSql = fs.readFileSync(
+      path.resolve(import.meta.dirname, "../migrations/0001_phase1_durable_push_queue.sql"),
+      "utf8",
+    );
+    await client.query(migrationSql);
+    await client.query(migrationSql);
+
+    const { rows: [u1] } = await client.query(`INSERT INTO users (name, email, role) VALUES ($1, $2, 'admin') RETURNING id`, [`${tag}-u1`, `${tag}-u1@example.invalid`]);
+    const { rows: [u2] } = await client.query(`INSERT INTO users (name, email, role) VALUES ($1, $2, 'admin') RETURNING id`, [`${tag}-u2`, `${tag}-u2@example.invalid`]);
+    createdUserIds.push(u1.id, u2.id);
+
+    const { rows: [wsA] } = await client.query(`INSERT INTO workspaces (owner_user_id, name) VALUES ($1, $2) RETURNING id`, [u1.id, `${tag}-wsA`]);
+    const { rows: [wsB] } = await client.query(`INSERT INTO workspaces (owner_user_id, name) VALUES ($1, $2) RETURNING id`, [u2.id, `${tag}-wsB`]);
+    createdWsIds.push(wsA.id, wsB.id);
+
+    // Same external ServiceTitan tenant_id ('EXT-99999') configured in TWO different workspaces!
+    const sharedExternalId = `EXT-${tag}`;
+    const { rows: [tA] } = await client.query(
+      `INSERT INTO tenants (workspace_id, name, tenant_id, client_id, client_secret, app_key) VALUES ($1, $2, $3, 'c', 's', 'a') RETURNING id`,
+      [wsA.id, `${tag}-tA`, sharedExternalId],
+    );
+    const { rows: [tB] } = await client.query(
+      `INSERT INTO tenants (workspace_id, name, tenant_id, client_id, client_secret, app_key) VALUES ($1, $2, $3, 'c', 's', 'a') RETURNING id`,
+      [wsB.id, `${tag}-tB`, sharedExternalId],
+    );
+    createdTenantIds.push(tA.id, tB.id);
+
+    const insertPending = async (wsId: number, tenantDbId: number) => {
+      const { rows: [row] } = await client.query(
+        `INSERT INTO push_history (
+          workspace_id, tenant_id, status, category_ids, target_me_percent, sales_tax_percent,
+          labor_mode, labor_hourly_rate, labor_percent, labor_burden_percent,
+          commission_percent, commission_burden_percent, financing_fee_percent, round_up, skip_zero_equipment, job_params
+        ) VALUES ($1, $2, 'pending', '[101]', '30', '6.35', 'percent', '125', '7', '20', '10', '20', '6', true, false, $3) RETURNING id`,
+        [wsId, tenantDbId, JSON.stringify({ calculationMode: "gm", targetGmPercent: 52, formulaVersion: PRICING_FORMULA_VERSION })],
+      );
+      createdHistoryIds.push(row.id);
+      return row.id as number;
+    };
+
+    const jobA = await insertPending(wsA.id, tA.id);
+    const jobB = await insertPending(wsB.id, tB.id);
+
+    // Two concurrent independent DB sessions racing to claim jobs for the same external ServiceTitan tenant
+    const [claim1, claim2] = await Promise.all([
+      pushQueue.claimNextJob("worker-session-1", { maxConcurrent: 5 }),
+      pushQueue.claimNextJob("worker-session-2", { maxConcurrent: 5 }),
+    ]);
+
+    const claimed = [claim1, claim2].filter(Boolean);
+    assert.equal(claimed.length, 1, "Only ONE worker may claim a job for the same external ServiceTitan tenant across workspaces");
+    const winner = claimed[0]!;
+    assert.ok(winner.id === jobA || winner.id === jobB);
+
+    // Lease ownership fencing: expire winner's lease and recover; expired worker must fail ownership & renewal checks
+    assert.equal(await pushQueue.verifyLeaseOwnership(winner.id, winner.workerId), true);
+    await client.query(`UPDATE push_history SET lease_expires_at = now() - interval '2 minutes' WHERE id = $1`, [winner.id]);
+    await pushQueue.recoverExpiredLeases();
+
+    assert.equal(await pushQueue.verifyLeaseOwnership(winner.id, winner.workerId), false, "Expired worker must fail lease ownership check");
+    assert.equal(await pushQueue.renewLease(winner.id, winner.workerId), false, "Expired worker must not be able to renew lost lease");
+
+    // Clean up pending jobs so they don't linger
+    await client.query(`UPDATE push_history SET status = 'cancelled', completed_at = now() WHERE id = ANY($1::int[])`, [createdHistoryIds]);
+  } finally {
+    if (createdHistoryIds.length) await client.query(`DELETE FROM push_history WHERE id = ANY($1::int[])`, [createdHistoryIds]).catch(() => {});
+    if (createdTenantIds.length) await client.query(`DELETE FROM tenants WHERE id = ANY($1::int[])`, [createdTenantIds]).catch(() => {});
+    if (createdWsIds.length) await client.query(`DELETE FROM workspaces WHERE id = ANY($1::int[])`, [createdWsIds]).catch(() => {});
+    if (createdUserIds.length) await client.query(`DELETE FROM users WHERE id = ANY($1::int[])`, [createdUserIds]).catch(() => {});
+    client.release();
+  }
+});

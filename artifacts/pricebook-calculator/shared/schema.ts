@@ -241,11 +241,9 @@ export const settings = pgTable("settings", {
   // Margin Health Settings
   grossMarginMinPercent: numeric("gross_margin_min_percent").notNull().default("52.00"),
   
-  // ServiceTitan Section Password (kept for legacy, no longer used for auth)
-  serviceTitanPassword: text("servicetitan_password").notNull().default("ZephyrHome160"),
-  
-  // Admin Section PIN (kept for legacy, no longer used for auth)
-  adminPin: text("admin_pin").notNull().default("7437"),
+  // Legacy unused columns retained only for backwards database compatibility
+  serviceTitanPassword: text("servicetitan_password").notNull().default(""),
+  adminPin: text("admin_pin").notNull().default(""),
 
   // Labor Rate Standards (cost-buildup formula inputs)
   annualPaidHours: numeric("annual_paid_hours").notNull().default("2080"),
@@ -360,16 +358,16 @@ export const insertLocationSchema = createInsertSchema(locations).omit({
   createdAt: true,
 });
 
-// Zephyr operating standards — hard-coded constants used in every labor-rate calculation.
-// These are NOT editable by users; all values including overhead and profit targets are fixed.
-export const ZEPHYR_STANDARDS = {
+// Neutral initial defaults for commercial workspace pricing and labor-rate settings.
+// These are starting defaults only (not universal industry standards); workspaces can configure their own values in Settings.
+export const PRICING_DEFAULTS = {
   ANNUAL_PAID_HOURS: 2080,
-  BILLABLE_UTILIZATION_PCT: 65,   // percentage (65 = 65%)
-  ANNUAL_TRUCK_FIELD_COST: 20000,
-  ROUNDING_INCREMENT: 5,
-  TARGET_OVERHEAD_PCT: 35,        // percentage (35 = 35%)
-  TARGET_OPERATING_PROFIT_PCT: 14, // percentage (14 = 14%)
-  LABOR_BURDEN_PCT: 20,           // percentage (20 = 20%)
+  BILLABLE_UTILIZATION_PCT: 65,    // initial default percentage (65 = 65%)
+  ANNUAL_TRUCK_FIELD_COST: 20000,  // initial default annual vehicle/field cost
+  ROUNDING_INCREMENT: 5,           // initial default dollar rounding increment
+  TARGET_OVERHEAD_PCT: 35,         // initial default percentage (35 = 35%)
+  TARGET_OPERATING_PROFIT_PCT: 14, // initial default percentage (14 = 14%)
+  LABOR_BURDEN_PCT: 20,            // initial default percentage (20 = 20%)
 } as const;
 
 export const insertSettingsSchema = createInsertSchema(settings).omit({

@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { ZEPHYR_STANDARDS } from "@shared/schema";
+import { PRICING_DEFAULTS } from "@shared/schema";
 import { useSettings } from "@/hooks/use-settings";
 import { useCalculatorState } from "@/contexts/CalculatorContext";
 import { InputMoney } from "@/components/InputMoney";
@@ -166,7 +166,11 @@ export default function ReverseCalculator() {
   const repairMarkupRate = (parseFloat(repairMaterialMarkup) || 200) / 100;
   const repairHighestTechRateVal = parseFloat(repairHighestTechRate) || 0;
   const repairLaborHoursVal = parseFloat(repairLaborHours) || 0;
-  const repairBurdenRate = ZEPHYR_STANDARDS.LABOR_BURDEN_PCT / 100;
+  const workspaceBurdenPct = (() => {
+    const parsed = parseFloat(settings?.laborBurdenPercent ?? "");
+    return Number.isFinite(parsed) ? parsed : PRICING_DEFAULTS.LABOR_BURDEN_PCT;
+  })();
+  const repairBurdenRate = workspaceBurdenPct / 100;
   const repairTaxRate = (parseFloat(repairSalesTaxPercent) || 0) / 100;
   const repairCommissionRate = (parseFloat(repairCommissionPercent) || 0) / 100;
   const repairFinancingRate = (parseFloat(repairFinancingFeePercent) || 0) / 100;
@@ -962,7 +966,7 @@ export default function ReverseCalculator() {
                             <div className="ml-5 space-y-0.5 pt-1 border-l-2 border-emerald-100/50 dark:border-emerald-900/30 pl-3">
                               {[
                                 { label: `Labor (${repairLaborHoursVal} hrs x ${formatCurrency(repairHighestTechRateVal)}/hr)`, value: repairDirectLaborCost },
-                                { label: `Labor Burden (${ZEPHYR_STANDARDS.LABOR_BURDEN_PCT}%)`, value: repairLaborBurden },
+                                { label: `Labor Burden (${workspaceBurdenPct}%)`, value: repairLaborBurden },
                               ].map((sub) => (
                                 <div key={sub.label} className="flex justify-between items-center py-0.5">
                                   <span className="text-xs text-muted-foreground">{sub.label}</span>
@@ -992,7 +996,7 @@ export default function ReverseCalculator() {
                           <div className="ml-5 space-y-0.5 pt-1 border-l-2 border-amber-100/50 dark:border-amber-900/30 pl-3">
                             {[
                               { label: `Commission (${repairCommissionPercent}%)`, value: repairDirectCommission },
-                              { label: `Commission Burden (${ZEPHYR_STANDARDS.LABOR_BURDEN_PCT}%)`, value: repairCommissionBurden },
+                              { label: `Commission Burden (${workspaceBurdenPct}%)`, value: repairCommissionBurden },
                             ].map((sub) => (
                               <div key={sub.label} className="flex justify-between items-center py-0.5">
                                 <span className="text-xs text-muted-foreground">{sub.label}</span>
