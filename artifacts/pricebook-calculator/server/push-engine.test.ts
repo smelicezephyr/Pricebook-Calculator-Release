@@ -18,6 +18,14 @@ import {
 } from "./pushProcessor";
 import { pushQueue } from "./pushQueue";
 import { executePushRevert } from "./pushRevert";
+import {
+  PRICING_FORMULA_VERSION,
+  calculateSystemPrice,
+  calculateRepairPrice,
+  validateSystemPricingConfig,
+  validateRepairPricingConfig,
+} from "@shared/pricing";
+import { getCachedTechRate, setCachedTechRate, clearCachedTechRate } from "./techRateCache";
 import { pushProgressEmitter } from "./pushProgress";
 
 function makeTenant(overrides: Partial<any> = {}): any {
@@ -933,5 +941,211 @@ test("22. GM calculation mode parity for both System Push (AutoMECalculator) and
     assert.equal(mockRep.currentPrices.get(60001), 5156);
   } finally {
     mockRep.restore();
+  }
+});
+
+test("23. Addendum parity matrix: all 4 methods (hourly, percent, production pay, after-hours, zero-cost, rounding) match independent math & new-task calculator", async () => {
+  clearServiceTitanTokenCache();
+  // Shared synthetic service:
+  // materials: id 1000 primarySubAccount=12.5 * 2 = 25; equipment: id 2000 cost=500 + linked mat 1000 (2 * 12.5 = 25)
+  // => rawMe / rawParts = 550, tax @ 6.35% = 34.925, totalMe / subtotal1 = 584.925, hours = 4
+  const baseCatalog = () => ({
+    categories: [{ id: 101, name: "Cat 101", active: true, parentId: null, categoryType: "Services" }],
+    materials: [{ id: 1000, name: "Mat 0", code: "M-0", cost: 10, price: 20, active: true, primaryVendor: { primarySubAccount: { cost: 12.5 } } }],
+    equipment: [{ id: 2000, name: "Equip 0", code: "E-0", cost: 500, price: 1000, active: true, equipmentMaterials: [{ skuId: 1000, quantity: 2 }] }],
+    services: [
+      {
+        id: 61001, name: "Standard Service", code: "SVC-STD", price: 100, cost: 50, hours: 4, active: true,
+        categoryId: 101, categories: [{ id: 101 }],
+        serviceMaterials: [{ skuId: 1000, quantity: 2 }],
+        serviceEquipment: [{ skuId: 2000, quantity: 1 }],
+      },
+      {
+        id: 61002, name: "Zero Cost Service", code: "SVC-ZERO", price: 100, cost: 0, hours: 2, active: true,
+        categoryId: 101, categories: [{ id: 101 }],
+        serviceMaterials: [],
+        serviceEquipment: [],
+      },
+    ],
+  });
+
+  // 1) System M&E (23% M&E, roundUp=false): 584.925 / 0.23 = 2543.15217... -> 2543.15
+  const sysMeExpected = calculateSystemPrice({
+    calculationMode: "me", materialsCost: 50, equipmentCost: 500, targetMePercent: 23,
+    salesTaxPercent: 6.35, laborMode: "percent", laborHours: 4, laborHourlyRate: 125,
+    laborPercent: 7, laborBurdenPercent: 20, commissionPercent: 10, commissionBurdenPercent: 20,
+    financingFeePercent: 6, roundUp: false,
+  });
+  assert.equal(sysMeExpected.roundedPrice, 2543.15);
+  {
+    const mock = installMockServiceTitan(baseCatalog() as any);
+    try {
+      const res = await processPush(
+        {
+          ...basePushParams, categoryIds: [101], calculationMode: "me", targetMePercent: 23,
+          roundUp: false, skipZeroEquipment: true, zeroEquipmentSetZeroPrice: false,
+        },
+        makeTenant(),
+        { apiOptions: { retryBaseDelayMs: 5 } },
+      );
+      assert.equal(mock.currentPrices.get(61001), sysMeExpected.roundedPrice);
+      assert.equal(res.skipped, 1, "Zero-equipment service skipped when skipZeroEquipment=true");
+    } finally {
+      mock.restore();
+    }
+  }
+
+  // 2) System GM (hours labor mode, 52% GM, 125/hr, 4h, 20% burden -> laborCost = 600; denom = 1 - 0.52 - 0.12 - 0.06 = 0.30)
+  // Independent expected: (584.925 + 600) / 0.30 = 3949.75
+  const sysGmHoursExpected = calculateSystemPrice({
+    calculationMode: "gm", materialsCost: 50, equipmentCost: 500, targetGmPercent: 52,
+    salesTaxPercent: 6.35, laborMode: "hours", laborHours: 4, laborHourlyRate: 125,
+    laborPercent: 0, laborBurdenPercent: 20, commissionPercent: 10, commissionBurdenPercent: 20,
+    financingFeePercent: 6, roundUp: false,
+  });
+  assert.equal(sysGmHoursExpected.roundedPrice, 3949.75);
+  assert.equal(Number(sysGmHoursExpected.grossMarginPercent.toFixed(2)), 52.00);
+  {
+    const mock = installMockServiceTitan(baseCatalog() as any);
+    try {
+      const res = await processPush(
+        {
+          ...basePushParams, categoryIds: [101], calculationMode: "gm", targetGmPercent: 52,
+          laborMode: "hours", laborHourlyRate: 125, roundUp: false, skipZeroEquipment: true, zeroEquipmentSetZeroPrice: true,
+        },
+        makeTenant(),
+        { apiOptions: { retryBaseDelayMs: 5 } },
+      );
+      assert.equal(mock.currentPrices.get(61001), sysGmHoursExpected.roundedPrice);
+      assert.equal(mock.currentPrices.get(61002), 0, "Zero-equipment service set to $0 when zeroEquipmentSetZeroPrice=true");
+      assert.equal(res.updated, 2);
+    } finally {
+      mock.restore();
+    }
+  }
+
+  // 3) Repair Markup (200% markup, production pay / percent labor, roundUp=false):
+  // subtotal1 = 584.925, subtotal2 = 584.925 * 3 = 1754.775, denom = 1 - 0.12 - 0.04 = 0.84 -> 2089.0178... -> 2089.02
+  const repMarkupExpected = calculateRepairPrice({
+    calculationMode: "markup", partsCost: 550, materialMarkupPercent: 200, salesTaxPercent: 6.35,
+    laborMode: "percent", laborHours: 4, laborHourlyRate: 175, laborBurdenPercent: 20,
+    commissionPercent: 10, financingFeePercent: 4, afterHours: false, roundUp: false,
+  });
+  assert.equal(repMarkupExpected.roundedPrice, 2089.02);
+  {
+    const mock = installMockServiceTitan(baseCatalog() as any);
+    try {
+      const res = await processRepairPush(
+        {
+          tenantId: 9001, historyId: 3, categoryIds: [101], calculationMode: "markup",
+          materialMarkupPercent: 200, salesTaxPercent: 6.35, laborMode: "percent",
+          laborHourlyRate: 175, numTechs: 1, laborBurdenPercent: 20, commissionPercent: 10,
+          commissionBurdenPercent: 20, financingFeePercent: 4, roundUp: false, skipNoMaterials: true,
+        },
+        makeTenant(),
+        { apiOptions: { retryBaseDelayMs: 5 } },
+      );
+      assert.equal(mock.currentPrices.get(61001), repMarkupExpected.roundedPrice);
+      assert.equal(res.skipped, 1, "Zero-parts repair skipped when skipNoMaterials=true");
+    } finally {
+      mock.restore();
+    }
+  }
+
+  // 4) Repair GM (hours mode, after-hours 1.5x, tech rate fallback when highestTechRate omitted -> uses laborHourlyRate=175):
+  // techLaborBurdened = 4 * 1 * 175 * 1.5 * 1.2 = 1260; denomGM = 1 - 0.72 - 0.12 = 0.16
+  // price = (584.925 + 1260) / 0.16 = 11530.78125 -> 11530.78
+  const repGmFallbackExpected = calculateRepairPrice({
+    calculationMode: "gm", partsCost: 550, targetGmPercent: 72, salesTaxPercent: 6.35,
+    laborMode: "hours", laborHours: 4, laborHourlyRate: 175, highestTechRate: undefined,
+    laborBurdenPercent: 20, commissionPercent: 10, financingFeePercent: 4, afterHours: true, roundUp: false,
+  });
+  assert.equal(repGmFallbackExpected.roundedPrice, 11530.78);
+  assert.equal(repGmFallbackExpected.effectiveTechRate, 175);
+  {
+    const mock = installMockServiceTitan(baseCatalog() as any);
+    try {
+      await processRepairPush(
+        {
+          tenantId: 9001, historyId: 4, categoryIds: [101], calculationMode: "gm",
+          materialMarkupPercent: 200, targetGmPercent: 72, highestTechRate: undefined,
+          salesTaxPercent: 6.35, laborMode: "hours", laborHourlyRate: 175, numTechs: 1,
+          laborBurdenPercent: 20, commissionPercent: 10, commissionBurdenPercent: 20,
+          financingFeePercent: 4, roundUp: false, skipNoMaterials: true, afterHours: true,
+        },
+        makeTenant(),
+        { apiOptions: { retryBaseDelayMs: 5 } },
+      );
+      assert.equal(mock.currentPrices.get(61001), repGmFallbackExpected.roundedPrice);
+    } finally {
+      mock.restore();
+    }
+  }
+});
+
+test("24. Strict calculation mode validation, impossible margins, tech rate cache rotation, historical compatibility & immutable job params", async () => {
+  // Reject invalid workflow/mode combinations without silent fallback
+  assert.equal(
+    validateSystemPricingConfig({
+      calculationMode: "markup", targetMePercent: 23, salesTaxPercent: 6.35, laborMode: "percent",
+      laborHourlyRate: 125, laborPercent: 7, laborBurdenPercent: 20, commissionPercent: 10,
+      commissionBurdenPercent: 20, financingFeePercent: 6,
+    }).valid,
+    false,
+  );
+  assert.equal(
+    validateRepairPricingConfig({
+      calculationMode: "me", materialMarkupPercent: 200, salesTaxPercent: 6.35, laborMode: "hours",
+      laborHourlyRate: 175, laborBurdenPercent: 20, commissionPercent: 10, financingFeePercent: 4,
+    }).valid,
+    false,
+  );
+
+  // Reject mathematically impossible Target GM (denominator <= 0)
+  const impossibleSys = validateSystemPricingConfig({
+    calculationMode: "gm", targetGmPercent: 80, salesTaxPercent: 6.35, laborMode: "percent",
+    laborHourlyRate: 125, laborPercent: 10, laborBurdenPercent: 20, commissionPercent: 10,
+    commissionBurdenPercent: 20, financingFeePercent: 6,
+  });
+  assert.equal(impossibleSys.valid, false);
+  assert.ok(impossibleSys.errors[0].includes("Mathematically impossible"));
+
+  // Never silently substitute $0 labor rate in Repair GM hourly mode
+  const zeroRateRepairGm = validateRepairPricingConfig({
+    calculationMode: "gm", targetGmPercent: 70, salesTaxPercent: 6.35, laborMode: "hours",
+    laborHourlyRate: 0, highestTechRate: 0, laborBurdenPercent: 20, commissionPercent: 10, financingFeePercent: 4,
+  });
+  assert.equal(zeroRateRepairGm.valid, false);
+  assert.ok(zeroRateRepairGm.errors[0].includes("positive technician pay rate"));
+
+  // Tech rate cache invalidation on credential rotation
+  const scope1 = { workspaceId: 1, tenantId: "100", clientId: "c1", clientSecret: "s1", appKey: "a1" };
+  const scopeRotated = { workspaceId: 1, tenantId: "100", clientId: "c1", clientSecret: "s2-rotated", appKey: "a1" };
+  setCachedTechRate(777, 48.5, scope1);
+  assert.equal(getCachedTechRate(777, scope1)?.rate, 48.5);
+  assert.equal(getCachedTechRate(777, scopeRotated), null, "Credential rotation must invalidate cached tech pay rate");
+  clearCachedTechRate(777);
+
+  // Verify formula version constant is non-empty and revert restores original price independently of calculation mode
+  assert.ok(PRICING_FORMULA_VERSION.length > 0);
+  const mock = installMockServiceTitan(makeSyntheticCatalog(2, [101]));
+  mock.currentPrices.set(50000, 2708); // priced by System GM
+  try {
+    const rev = await executePushRevert({
+      historyItem: {
+        id: 88,
+        tenantId: 9001,
+        status: "completed",
+        jobParams: JSON.stringify({ calculationMode: "gm", targetGmPercent: 52, formulaVersion: PRICING_FORMULA_VERSION }),
+        originalValues: JSON.stringify([{ serviceId: 50000, serviceName: "Service 0", originalPrice: 100, originalCost: 50, newPrice: 2708 }]),
+      } as any,
+      tenant: makeTenant(),
+      actorUserId: 1,
+      actorName: "Admin",
+    });
+    assert.equal(rev.status, "reverted");
+    assert.equal(mock.currentPrices.get(50000), 100, "Revert must restore original price independently of GM mode");
+  } finally {
+    mock.restore();
   }
 });

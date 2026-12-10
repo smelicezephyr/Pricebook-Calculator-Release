@@ -11,7 +11,12 @@ import { pushQueue, MAX_CONCURRENT_PUSHES } from "./pushQueue";
 import { resolveUpdateConcurrency, type PersistedJobParams } from "./pushProcessor";
 import { executePushRevert } from "./pushRevert";
 import type { PushHistory } from "@shared/schema";
-import { getCachedTechRate, setCachedTechRate, TECH_RATE_CACHE_TTL_MS } from "./techRateCache";
+import {
+  PRICING_FORMULA_VERSION,
+  validateSystemPricingConfig,
+  validateRepairPricingConfig,
+} from "@shared/pricing";
+import { getCachedTechRate, setCachedTechRate, clearCachedTechRate, TECH_RATE_CACHE_TTL_MS } from "./techRateCache";
 import { registerWorkspaceRoutes } from "./workspaceRoutes";
 import { encryptCredential } from "./credentialEncryption";
 import { requireWorkspaceOwner } from "./workspaceAuth";
@@ -1130,18 +1135,25 @@ export async function registerRoutes(
     }
     // Fire background fetch for each tenant — no await, no error surface to client
     for (const id of tenantIds) {
-      const cached = getCachedTechRate(id);
-      if (cached) continue; // already warm
       storage.getTenantWithCredentials(id, req.workspace!.id).then((tenant) => {
         if (!tenant) return;
+        const scope = {
+          workspaceId: tenant.workspaceId,
+          tenantId: tenant.tenantId,
+          clientId: tenant.clientId,
+          clientSecret: tenant.clientSecret,
+          appKey: tenant.appKey,
+        };
+        const cached = getCachedTechRate(id, scope);
+        if (cached) return; // already warm for current credentials
         return storage.getTenantLaborRate(req.workspace!.id, id).then(async (storedRate) => {
           if (storedRate && Date.now() - storedRate.updatedAt.getTime() <= TECH_RATE_CACHE_TTL_MS) {
-            setCachedTechRate(id, Number(storedRate.rate));
+            setCachedTechRate(id, Number(storedRate.rate), scope);
             return;
           }
           const api = new ServiceTitanAPI(tenant);
           const { rate } = await api.getHighestTechnicianRate();
-          setCachedTechRate(id, rate);
+          setCachedTechRate(id, rate, scope);
           await storage.saveTenantLaborRate(req.workspace!.id, id, rate);
         });
       }).catch(() => {});
@@ -1162,8 +1174,15 @@ export async function registerRoutes(
     if (!(await canAccessPayrollTenant(req, tenantId))) {
       return res.status(403).json({ message: "You don't have access to this tenant" });
     }
-    // Serve from cache if available
-    const cached = getCachedTechRate(tenantId);
+    const scope = {
+      workspaceId: tenant.workspaceId,
+      tenantId: tenant.tenantId,
+      clientId: tenant.clientId,
+      clientSecret: tenant.clientSecret,
+      appKey: tenant.appKey,
+    };
+    // Serve from credential-scoped cache if available
+    const cached = getCachedTechRate(tenantId, scope);
     if (cached) {
       return res.json({ rate: cached.rate });
     }
@@ -1171,12 +1190,12 @@ export async function registerRoutes(
       const storedRate = await storage.getTenantLaborRate(req.workspace!.id, tenantId);
       if (storedRate && Date.now() - storedRate.updatedAt.getTime() <= TECH_RATE_CACHE_TTL_MS) {
         const rate = Number(storedRate.rate);
-        setCachedTechRate(tenantId, rate);
+        setCachedTechRate(tenantId, rate, scope);
         return res.json({ rate });
       }
       const api = new ServiceTitanAPI(tenant);
       const { rate } = await api.getHighestTechnicianRate();
-      setCachedTechRate(tenantId, rate);
+      setCachedTechRate(tenantId, rate, scope);
       await storage.saveTenantLaborRate(req.workspace!.id, tenantId, rate);
       res.json({ rate });
     } catch (err: any) {
@@ -1797,7 +1816,7 @@ export async function registerRoutes(
       concurrency: clientConcurrency,
       adaptiveConcurrency: clientAdaptiveConcurrency,
     } = req.body;
-    const calculationMode: "me" | "gm" = clientCalculationMode === "gm" ? "gm" : "me";
+    const calculationMode = clientCalculationMode === undefined ? "me" : clientCalculationMode;
     const skipZeroEquipment = Boolean(clientSkipZeroEquipment);
     const zeroEquipmentSetZeroPrice = Boolean(clientZeroEquipmentSetZeroPrice);
     
@@ -1805,27 +1824,8 @@ export async function registerRoutes(
       return res.status(400).json({ message: "No categories selected" });
     }
     const targetGmPercent = typeof clientTargetGmPercent === 'number' ? clientTargetGmPercent : undefined;
-    if (calculationMode === "gm") {
-      if (typeof targetGmPercent !== 'number' || !Number.isFinite(targetGmPercent) || targetGmPercent <= 0 || targetGmPercent >= 100) {
-        return res.status(400).json({ message: "Invalid target GM percent (must be between 0 and 100)" });
-      }
-    } else if (typeof targetMePercent !== 'number' || !Number.isFinite(targetMePercent) || targetMePercent <= 0) {
-      return res.status(400).json({ message: "Invalid target M&E percent" });
-    }
-    
     const shouldRoundUp = Boolean(roundUp);
-    
-    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
-    if (!tenant) {
-      return res.status(404).json({ message: "Tenant not found" });
-    }
-    if (!(await canAccessTenant(req, tenantId))) {
-      return res.status(403).json({ message: "You don't have access to this tenant" });
-    }
-    if (req.user?.role !== "admin" && req.user?.pushPermission === "add_new_only") {
-      return res.status(403).json({ message: "You don't have permission to reprice the pricebook" });
-    }
-    
+
     // Prepare push parameters
     const salesTaxPercent = clientSalesTaxPercent ?? 6.35;
     const laborMode = clientLaborMode || 'percent';
@@ -1837,23 +1837,52 @@ export async function registerRoutes(
     const commissionBurdenPercent = clientCommissionBurdenPercent ?? 20;
     const financingFeePercent = clientFinancingFeePercent ?? 6;
 
-    if (calculationMode === "gm") {
-      const g = targetGmPercent! / 100;
-      const c = (commissionPercent / 100) * (1 + commissionBurdenPercent / 100);
-      const f = financingFeePercent / 100;
-      const lp = laborMode === "hours" ? 0 : (laborPercent / 100) * (1 + laborBurdenPercent / 100);
-      if (1 - g - c - f - lp <= 0) {
-        return res.status(400).json({
-          message: "Target GM % plus commission, financing, and labor percentages must be under 100%.",
-        });
-      }
+    const validation = validateSystemPricingConfig({
+      calculationMode,
+      targetMePercent,
+      targetGmPercent,
+      salesTaxPercent,
+      laborMode,
+      laborHourlyRate,
+      laborPercent,
+      numTechs,
+      laborBurdenPercent,
+      commissionPercent,
+      commissionBurdenPercent,
+      financingFeePercent,
+    });
+    if (!validation.valid) {
+      return res.status(400).json({ message: validation.errors[0], errors: validation.errors });
+    }
+    
+    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
+    if (!tenant) {
+      return res.status(404).json({ message: "Tenant not found" });
+    }
+    if (!(await canAccessTenant(req, tenantId))) {
+      return res.status(403).json({ message: "You don't have access to this tenant" });
+    }
+    if (req.user?.role !== "admin" && req.user?.pushPermission === "add_new_only") {
+      return res.status(403).json({ message: "You don't have permission to reprice the pricebook" });
     }
 
     const storedTargetPercent = calculationMode === "gm" ? targetGmPercent! : targetMePercent;
     const jobParams: PersistedJobParams = {
+      formulaVersion: PRICING_FORMULA_VERSION,
+      workflowType: "update_system",
       calculationMode,
+      targetMePercent: calculationMode === "me" ? targetMePercent : undefined,
       targetGmPercent: calculationMode === "gm" ? targetGmPercent : undefined,
+      laborMode,
+      laborHourlyRate,
+      laborPercent,
       numTechs,
+      laborBurdenPercent,
+      commissionPercent,
+      commissionBurdenPercent,
+      financingFeePercent,
+      salesTaxPercent,
+      roundUp: shouldRoundUp,
       skipZeroEquipment,
       zeroEquipmentSetZeroPrice,
       concurrency: clientConcurrency !== undefined ? resolveUpdateConcurrency(Number(clientConcurrency)) : undefined,
@@ -1950,20 +1979,13 @@ export async function registerRoutes(
       concurrency: clientConcurrency,
       adaptiveConcurrency: clientAdaptiveConcurrency,
     } = req.body;
-    const calculationMode: "markup" | "gm" = clientCalculationMode === "gm" ? "gm" : "markup";
+    const calculationMode = clientCalculationMode === undefined ? "markup" : clientCalculationMode;
     const afterHours = Boolean(clientAfterHours);
 
     if (!Array.isArray(categoryIds) || categoryIds.length === 0) {
       return res.status(400).json({ message: "No categories selected" });
     }
     const targetGmPercent = typeof clientTargetGmPercent === 'number' ? clientTargetGmPercent : undefined;
-    if (calculationMode === "gm") {
-      if (typeof targetGmPercent !== 'number' || !Number.isFinite(targetGmPercent) || targetGmPercent <= 0 || targetGmPercent >= 100) {
-        return res.status(400).json({ message: "Invalid target GM percent (must be between 0 and 100)" });
-      }
-    } else if (typeof materialMarkupPercent !== 'number' || !Number.isFinite(materialMarkupPercent) || materialMarkupPercent < 0) {
-      return res.status(400).json({ message: "Invalid material markup percent" });
-    }
 
     const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
@@ -1986,27 +2008,59 @@ export async function registerRoutes(
     const financingFeePercent = clientFinancingFeePercent ?? 4;
     const shouldRoundUp = Boolean(roundUp);
     const skipNoMaterials = Boolean(clientSkipNoMaterials);
+
+    // Resolve and lock technician pay rate at submission time so subsequent changes
+    // never silently mutate queued, recovered, or retried jobs.
+    const cachedTech = getCachedTechRate(tenantId, {
+      workspaceId: tenant.workspaceId,
+      tenantId: tenant.tenantId,
+      clientId: tenant.clientId,
+      clientSecret: tenant.clientSecret,
+      appKey: tenant.appKey,
+    });
     const highestTechRate =
       typeof clientHighestTechRate === 'number' && Number.isFinite(clientHighestTechRate) && clientHighestTechRate > 0
         ? clientHighestTechRate
+        : cachedTech && cachedTech.rate > 0
+        ? cachedTech.rate
         : undefined;
+    const resolvedTechRate = highestTechRate ?? (laborHourlyRate > 0 ? laborHourlyRate : undefined);
 
-    if (calculationMode === "gm") {
-      const g = targetGmPercent! / 100;
-      const c = (commissionPercent / 100) * (1 + laborBurdenPercent / 100);
-      if (1 - g - c <= 0) {
-        return res.status(400).json({
-          message: "Target GM % plus burdened commission percentage must be under 100%.",
-        });
-      }
+    const validation = validateRepairPricingConfig({
+      calculationMode,
+      materialMarkupPercent,
+      targetGmPercent,
+      salesTaxPercent,
+      laborMode,
+      laborHourlyRate,
+      highestTechRate: resolvedTechRate,
+      numTechs: repairNumTechs,
+      laborBurdenPercent,
+      commissionPercent,
+      financingFeePercent,
+    });
+    if (!validation.valid) {
+      return res.status(400).json({ message: validation.errors[0], errors: validation.errors });
     }
 
     const storedTargetPercent = calculationMode === "gm" ? targetGmPercent! : materialMarkupPercent;
     const jobParams: PersistedJobParams = {
+      formulaVersion: PRICING_FORMULA_VERSION,
+      workflowType: "update_repair",
       calculationMode,
+      materialMarkupPercent: calculationMode === "markup" ? materialMarkupPercent : undefined,
       targetGmPercent: calculationMode === "gm" ? targetGmPercent : undefined,
+      resolvedTechRate,
       highestTechRate,
+      laborMode,
+      laborHourlyRate,
       numTechs: repairNumTechs,
+      laborBurdenPercent,
+      commissionPercent,
+      commissionBurdenPercent,
+      financingFeePercent,
+      salesTaxPercent,
+      roundUp: shouldRoundUp,
       skipZeroEquipment: skipNoMaterials,
       skipNoMaterials,
       zeroEquipmentSetZeroPrice: false,

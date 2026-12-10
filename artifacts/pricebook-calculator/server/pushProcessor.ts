@@ -12,6 +12,13 @@ import {
   type ClaimedPushJob,
 } from "./pushQueue";
 import type { PushHistory, Tenant } from "@shared/schema";
+import {
+  PRICING_FORMULA_VERSION,
+  calculateSystemPrice,
+  calculateRepairPrice,
+  type SystemCalculationMode,
+  type RepairCalculationMode,
+} from "@shared/pricing";
 import { sendPushCompleteNotification } from "./email";
 
 export const MIN_UPDATE_CONCURRENCY = 1;
@@ -31,10 +38,24 @@ export function resolveUpdateConcurrency(requested?: number): number {
 }
 
 export interface PersistedJobParams {
+  formulaVersion?: string;
+  workflowType?: "update_system" | "update_repair";
   calculationMode?: "me" | "gm" | "markup";
+  targetMePercent?: number;
   targetGmPercent?: number;
+  materialMarkupPercent?: number;
+  resolvedTechRate?: number;
   highestTechRate?: number;
+  laborMode?: string;
+  laborHourlyRate?: number;
+  laborPercent?: number;
   numTechs?: number;
+  laborBurdenPercent?: number;
+  commissionPercent?: number;
+  commissionBurdenPercent?: number;
+  financingFeePercent?: number;
+  salesTaxPercent?: number;
+  roundUp?: boolean;
   skipZeroEquipment?: boolean;
   zeroEquipmentSetZeroPrice?: boolean;
   skipNoMaterials?: boolean;
@@ -757,44 +778,27 @@ export async function processPush(
         continue;
       }
 
-      const tax = rawMeCost * salesTaxRate;
-      const totalMe = rawMeCost + tax;
+      const calc = calculateSystemPrice({
+        calculationMode,
+        materialsCost,
+        equipmentCost,
+        targetMePercent,
+        targetGmPercent: targetGmPercent ?? targetMePercent,
+        salesTaxPercent,
+        laborMode,
+        laborHours: service.hours || 0,
+        laborHourlyRate,
+        numTechs,
+        laborPercent,
+        laborBurdenPercent,
+        commissionPercent,
+        commissionBurdenPercent,
+        financingFeePercent,
+        roundUp,
+      });
 
-      let newPrice = 0;
-      let laborCost = 0;
-
-      if (calculationMode === "gm") {
-        // System GM calculator formula — matches AutoMECalculator.tsx exactly
-        const g = (targetGmPercent ?? targetMePercent) / 100;
-        const c = commissionRate * (1 + commissionBurdenRate);
-        const f = financingRate;
-        if (laborMode === "hours") {
-          const hours = service.hours || 0;
-          laborCost = hours * numTechs * laborHourlyRate * (1 + laborBurdenRate);
-          const denom = 1 - g - c - f;
-          newPrice = denom > 0 ? (totalMe + laborCost) / denom : 0;
-        } else {
-          const lp = laborPercentRate * (1 + laborBurdenRate);
-          const denom = 1 - g - c - f - lp;
-          newPrice = denom > 0 ? totalMe / denom : 0;
-          laborCost = newPrice * lp;
-        }
-      } else {
-        newPrice = totalMe / (targetMePercent / 100);
-        if (laborMode === "hours") {
-          const hours = service.hours || 0;
-          laborCost = hours * numTechs * laborHourlyRate * (1 + laborBurdenRate);
-        } else {
-          laborCost = newPrice * laborPercentRate * (1 + laborBurdenRate);
-        }
-      }
-
-      const commissionCost = newPrice * commissionRate * (1 + commissionBurdenRate);
-      const financingCost = newPrice * financingRate;
-      const estimatedLabor = laborCost + commissionCost + tax + financingCost;
-
-      const roundedPrice = roundUp ? Math.ceil(newPrice) : Math.round(newPrice * 100) / 100;
-      const roundedCost = Math.round(estimatedLabor * 100) / 100;
+      const roundedPrice = calc.roundedPrice;
+      const roundedCost = calc.roundedEstimatedLabor;
 
       const currentPrice = service.price || 0;
       const currentCost = service.cost || 0;
@@ -1090,49 +1094,26 @@ export async function processRepairPush(
         continue;
       }
 
-      const salesTax = rawParts * taxRate;
-      const subtotal1 = rawParts + salesTax;
-      let totalPrice = 0;
+      const calc = calculateRepairPrice({
+        calculationMode,
+        partsCost: rawParts,
+        materialMarkupPercent,
+        targetGmPercent: targetGmPercent ?? materialMarkupPercent,
+        salesTaxPercent,
+        laborMode,
+        laborHours: service.hours || 0,
+        laborHourlyRate: baseLaborHourlyRate,
+        highestTechRate,
+        numTechs,
+        laborBurdenPercent,
+        commissionPercent,
+        financingFeePercent,
+        afterHours,
+        afterHoursPricingMultiplier,
+        roundUp,
+      });
 
-      if (calculationMode === "gm") {
-        // Repair GM calculator formula — matches RepairGMCalculator.tsx exactly
-        const g = (targetGmPercent ?? materialMarkupPercent) / 100;
-        const c = commissionRate * (1 + burdenRate);
-        const denomGM = 1 - g - c;
-        if (denomGM > 0) {
-          if (laborMode === "hours") {
-            const serviceHours = service.hours || 0;
-            const actualTechRate =
-              typeof highestTechRate === "number" && highestTechRate > 0
-                ? highestTechRate
-                : baseLaborHourlyRate;
-            const ahMultiplier = afterHours ? 1.5 : 1;
-            const techLaborBurdened =
-              serviceHours * numTechs * actualTechRate * ahMultiplier * (1 + burdenRate);
-            totalPrice = (subtotal1 + techLaborBurdened) / denomGM;
-          } else {
-            totalPrice = subtotal1 / denomGM;
-          }
-        }
-      } else {
-        // Repair calculator formula — matches RepairCalculator.tsx exactly
-        const subtotal2 = subtotal1 + subtotal1 * markupRate;
-
-        let subtotal3: number;
-        if (laborMode === "hours") {
-          const serviceHours = service.hours || 0;
-          const burdenedLabor = serviceHours * numTechs * laborHourlyRate * (1 + burdenRate);
-          subtotal3 = subtotal2 + burdenedLabor;
-        } else {
-          subtotal3 = subtotal2;
-        }
-
-        const denominator = 1 - commissionRate * (1 + burdenRate) - financingRate;
-        const basePrice = denominator > 0 ? subtotal3 / denominator : subtotal3;
-        totalPrice = afterHours ? basePrice * afterHoursPricingMultiplier : basePrice;
-      }
-
-      const roundedPrice = roundUp ? Math.ceil(totalPrice) : Math.round(totalPrice * 100) / 100;
+      const roundedPrice = calc.roundedPrice;
 
       const currentPrice = service.price || 0;
       if (Math.abs(roundedPrice - currentPrice) > 0.01) {
@@ -1322,18 +1303,27 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
             historyId,
             categoryIds,
             calculationMode: persistedParams.calculationMode === "gm" ? "gm" : "markup",
-            materialMarkupPercent: parseFloat(historyItem.targetMePercent),
-            targetGmPercent: persistedParams.targetGmPercent ?? parseFloat(historyItem.targetMePercent),
-            highestTechRate: persistedParams.highestTechRate,
-            salesTaxPercent: parseFloat(historyItem.salesTaxPercent),
-            laborMode: historyItem.laborMode,
-            laborHourlyRate: parseFloat(historyItem.laborHourlyRate),
+            materialMarkupPercent:
+              persistedParams.materialMarkupPercent ?? parseFloat(historyItem.targetMePercent),
+            targetGmPercent:
+              persistedParams.targetGmPercent ?? parseFloat(historyItem.targetMePercent),
+            highestTechRate:
+              persistedParams.resolvedTechRate ?? persistedParams.highestTechRate,
+            salesTaxPercent:
+              persistedParams.salesTaxPercent ?? parseFloat(historyItem.salesTaxPercent),
+            laborMode: persistedParams.laborMode ?? historyItem.laborMode,
+            laborHourlyRate:
+              persistedParams.laborHourlyRate ?? parseFloat(historyItem.laborHourlyRate),
             numTechs: persistedParams.numTechs ?? 1,
-            laborBurdenPercent: parseFloat(historyItem.laborBurdenPercent),
-            commissionPercent: parseFloat(historyItem.commissionPercent),
-            commissionBurdenPercent: parseFloat(historyItem.commissionBurdenPercent),
-            financingFeePercent: parseFloat(historyItem.financingFeePercent),
-            roundUp: historyItem.roundUp,
+            laborBurdenPercent:
+              persistedParams.laborBurdenPercent ?? parseFloat(historyItem.laborBurdenPercent),
+            commissionPercent:
+              persistedParams.commissionPercent ?? parseFloat(historyItem.commissionPercent),
+            commissionBurdenPercent:
+              persistedParams.commissionBurdenPercent ?? parseFloat(historyItem.commissionBurdenPercent),
+            financingFeePercent:
+              persistedParams.financingFeePercent ?? parseFloat(historyItem.financingFeePercent),
+            roundUp: persistedParams.roundUp ?? historyItem.roundUp,
             skipNoMaterials: persistedParams.skipNoMaterials ?? historyItem.skipZeroEquipment ?? false,
             afterHours: persistedParams.afterHours ?? false,
             afterHoursPricingMultiplier:
@@ -1351,18 +1341,27 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
             historyId,
             categoryIds,
             calculationMode: persistedParams.calculationMode === "gm" ? "gm" : "me",
-            targetMePercent: parseFloat(historyItem.targetMePercent),
-            targetGmPercent: persistedParams.targetGmPercent ?? parseFloat(historyItem.targetMePercent),
-            roundUp: historyItem.roundUp,
-            salesTaxPercent: parseFloat(historyItem.salesTaxPercent),
-            laborMode: historyItem.laborMode,
-            laborPercent: parseFloat(historyItem.laborPercent),
-            laborHourlyRate: parseFloat(historyItem.laborHourlyRate),
+            targetMePercent:
+              persistedParams.targetMePercent ?? parseFloat(historyItem.targetMePercent),
+            targetGmPercent:
+              persistedParams.targetGmPercent ?? parseFloat(historyItem.targetMePercent),
+            roundUp: persistedParams.roundUp ?? historyItem.roundUp,
+            salesTaxPercent:
+              persistedParams.salesTaxPercent ?? parseFloat(historyItem.salesTaxPercent),
+            laborMode: persistedParams.laborMode ?? historyItem.laborMode,
+            laborPercent:
+              persistedParams.laborPercent ?? parseFloat(historyItem.laborPercent),
+            laborHourlyRate:
+              persistedParams.laborHourlyRate ?? parseFloat(historyItem.laborHourlyRate),
             numTechs: persistedParams.numTechs ?? 1,
-            laborBurdenPercent: parseFloat(historyItem.laborBurdenPercent),
-            commissionPercent: parseFloat(historyItem.commissionPercent),
-            commissionBurdenPercent: parseFloat(historyItem.commissionBurdenPercent),
-            financingFeePercent: parseFloat(historyItem.financingFeePercent),
+            laborBurdenPercent:
+              persistedParams.laborBurdenPercent ?? parseFloat(historyItem.laborBurdenPercent),
+            commissionPercent:
+              persistedParams.commissionPercent ?? parseFloat(historyItem.commissionPercent),
+            commissionBurdenPercent:
+              persistedParams.commissionBurdenPercent ?? parseFloat(historyItem.commissionBurdenPercent),
+            financingFeePercent:
+              persistedParams.financingFeePercent ?? parseFloat(historyItem.financingFeePercent),
             skipZeroEquipment: persistedParams.skipZeroEquipment ?? historyItem.skipZeroEquipment ?? false,
             zeroEquipmentSetZeroPrice: persistedParams.zeroEquipmentSetZeroPrice ?? false,
             concurrency: persistedParams.concurrency,

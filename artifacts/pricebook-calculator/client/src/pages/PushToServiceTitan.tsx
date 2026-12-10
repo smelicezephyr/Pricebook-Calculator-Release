@@ -5,6 +5,12 @@ import { useSettings } from "@/hooks/use-settings";
 import { useAuth } from "@/contexts/AuthContext";
 import type { Location, Settings } from "@shared/schema";
 import { ZEPHYR_STANDARDS } from "@shared/schema";
+import {
+  calculateSystemPrice,
+  calculateRepairPrice,
+  validateSystemPricingConfig,
+  validateRepairPricingConfig,
+} from "@shared/pricing";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -372,205 +378,123 @@ export default function PushToServiceTitan() {
   const [isCreatingRepair, setIsCreatingRepair] = useState(false);
   const [repairCategorySelectOpen, setRepairCategorySelectOpen] = useState(false);
 
-  // Calculate price and metrics for new task (supports M&E and GM modes)
+  // Calculate price and metrics for new task using shared pricing engine (M&E and GM modes)
   const newTaskCalculations = useMemo(() => {
-    const matVal = parseFloat(newTaskMaterialsCost) || 0;
-    const equipVal = parseFloat(newTaskEquipmentCost) || 0;
-    const salesTaxRate = (parseFloat(salesTaxPercent) || 0) / 100;
-    const tax = (matVal + equipVal) * salesTaxRate;
-    const totalMe = matVal + equipVal + tax;
-    const burdenRate = (parseFloat(laborBurdenPercent) || 0) / 100;
-    const commBurdenRate = (parseFloat(commissionBurdenPercent) || 0) / 100;
+    const res = calculateSystemPrice({
+      calculationMode: systemCalcMode,
+      materialsCost: parseFloat(newTaskMaterialsCost) || 0,
+      equipmentCost: parseFloat(newTaskEquipmentCost) || 0,
+      targetMePercent: parseFloat(targetMePercent) || 0,
+      targetGmPercent: parseFloat(targetGmPercent) || 0,
+      salesTaxPercent: parseFloat(salesTaxPercent) || 0,
+      laborMode,
+      laborHours: parseFloat(laborHours) || 0,
+      laborHourlyRate: parseFloat(laborHourlyRate) || 0,
+      numTechs: Math.max(1, parseFloat(numTechs) || 1),
+      laborPercent: parseFloat(laborPercent) || 0,
+      laborBurdenPercent: parseFloat(laborBurdenPercent) || 0,
+      commissionPercent: parseFloat(commissionPercent) || 0,
+      commissionBurdenPercent: parseFloat(commissionBurdenPercent) || 0,
+      financingFeePercent: parseFloat(financingFeePercent) || 0,
+      roundUp,
+    });
     const commissionRate = (parseFloat(commissionPercent) || 0) / 100;
-    const financingRate = (parseFloat(financingFeePercent) || 0) / 100;
-
-    let rawPrice = 0;
-    let directLabor = 0;
-    let laborWithBurden = 0;
-
-    if (systemCalcMode === "gm") {
-      // System GM calculator formula — matches AutoMECalculator.tsx
-      const g = (parseFloat(targetGmPercent) || 0) / 100;
-      const c = commissionRate * (1 + commBurdenRate);
-      const f = financingRate;
-      if (laborMode === "hours") {
-        const hours = parseFloat(laborHours) || 0;
-        const rate = parseFloat(laborHourlyRate) || 0;
-        directLabor = hours * rate;
-        laborWithBurden = directLabor * (1 + burdenRate);
-        const denom = 1 - g - c - f;
-        rawPrice = denom > 0 ? (totalMe + laborWithBurden) / denom : 0;
-      } else {
-        const lp = ((parseFloat(laborPercent) || 0) / 100) * (1 + burdenRate);
-        const denom = 1 - g - c - f - lp;
-        rawPrice = denom > 0 ? totalMe / denom : 0;
-        directLabor = rawPrice * ((parseFloat(laborPercent) || 0) / 100);
-        laborWithBurden = rawPrice * lp;
-      }
-    } else {
-      const targetMeRate = (parseFloat(targetMePercent) || 0) / 100;
-      rawPrice = targetMeRate > 0 ? totalMe / targetMeRate : 0;
-    }
-
-    const price = roundUp ? Math.ceil(rawPrice) : rawPrice;
-
-    if (systemCalcMode !== "gm") {
-      if (laborMode === "hours") {
-        const hours = parseFloat(laborHours) || 0;
-        const rate = parseFloat(laborHourlyRate) || 0;
-        directLabor = hours * rate;
-      } else {
-        const laborRate = (parseFloat(laborPercent) || 0) / 100;
-        directLabor = price * laborRate;
-      }
-      laborWithBurden = directLabor * (1 + burdenRate);
-    }
-
-    // Calculate commission with burden
-    const commission = price * commissionRate;
-    const commissionWithBurden = commission * (1 + (systemCalcMode === "gm" ? commBurdenRate : burdenRate));
-
-    // Calculate financing
-    const financing = price * financingRate;
-
-    // Calculate total COGS
-    const totalCogs = totalMe + laborWithBurden + commissionWithBurden + financing;
-
-    // Calculate gross margin
-    const grossMarginAmount = price - totalCogs;
-    const grossMarginPercent = price > 0 ? (grossMarginAmount / price) * 100 : 0;
-
-    // Actual M&E percent achieved
-    const actualMePercent = price > 0 ? (totalMe / price) * 100 : 0;
-
     return {
-      price,
-      totalMe,
-      tax,
-      directLabor,
-      laborWithBurden,
-      commission,
-      commissionWithBurden,
-      financing,
-      grossMarginAmount,
-      grossMarginPercent,
-      actualMePercent,
+      price: res.roundedPrice,
+      totalMe: res.totalMe,
+      tax: res.tax,
+      directLabor: res.directLabor,
+      laborWithBurden: res.laborCost,
+      commission: res.price * commissionRate,
+      commissionWithBurden: res.commissionCost,
+      financing: res.financingCost,
+      grossMarginAmount: res.grossMarginAmount,
+      grossMarginPercent: res.grossMarginPercent,
+      actualMePercent: res.mePercent,
     };
   }, [
     systemCalcMode, newTaskMaterialsCost, newTaskEquipmentCost, salesTaxPercent, targetMePercent, targetGmPercent, roundUp,
-    laborMode, laborHours, laborHourlyRate, laborPercent, laborBurdenPercent,
+    laborMode, laborHours, laborHourlyRate, numTechs, laborPercent, laborBurdenPercent,
     commissionPercent, commissionBurdenPercent, financingFeePercent
+  ]);
+
+  const systemValidation = useMemo(() => validateSystemPricingConfig({
+    calculationMode: systemCalcMode,
+    targetMePercent: parseFloat(targetMePercent),
+    targetGmPercent: parseFloat(targetGmPercent),
+    salesTaxPercent: parseFloat(salesTaxPercent),
+    laborMode,
+    laborHourlyRate: parseFloat(laborHourlyRate),
+    laborPercent: parseFloat(laborPercent),
+    numTechs: Math.max(1, parseFloat(numTechs) || 1),
+    laborBurdenPercent: parseFloat(laborBurdenPercent),
+    commissionPercent: parseFloat(commissionPercent),
+    commissionBurdenPercent: parseFloat(commissionBurdenPercent),
+    financingFeePercent: parseFloat(financingFeePercent),
+  }), [
+    systemCalcMode, targetMePercent, targetGmPercent, salesTaxPercent, laborMode,
+    laborHourlyRate, laborPercent, numTechs, laborBurdenPercent, commissionPercent,
+    commissionBurdenPercent, financingFeePercent,
+  ]);
+
+  const repairUpdateValidation = useMemo(() => validateRepairPricingConfig({
+    calculationMode: repairUpdateCalcMode,
+    materialMarkupPercent: parseFloat(repairUpdateMaterialMarkup),
+    targetGmPercent: parseFloat(repairUpdateTargetGm),
+    salesTaxPercent: parseFloat(repairUpdateSalesTaxPercent),
+    laborMode: repairUpdateLaborMode,
+    laborHourlyRate: parseFloat(repairUpdateLaborHourlyRate),
+    highestTechRate: parseFloat(repairHighestTechRate) > 0 ? parseFloat(repairHighestTechRate) : undefined,
+    numTechs: Math.max(1, parseFloat(repairUpdateNumTechs) || 1),
+    laborBurdenPercent: parseFloat(repairUpdateBurdenPercent),
+    commissionPercent: parseFloat(repairUpdateCommissionPercent),
+    financingFeePercent: parseFloat(repairUpdateFinancingFeePercent),
+  }), [
+    repairUpdateCalcMode, repairUpdateMaterialMarkup, repairUpdateTargetGm, repairUpdateSalesTaxPercent,
+    repairUpdateLaborMode, repairUpdateLaborHourlyRate, repairHighestTechRate, repairUpdateNumTechs,
+    repairUpdateBurdenPercent, repairUpdateCommissionPercent, repairUpdateFinancingFeePercent,
   ]);
   
   const newTaskCalculatedPrice = newTaskCalculations.price;
 
-  // Calculate price for repair task (supports Markup and GM modes)
+  // Calculate price for repair task using shared pricing engine (Markup and GM modes)
   const repairCalculations = useMemo(() => {
-    const partsTotal = parseFloat(repairMaterialsCost) || 0;
-    const markupRate = (parseFloat(repairMaterialMarkup) || 200) / 100;
-    const laborRateVal = parseFloat(repairLaborRate) || 0;
-    const laborHoursVal = parseFloat(repairLaborHours) || 0;
-    const burdenRate = ZEPHYR_STANDARDS.LABOR_BURDEN_PCT / 100;
-    const taxRate = (parseFloat(repairSalesTaxPercent) || 0) / 100;
-    const commissionRate = (parseFloat(repairCommissionPercent) || 0) / 100;
-    const financingRate = (parseFloat(repairFinancingFeePercent) || 0) / 100;
-    const highestTechRateVal = parseFloat(repairHighestTechRate) || 0;
-
-    const salesTax = partsTotal * taxRate;
-    const subtotal1 = partsTotal + salesTax;
-
-    let markupAmount = 0;
-    let subtotal2 = subtotal1;
-    let directLaborCost = 0;
-    let laborBurden = 0;
-    let burdenedLaborCost = 0;
-    let subtotal3 = subtotal1;
-    let directCommission = 0;
-    let commissionBurden = 0;
-    let burdenedCommission = 0;
-    let subtotal4 = 0;
-    let financingFee = 0;
-    let totalBeforeRounding = 0;
-
-    if (newRepairCalcMode === "gm") {
-      // Repair GM calculator formula — matches RepairGMCalculator.tsx
-      const g = (parseFloat(newRepairTargetGm) || 0) / 100;
-      const c = commissionRate * (1 + burdenRate);
-      const denomGM = 1 - g - c;
-      const actualTechRate = highestTechRateVal > 0 ? highestTechRateVal : laborRateVal;
-
-      if (repairLaborMode === "percent") {
-        totalBeforeRounding = denomGM > 0 ? subtotal1 / denomGM : 0;
-      } else {
-        directLaborCost = laborRateVal * laborHoursVal;
-        laborBurden = directLaborCost * burdenRate;
-        burdenedLaborCost = directLaborCost + laborBurden;
-        const techLaborBurdened = laborHoursVal * actualTechRate * (1 + burdenRate);
-        totalBeforeRounding = denomGM > 0 ? (subtotal1 + techLaborBurdened) / denomGM : 0;
-      }
-
-      directCommission = totalBeforeRounding * commissionRate;
-      commissionBurden = directCommission * burdenRate;
-      burdenedCommission = directCommission + commissionBurden;
-      financingFee = totalBeforeRounding * financingRate;
-      subtotal3 = subtotal1 + burdenedLaborCost;
-      subtotal4 = subtotal3 + burdenedCommission;
-    } else {
-      markupAmount = subtotal1 * markupRate;
-      subtotal2 = subtotal1 + markupAmount;
-
-      if (repairLaborMode === "percent") {
-        subtotal3 = subtotal2;
-      } else {
-        directLaborCost = laborRateVal * laborHoursVal;
-        laborBurden = directLaborCost * burdenRate;
-        burdenedLaborCost = directLaborCost + laborBurden;
-        subtotal3 = subtotal2 + burdenedLaborCost;
-      }
-
-      const denominator = 1 - commissionRate * (1 + burdenRate) - financingRate;
-      const totalPriceCalc = denominator > 0 ? subtotal3 / denominator : subtotal3;
-
-      directCommission = totalPriceCalc * commissionRate;
-      commissionBurden = directCommission * burdenRate;
-      burdenedCommission = directCommission + commissionBurden;
-      financingFee = totalPriceCalc * financingRate;
-      subtotal4 = subtotal3 + burdenedCommission;
-      totalBeforeRounding = subtotal4 + financingFee;
-    }
-
-    const totalPrice = roundUp ? Math.ceil(totalBeforeRounding) : totalBeforeRounding;
-
-    const actualTechRateForGM = highestTechRateVal > 0 ? highestTechRateVal : laborRateVal;
-    const techLaborCost = repairLaborMode === "percent"
-      ? 0
-      : (newRepairCalcMode === "gm" ? actualTechRateForGM : highestTechRateVal) * laborHoursVal;
-    const burdenedTechLabor = techLaborCost * (1 + burdenRate);
-    const cogs = (newRepairCalcMode === "gm" ? subtotal1 : partsTotal) + burdenedTechLabor + burdenedCommission;
-    const grossMargin = totalPrice - cogs;
-    const grossMarginPercent = totalPrice > 0 ? (grossMargin / totalPrice) * 100 : 0;
-
+    const res = calculateRepairPrice({
+      calculationMode: newRepairCalcMode,
+      partsCost: parseFloat(repairMaterialsCost) || 0,
+      materialMarkupPercent: parseFloat(repairMaterialMarkup) || 200,
+      targetGmPercent: parseFloat(newRepairTargetGm) || 0,
+      salesTaxPercent: parseFloat(repairSalesTaxPercent) || 0,
+      laborMode: repairLaborMode,
+      laborHours: parseFloat(repairLaborHours) || 0,
+      laborHourlyRate: parseFloat(repairLaborRate) || 0,
+      highestTechRate: parseFloat(repairHighestTechRate) > 0 ? parseFloat(repairHighestTechRate) : undefined,
+      laborBurdenPercent: ZEPHYR_STANDARDS.LABOR_BURDEN_PCT,
+      commissionPercent: parseFloat(repairCommissionPercent) || 0,
+      financingFeePercent: parseFloat(repairFinancingFeePercent) || 0,
+      roundUp,
+    });
     return {
-      price: totalPrice,
-      partsTotal,
-      salesTax,
-      subtotal1,
-      markupAmount,
-      subtotal2,
-      directLaborCost,
-      laborBurden,
-      burdenedLaborCost,
-      subtotal3,
-      directCommission,
-      commissionBurden,
-      burdenedCommission,
-      subtotal4,
-      financingFee,
-      cogs,
-      totalBurden: laborBurden + commissionBurden,
-      grossMargin,
-      grossMarginPercent,
-      laborHours: laborHoursVal,
+      price: res.roundedPrice,
+      partsTotal: res.rawParts,
+      salesTax: res.salesTax,
+      subtotal1: res.subtotal1,
+      markupAmount: res.markupAmount,
+      subtotal2: res.subtotal2,
+      directLaborCost: res.directLaborCost,
+      laborBurden: res.laborBurden,
+      burdenedLaborCost: res.burdenedLaborCost,
+      subtotal3: res.subtotal3,
+      directCommission: res.directCommission,
+      commissionBurden: res.commissionBurden,
+      burdenedCommission: res.burdenedCommission,
+      subtotal4: res.subtotal4,
+      financingFee: res.financingFee,
+      cogs: res.cogs,
+      totalBurden: res.laborBurden + res.commissionBurden,
+      grossMargin: res.grossMarginAmount,
+      grossMarginPercent: res.grossMarginPercent,
+      laborHours: parseFloat(repairLaborHours) || 0,
     };
   }, [newRepairCalcMode, newRepairTargetGm, repairMaterialsCost, repairMaterialMarkup, repairLaborRate, repairLaborHours, repairSalesTaxPercent, repairCommissionPercent, repairFinancingFeePercent, repairHighestTechRate, roundUp, repairLaborMode]);
 
@@ -2160,15 +2084,21 @@ export default function PushToServiceTitan() {
                     </div>
                   )}
                   
+                  {!systemValidation.valid && (
+                    <div className="p-3 bg-destructive/10 border border-destructive/30 rounded-lg text-sm text-destructive" data-testid="system-pricing-validation-error">
+                      {systemValidation.errors[0]}
+                    </div>
+                  )}
+
                   <div className="flex items-center justify-between">
                     <div>
                       <p className="text-sm text-muted-foreground">
-                        {selectedCategories.size} categories selected
+                        {selectedCategories.size} categories selected · Mode: {systemCalcMode === "gm" ? `Target GM ${targetGmPercent}%` : `Target M&E ${targetMePercent}%`}
                       </p>
                     </div>
                     <Button 
                       onClick={handlePush}
-                      disabled={!selectedTenantId || selectedCategories.size === 0 || isPushing}
+                      disabled={!selectedTenantId || selectedCategories.size === 0 || isPushing || !systemValidation.valid}
                       className="gap-2"
                       data-testid="button-push-to-servicetitan"
                     >
@@ -2654,15 +2584,21 @@ export default function PushToServiceTitan() {
                       </div>
                     )}
 
+                    {!repairUpdateValidation.valid && (
+                      <div className="p-3 bg-destructive/10 border border-destructive/30 rounded-lg text-sm text-destructive" data-testid="repair-pricing-validation-error">
+                        {repairUpdateValidation.errors[0]}
+                      </div>
+                    )}
+
                     <div className="flex items-center justify-between">
                       <div>
                         <p className="text-sm text-muted-foreground">
-                          {selectedRepairCategories.size} categories selected
+                          {selectedRepairCategories.size} categories selected · Mode: {repairUpdateCalcMode === "gm" ? `Target GM ${repairUpdateTargetGm}%` : `Material Markup ${repairUpdateMaterialMarkup}%`}
                         </p>
                       </div>
                       <Button
                         onClick={handleRepairPush}
-                        disabled={!selectedTenantId || selectedRepairCategories.size === 0 || isRepairPushing}
+                        disabled={!selectedTenantId || selectedRepairCategories.size === 0 || isRepairPushing || !repairUpdateValidation.valid}
                         className="gap-2"
                         data-testid="button-push-repairs-to-servicetitan"
                       >
