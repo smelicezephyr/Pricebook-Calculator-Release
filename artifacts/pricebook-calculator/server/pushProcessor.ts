@@ -1,15 +1,108 @@
 import { storage } from "./storage";
-import { ServiceTitanAPI } from "./servicetitan";
+import {
+  ServiceTitanAPI,
+  ServiceTitanMetricsCollector,
+  type ServiceTitanAPIOptions,
+} from "./servicetitan";
 import { pushProgressEmitter, emitProgress } from "./pushProgress";
-import { pushQueue, withRetry } from "./pushQueue";
+import {
+  pushQueue,
+  classifyError,
+  DEFAULT_LEASE_DURATION_MS,
+  type ClaimedPushJob,
+} from "./pushQueue";
 import type { PushHistory, Tenant } from "@shared/schema";
 import { sendPushCompleteNotification } from "./email";
 
-interface PushParams {
+export const MIN_UPDATE_CONCURRENCY = 1;
+export const MAX_UPDATE_CONCURRENCY = 50;
+export const DEFAULT_UPDATE_CONCURRENCY = 20;
+
+export function resolveUpdateConcurrency(requested?: number): number {
+  const envRaw = process.env.PUSH_UPDATE_CONCURRENCY;
+  const envVal = envRaw ? Number.parseInt(envRaw, 10) : NaN;
+  const candidate =
+    typeof requested === "number" && Number.isFinite(requested)
+      ? Math.round(requested)
+      : Number.isFinite(envVal)
+      ? envVal
+      : DEFAULT_UPDATE_CONCURRENCY;
+  return Math.max(MIN_UPDATE_CONCURRENCY, Math.min(MAX_UPDATE_CONCURRENCY, candidate));
+}
+
+export interface PersistedJobParams {
+  calculationMode?: "me" | "gm" | "markup";
+  targetGmPercent?: number;
+  highestTechRate?: number;
+  numTechs?: number;
+  skipZeroEquipment?: boolean;
+  zeroEquipmentSetZeroPrice?: boolean;
+  skipNoMaterials?: boolean;
+  afterHours?: boolean;
+  afterHoursPricingMultiplier?: number;
+  concurrency?: number;
+  adaptiveConcurrency?: boolean;
+}
+
+export interface OriginalServiceValue {
+  serviceId: number;
+  serviceName: string;
+  originalPrice: number;
+  originalCost: number;
+  newPrice: number;
+  updatedAt: string;
+}
+
+export interface PushMetrics {
+  queueWaitDurationMs: number;
+  totalExecutionDurationMs: number;
+  serviceCatalogDurationMs: number;
+  materialCatalogDurationMs: number;
+  equipmentCatalogDurationMs: number;
+  calculationDurationMs: number;
+  updateDurationMs: number;
+  apiRequestsByOperation: Record<string, number>;
+  retryCount: number;
+  rateLimitCount: number;
+  tokenRefreshCount: number;
+  configuredConcurrency: number;
+  effectiveConcurrency: number;
+  adaptiveAdjustments: number;
+  successfulUpdatesPerSec: number;
+  processedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  ambiguousCount: number;
+  cancelledCount: number;
+  totalCatalogServices: number;
+  matchedServices: number;
+  unverifiableCategoryCount: number;
+}
+
+export interface PushExecutionHooks {
+  apiOptions?: Omit<ServiceTitanAPIOptions, "metrics" | "signal">;
+  queueWaitDurationMs?: number;
+  checkCancelled?: () => Promise<boolean>;
+  onExternalWritesStart?: () => Promise<void>;
+  onBatchPersist?: (snapshot: {
+    processedCount: number;
+    updatedCount: number;
+    skippedCount: number;
+    errorCount: number;
+    ambiguousCount: number;
+    originalValues: string | null;
+    errorMessages: string | null;
+  }) => Promise<void>;
+}
+
+export interface PushParams {
   tenantId: number;
   historyId: number;
   categoryIds: number[];
+  calculationMode?: "me" | "gm";
   targetMePercent: number;
+  targetGmPercent?: number;
   roundUp: boolean;
   salesTaxPercent: number;
   laborMode: string;
@@ -22,516 +115,18 @@ interface PushParams {
   financingFeePercent: number;
   skipZeroEquipment?: boolean;
   zeroEquipmentSetZeroPrice?: boolean;
+  concurrency?: number;
+  adaptiveConcurrency?: boolean;
 }
 
-interface PushResult {
-  processed: number;
-  updated: number;
-  skipped: number;
-  errors: string[];
-  cancelled?: boolean;
-  originalValues: string | null;
-}
-
-export async function processPush(params: PushParams, tenant: Tenant): Promise<PushResult> {
-  const {
-    tenantId,
-    historyId,
-    categoryIds,
-    targetMePercent,
-    roundUp,
-    salesTaxPercent,
-    laborMode,
-    laborPercent,
-    laborHourlyRate,
-    numTechs = 1,
-    laborBurdenPercent,
-    commissionPercent,
-    commissionBurdenPercent,
-    financingFeePercent,
-    skipZeroEquipment = false,
-    zeroEquipmentSetZeroPrice = false,
-  } = params;
-
-  const salesTaxRate = salesTaxPercent / 100;
-  const laborPercentRate = laborPercent / 100;
-  const laborBurdenRate = laborBurdenPercent / 100;
-  const commissionRate = commissionPercent / 100;
-  const commissionBurdenRate = commissionBurdenPercent / 100;
-  const financingRate = financingFeePercent / 100;
-
-  console.log(`[Push] Starting push for tenant ${tenantId} (history ${historyId}), categories: [${categoryIds.join(', ')}], targetMePercent: ${targetMePercent}%, roundUp: ${roundUp}`);
-
-  pushProgressEmitter.startPush(tenantId);
-  pushProgressEmitter.startPhase(tenantId, 'services');
-  emitProgress(tenantId, 'services', 'Starting push...', 0, 100);
-
-  const stApi = new ServiceTitanAPI(tenant);
-  const results: PushResult = {
-    processed: 0,
-    updated: 0,
-    skipped: 0,
-    errors: [],
-    originalValues: null,
-  };
-
-  try {
-    console.log('[Push] Step 1: Fetching services for selected categories...');
-    emitProgress(tenantId, 'services', 'Loading services from selected categories...', 0, categoryIds.length);
-
-    const allServices: any[] = [];
-    let servicesWithMaterials = 0;
-    let servicesWithEquipment = 0;
-
-    const selectedCategorySet = new Set(categoryIds);
-    const seenServiceIds = new Set<number>();
-
-    // Fetch the category tree to understand parent-child relationships
-    // This lets us skip parent categories when their children are also selected,
-    // since the ServiceTitan API's categoryId filter is hierarchical (includes children)
-    let allCategoriesMap = new Map<number, { id: number; parentId?: number | null }>();
-    try {
-      const allCats = await stApi.getCategories();
-      for (const cat of allCats) {
-        allCategoriesMap.set(cat.id, { id: cat.id, parentId: cat.parentId });
-      }
-    } catch (err: any) {
-      console.log(`[Push] Warning: Could not fetch category tree: ${err.message}`);
-    }
-
-    // Determine which categories to actually query:
-    // Skip a selected category if ANY of its children are also selected,
-    // because querying the parent would return those children's services too
-    const categoriesToQuery: number[] = [];
-    for (const catId of categoryIds) {
-      // Check if any other selected category is a child of this one
-      const hasSelectedChild = categoryIds.some(otherId => {
-        if (otherId === catId) return false;
-        // Walk up from otherId to see if it's a descendant of catId
-        let current = allCategoriesMap.get(otherId);
-        while (current && current.parentId) {
-          if (current.parentId === catId) return true;
-          current = allCategoriesMap.get(current.parentId);
-        }
-        return false;
-      });
-      if (!hasSelectedChild) {
-        categoriesToQuery.push(catId);
-      } else {
-        console.log(`[Push] Skipping parent category ${catId} (has selected children)`);
-      }
-    }
-
-    console.log(`[Push] Will query ${categoriesToQuery.length} leaf categories (from ${categoryIds.length} selected)`);
-
-    for (let i = 0; i < categoriesToQuery.length; i++) {
-      const categoryId = categoriesToQuery[i];
-      try {
-        console.log(`[Push] Fetching services for category ${categoryId}...`);
-        const services = await stApi.getServices(categoryId);
-        console.log(`[Push] Category ${categoryId}: found ${services.length} services`);
-        
-        // Debug: Log first service to see category fields
-        if (i === 0 && services.length > 0) {
-          const s = services[0];
-          console.log(`[DEBUG] Sample service: id=${s.id}, categoryId=${s.categoryId}, categories=${JSON.stringify(s.categories)}`);
-        }
-
-        let addedCount = 0;
-        let unverifiableCount = 0;
-        for (const service of services) {
-          // Deduplicate: skip services we've already added from another category query
-          if (seenServiceIds.has(service.id)) {
-            continue;
-          }
-
-          // ServiceTitan's category filter can return a broad/hierarchical result set.
-          // Require category metadata that explicitly matches a selected category;
-          // records without category metadata cannot be safely updated.
-          const serviceCategoryIds = new Set<number>();
-          if (typeof service.categoryId === 'number') {
-            serviceCategoryIds.add(service.categoryId);
-          }
-          if (Array.isArray(service.categories)) {
-            for (const category of service.categories) {
-              if (typeof category?.id === 'number') {
-                serviceCategoryIds.add(category.id);
-              }
-            }
-          }
-          if (serviceCategoryIds.size === 0) {
-            unverifiableCount++;
-            continue;
-          }
-          if (![...serviceCategoryIds].some(id => selectedCategorySet.has(id))) {
-            continue;
-          }
-
-          seenServiceIds.add(service.id);
-          allServices.push(service);
-          addedCount++;
-          if (service.serviceMaterials && service.serviceMaterials.length > 0) {
-            servicesWithMaterials++;
-          }
-          if (service.serviceEquipment && service.serviceEquipment.length > 0) {
-            servicesWithEquipment++;
-          }
-        }
-
-        console.log(`[Push] Category ${categoryId}: ${addedCount} services matched (filtered from ${services.length}; ${unverifiableCount} lacked category metadata)`);
-        emitProgress(tenantId, 'services', `Loaded ${allServices.length} services from ${i + 1}/${categoriesToQuery.length} categories`, i + 1, categoriesToQuery.length);
-      } catch (err: any) {
-        console.log(`[Push] Failed to fetch services for category ${categoryId}: ${err.message}`);
-        results.errors.push(`Failed to fetch category ${categoryId}: ${err.message}`);
-      }
-    }
-
-    console.log(`[Push] Total services found: ${allServices.length} (${servicesWithMaterials} with materials, ${servicesWithEquipment} with equipment)`);
-
-    if (allServices.length === 0) {
-      emitProgress(tenantId, 'complete', 'No services found in selected categories', 0, 0);
-      return results;
-    }
-
-    console.log('[Push] Step 2: Fetching all materials (required for cost lookup)...');
-    pushProgressEmitter.startPhase(tenantId, 'materials');
-    emitProgress(tenantId, 'materials', 'Loading materials catalog...', 0, 100);
-    const materialsStart = Date.now();
-    let materialsPage = 0;
-    const allMaterials = await stApi.getMaterials((page, count) => {
-      materialsPage = page;
-      // Show simple progress without confusing item counts
-      emitProgress(tenantId, 'materials', `Loading materials catalog (page ${page})...`, page * 10, 100);
-    });
-    console.log(`[Push] Materials fetched in ${Date.now() - materialsStart}ms: ${allMaterials.length} items`);
-    emitProgress(tenantId, 'materials', `Loaded ${allMaterials.length} materials`, 100, 100);
-
-    console.log('[Push] Step 3: Fetching all equipment (required for cost lookup)...');
-    pushProgressEmitter.startPhase(tenantId, 'equipment');
-    emitProgress(tenantId, 'equipment', 'Loading equipment catalog...', 0, 100);
-    const equipmentStart = Date.now();
-    let equipmentPage = 0;
-    const allEquipment = await stApi.getEquipment((page, count) => {
-      equipmentPage = page;
-      // Show simple progress without confusing item counts
-      emitProgress(tenantId, 'equipment', `Loading equipment catalog (page ${page})...`, page * 10, 100);
-    });
-    console.log(`[Push] Equipment fetched in ${Date.now() - equipmentStart}ms: ${allEquipment.length} items`);
-    emitProgress(tenantId, 'equipment', `Loaded ${allEquipment.length} equipment`, 100, 100);
-
-    // Use primaryVendor.primarySubAccount.cost when available — this matches what
-    // ServiceTitan's UI displays as "Cost" for the material. The top-level mat.cost
-    // is the base catalog cost which may differ from the vendor sub-account price.
-    const effectiveMaterialCost = (mat: any): number => {
-      const subCost = mat.primaryVendor?.primarySubAccount?.cost;
-      if (typeof subCost === 'number' && subCost > 0) return subCost;
-      return mat.cost || 0;
-    };
-
-    const materialCostMap = new Map<number, number>();
-    for (const mat of allMaterials) {
-      materialCostMap.set(mat.id, effectiveMaterialCost(mat));
-    }
-
-    const equipmentCostMap = new Map<number, number>();
-    // equipmentMaterialsMap: for each equipment skuId, stores its linked material skuIds + quantities
-    const equipmentMaterialsMap = new Map<number, Array<{ skuId: number; qty: number }>>();
-    for (const equip of allEquipment) {
-      equipmentCostMap.set(equip.id, equip.cost || 0);
-
-      // Build linked-materials list for this equipment item.
-      // ST returns them as equipmentMaterials [{skuId, quantity}] when expand=materials is used.
-      // Some API versions return them as an embedded materials [{id, cost, quantity}] instead.
-      const linkedMats: Array<{ skuId: number; qty: number }> = [];
-      if (equip.equipmentMaterials && equip.equipmentMaterials.length > 0) {
-        for (const em of equip.equipmentMaterials) {
-          linkedMats.push({ skuId: em.skuId, qty: em.quantity || 1 });
-        }
-      } else if (equip.materials && equip.materials.length > 0) {
-        for (const em of equip.materials) {
-          linkedMats.push({ skuId: em.id, qty: em.quantity || 1 });
-        }
-      }
-      if (linkedMats.length > 0) {
-        equipmentMaterialsMap.set(equip.id, linkedMats);
-      }
-    }
-
-    console.log(`[Push] Built cost maps: ${materialCostMap.size} materials, ${equipmentCostMap.size} equipment, ${equipmentMaterialsMap.size} equipment items with linked materials`);
-    
-    // Debug: Check if specific material IDs exist in the map (for service 54655766)
-    const debugMaterialIds = [20129943, 178703978, 178846076, 178859067, 178859124, 178859580];
-    for (const matId of debugMaterialIds) {
-      const cost = materialCostMap.get(matId);
-      console.log(`[DEBUG] Material ${matId} in cost map: ${cost !== undefined ? `$${cost}` : 'NOT FOUND'}`);
-    }
-
-    console.log('[Push] Step 4: Processing services...');
-    const totalServices = allServices.length;
-    pushProgressEmitter.startPhase(tenantId, 'updating');
-    emitProgress(tenantId, 'updating', `Processing ${totalServices} services...`, 0, totalServices);
-
-    const originalValues: Array<{ serviceId: number; originalPrice: number; originalCost: number }> = [];
-    let wasCancelled = false;
-
-    pushProgressEmitter.clearCancel(tenantId);
-
-    console.log('[Push] Calculating price updates...');
-    interface PendingUpdate {
-      service: any;
-      roundedPrice: number;
-      roundedCost: number;
-      currentPrice: number;
-      currentCost: number;
-    }
-    const pendingUpdates: PendingUpdate[] = [];
-
-    // Debug target service IDs
-    const DEBUG_SERVICE_IDS = [54655766];
-    
-    for (const service of allServices) {
-      if (results.processed % 50 === 0 && pushProgressEmitter.isCancelled(tenantId)) {
-        wasCancelled = true;
-        console.log(`[Push] Cancelled during calculation at service ${results.processed} of ${totalServices}`);
-        break;
-      }
-
-      results.processed++;
-      
-      const isDebugService = DEBUG_SERVICE_IDS.includes(service.id);
-
-      if (results.processed % 100 === 0 || results.processed === totalServices) {
-        emitProgress(tenantId, 'updating', `Calculating ${results.processed} of ${totalServices} services...`, results.processed, totalServices);
-      }
-      
-      // Debug: Log full structure for target service
-      if (isDebugService) {
-        console.log(`[DEBUG] Service ${service.id} full structure:`, JSON.stringify({
-          id: service.id,
-          name: service.name,
-          price: service.price,
-          cost: service.cost,
-          materials: service.materials,
-          equipment: service.equipment,
-          serviceMaterials: service.serviceMaterials,
-          serviceEquipment: service.serviceEquipment,
-        }, null, 2));
-      }
-
-      let materialsCost = 0;
-      let equipmentCost = 0;
-
-      // --- Materials linked directly to the service ---
-      // Always use the explicit serviceMaterials link list (skuId + qty) with catalog cost lookup.
-      // This is the only source of truth for which materials are actually linked; the expanded
-      // service.materials array can contain false positives (items not truly linked to this service).
-      if (service.serviceMaterials && service.serviceMaterials.length > 0) {
-        for (const mat of service.serviceMaterials) {
-          const cost = materialCostMap.get(mat.skuId) || 0;
-          materialsCost += cost * (mat.quantity || 1);
-          if (isDebugService) {
-            console.log(`[DEBUG] Service ${service.id}: serviceMaterial skuId=${mat.skuId}, qty=${mat.quantity}, lookupCost=${cost}`);
-          }
-        }
-        if (isDebugService) {
-          console.log(`[DEBUG] Service ${service.id}: Direct materials total = $${materialsCost.toFixed(2)}`);
-        }
-      } else if (isDebugService) {
-        console.log(`[DEBUG] Service ${service.id}: No serviceMaterials found`);
-      }
-
-      // --- Equipment linked directly to the service ---
-      // Use the explicit serviceEquipment link list (skuId + qty) with catalog cost lookup.
-      // For each linked equipment, also add the cost of any materials that are linked to that
-      // equipment item in the catalog (equipment's own bill-of-materials).
-      if (service.serviceEquipment && service.serviceEquipment.length > 0) {
-        for (const equip of service.serviceEquipment) {
-          const equipQty = equip.quantity || 1;
-          const cost = equipmentCostMap.get(equip.skuId) || 0;
-          equipmentCost += cost * equipQty;
-          if (isDebugService) {
-            console.log(`[DEBUG] Service ${service.id}: serviceEquipment skuId=${equip.skuId}, qty=${equipQty}, lookupCost=${cost}`);
-          }
-
-          // Add materials linked to this equipment item (equipment's own linked materials)
-          const equipLinkedMats = equipmentMaterialsMap.get(equip.skuId);
-          if (equipLinkedMats && equipLinkedMats.length > 0) {
-            for (const linkedMat of equipLinkedMats) {
-              const matCost = materialCostMap.get(linkedMat.skuId) || 0;
-              const matTotal = matCost * linkedMat.qty * equipQty;
-              materialsCost += matTotal;
-              if (isDebugService) {
-                console.log(`[DEBUG] Service ${service.id}: equipment ${equip.skuId} linked material skuId=${linkedMat.skuId}, matQty=${linkedMat.qty}, equipQty=${equipQty}, matCost=${matCost}, total=${matTotal}`);
-              }
-            }
-            if (isDebugService) {
-              console.log(`[DEBUG] Service ${service.id}: equipment ${equip.skuId} contributed ${equipLinkedMats.length} linked material(s)`);
-            }
-          }
-        }
-        if (isDebugService) {
-          console.log(`[DEBUG] Service ${service.id}: Equipment total = $${equipmentCost.toFixed(2)}, materials after equipment = $${materialsCost.toFixed(2)}`);
-        }
-      } else if (isDebugService) {
-        console.log(`[DEBUG] Service ${service.id}: No serviceEquipment found`);
-      }
-
-      const rawMeCost = materialsCost + equipmentCost;
-      
-      if (isDebugService) {
-        console.log(`[DEBUG] Service ${service.id}: rawMeCost = $${rawMeCost.toFixed(2)} (materials: $${materialsCost.toFixed(2)}, equipment: $${equipmentCost.toFixed(2)})`);
-      }
-
-      // Handle services where equipment cost = $0
-      if (skipZeroEquipment && equipmentCost === 0) {
-        if (zeroEquipmentSetZeroPrice) {
-          // Actively push $0 as the static price for this service
-          const currentPrice = service.price || 0;
-          const currentCost = service.cost || 0;
-          if (currentPrice !== 0) {
-            pendingUpdates.push({ service, roundedPrice: 0, roundedCost: 0, currentPrice, currentCost });
-          }
-        } else {
-          // Skip entirely
-          if (results.skipped < 10) {
-            console.log(`[Push] Skipping service ${service.id} (${service.name?.substring(0, 30)}): equipment = $0 (materials: $${materialsCost.toFixed(2)})`);
-          } else if (results.skipped === 10) {
-            console.log(`[Push] (Suppressing further skip logs...)`);
-          }
-          results.skipped++;
-        }
-        continue;
-      }
-
-      const tax = rawMeCost * salesTaxRate;
-      const totalMe = rawMeCost + tax;
-      const newPrice = totalMe / (targetMePercent / 100);
-
-      let laborCost = 0;
-      if (laborMode === 'hours') {
-        const hours = service.hours || 0;
-        laborCost = (hours * numTechs * laborHourlyRate) * (1 + laborBurdenRate);
-      } else {
-        laborCost = (newPrice * laborPercentRate) * (1 + laborBurdenRate);
-      }
-
-      const commissionCost = (newPrice * commissionRate) * (1 + commissionBurdenRate);
-      const financingCost = newPrice * financingRate;
-      const estimatedLabor = laborCost + commissionCost + tax + financingCost;
-
-      const roundedPrice = roundUp ? Math.ceil(newPrice) : Math.round(newPrice * 100) / 100;
-      const roundedCost = Math.round(estimatedLabor * 100) / 100;
-
-      const currentPrice = service.price || 0;
-      const currentCost = service.cost || 0;
-      const priceChanged = Math.abs(roundedPrice - currentPrice) > 0.01;
-      const costChanged = Math.abs(roundedCost - currentCost) > 0.01;
-
-      if (priceChanged || costChanged) {
-        pendingUpdates.push({ service, roundedPrice, roundedCost, currentPrice, currentCost });
-      }
-    }
-
-    console.log(`[Push] ${pendingUpdates.length} services need updates, ${results.skipped} skipped (no M&E)`);
-
-    if (wasCancelled) {
-      pushProgressEmitter.clearCancel(tenantId);
-      console.log(`[Push] Cancelled during calculation phase`);
-      emitProgress(tenantId, 'cancelled', `Push cancelled during calculation. No services were updated.`, 0, totalServices);
-      results.cancelled = true;
-      return results;
-    }
-
-    const CONCURRENCY = 50;
-    let completedUpdates = 0;
-
-    emitProgress(tenantId, 'updating', `Updating ${pendingUpdates.length} services (${CONCURRENCY} at a time)...`, 0, pendingUpdates.length);
-
-    for (let i = 0; i < pendingUpdates.length; i += CONCURRENCY) {
-      if (pushProgressEmitter.isCancelled(tenantId)) {
-        wasCancelled = true;
-        console.log(`[Push] Cancelled at batch ${Math.floor(i / CONCURRENCY) + 1}`);
-        break;
-      }
-
-      const batch = pendingUpdates.slice(i, i + CONCURRENCY);
-
-      const batchResults = await Promise.allSettled(
-        batch.map(async (update) => {
-          const originalEntry = {
-            serviceId: update.service.id,
-            serviceName: update.service.name ?? "",
-            originalPrice: update.currentPrice,
-            originalCost: update.currentCost,
-            newPrice: update.roundedPrice,
-          };
-
-          // Note: ServiceTitan's 'cost' field (Estimated Labor Cost) is calculated internally
-          // based on Hours and their labor rate settings - it cannot be updated via API.
-          // We only update 'price' (Static Price) which is what the M&E calculation targets.
-          await withRetry(
-            () => stApi.updateService(update.service.id, {
-              price: update.roundedPrice
-            }),
-            3,
-            1000
-          );
-
-          return { success: true, originalEntry, update };
-        })
-      );
-
-      for (const result of batchResults) {
-        if (result.status === 'fulfilled') {
-          results.updated++;
-          originalValues.push(result.value.originalEntry);
-
-          if (results.updated <= 3) {
-            const u = result.value.update;
-            console.log(`[Push] Updated service "${u.service.name}": price $${u.currentPrice} -> $${u.roundedPrice}`);
-          }
-        } else {
-          results.errors.push(`Failed to update service: ${result.reason?.message || 'Unknown error'}`);
-        }
-      }
-
-      completedUpdates = Math.min(i + CONCURRENCY, pendingUpdates.length);
-      emitProgress(tenantId, 'updating', `Updated ${completedUpdates} of ${pendingUpdates.length} services...`, completedUpdates, pendingUpdates.length);
-    }
-
-    pushProgressEmitter.clearCancel(tenantId);
-
-    if (wasCancelled) {
-      console.log(`[Push] Cancelled: ${results.processed} processed, ${results.updated} updated before cancellation`);
-      emitProgress(tenantId, 'cancelled', `Push cancelled. Updated ${results.updated} services before stopping.`, results.updated, totalServices);
-      results.cancelled = true;
-      results.originalValues = originalValues.length > 0 ? JSON.stringify(originalValues) : null;
-      return results;
-    }
-
-    console.log(`[Push] Completed: ${results.processed} processed, ${results.updated} updated, ${results.skipped} skipped (no M&E), ${results.errors.length} errors`);
-
-    const successMessage = results.errors.length > 0
-      ? `Completed with ${results.errors.length} errors. Updated ${results.updated} of ${results.processed} services (${results.skipped} skipped - no M&E).`
-      : `Successfully updated ${results.updated} of ${results.processed} services (${results.skipped} skipped - no M&E).`;
-    emitProgress(tenantId, 'complete', successMessage, results.updated, results.processed);
-
-    results.originalValues = originalValues.length > 0 ? JSON.stringify(originalValues) : null;
-    return results;
-
-  } catch (err: any) {
-    emitProgress(tenantId, 'error', `Push failed: ${err.message}`, 0, 0);
-    throw err;
-  }
-}
-
-// ─── Repair Push ──────────────────────────────────────────────────────────────
-
-interface RepairPushParams {
+export interface RepairPushParams {
   tenantId: number;
   historyId: number;
   categoryIds: number[];
+  calculationMode?: "markup" | "gm";
   materialMarkupPercent: number;
+  targetGmPercent?: number;
+  highestTechRate?: number;
   salesTaxPercent: number;
   laborMode: string;
   laborHourlyRate: number;
@@ -544,14 +139,778 @@ interface RepairPushParams {
   skipNoMaterials?: boolean;
   afterHours?: boolean;
   afterHoursPricingMultiplier?: number;
+  concurrency?: number;
+  adaptiveConcurrency?: boolean;
 }
 
-export async function processRepairPush(params: RepairPushParams, tenant: Tenant): Promise<PushResult> {
+export interface PushResult {
+  processed: number;
+  updated: number;
+  skipped: number;
+  failed: number;
+  ambiguous: number;
+  cancelledCount: number;
+  errors: string[];
+  cancelled?: boolean;
+  originalValues: string | null;
+  metrics: PushMetrics;
+}
+
+/**
+ * Expand selected category IDs to include all active descendant subcategories
+ * using the fetched category hierarchy. Prevents missing nested services while
+ * strictly constraining updates to selected branches.
+ */
+export function expandCategorySelection(
+  selectedCategoryIds: number[],
+  allCategories: Array<{ id: number; parentId?: number | null }>,
+): Set<number> {
+  const expanded = new Set<number>(selectedCategoryIds);
+  const childrenByParent = new Map<number, number[]>();
+
+  for (const cat of allCategories) {
+    if (typeof cat.parentId === "number") {
+      const list = childrenByParent.get(cat.parentId);
+      if (list) list.push(cat.id);
+      else childrenByParent.set(cat.parentId, [cat.id]);
+    }
+  }
+
+  const queue = [...selectedCategoryIds];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const children = childrenByParent.get(current);
+    if (!children) continue;
+    for (const childId of children) {
+      if (!expanded.has(childId)) {
+        expanded.add(childId);
+        queue.push(childId);
+      }
+    }
+  }
+
+  return expanded;
+}
+
+/**
+ * Filter a single-pass service catalog locally with strict category membership
+ * validation and service ID deduplication.
+ * - Excludes services whose category membership cannot be established.
+ * - Excludes services outside the expanded selected category set.
+ * - Deduplicates by ServiceTitan service ID.
+ */
+export function filterCatalogServicesLocally<T extends {
+  id: number;
+  categoryId?: number;
+  categories?: Array<{ id?: number }>;
+}>(
+  fetchedServices: T[],
+  expandedCategorySet: Set<number>,
+): { matched: T[]; unverifiableCount: number } {
+  const matched: T[] = [];
+  const seenServiceIds = new Set<number>();
+  let unverifiableCount = 0;
+
+  for (const service of fetchedServices) {
+    if (seenServiceIds.has(service.id)) {
+      continue;
+    }
+
+    const serviceCategoryIds = new Set<number>();
+    if (typeof service.categoryId === "number") {
+      serviceCategoryIds.add(service.categoryId);
+    }
+    if (Array.isArray(service.categories)) {
+      for (const category of service.categories) {
+        if (typeof category?.id === "number") {
+          serviceCategoryIds.add(category.id);
+        }
+      }
+    }
+
+    if (serviceCategoryIds.size === 0) {
+      unverifiableCount++;
+      continue;
+    }
+
+    let inSelected = false;
+    for (const id of serviceCategoryIds) {
+      if (expandedCategorySet.has(id)) {
+        inSelected = true;
+        break;
+      }
+    }
+    if (!inSelected) {
+      continue;
+    }
+
+    seenServiceIds.add(service.id);
+    matched.push(service);
+  }
+
+  return { matched, unverifiableCount };
+}
+
+function buildCostMaps(allMaterials: any[], allEquipment: any[]) {
+  // Use primaryVendor.primarySubAccount.cost when available — matches ServiceTitan UI "Cost"
+  const effectiveMaterialCost = (mat: any): number => {
+    const subCost = mat.primaryVendor?.primarySubAccount?.cost;
+    if (typeof subCost === "number" && subCost > 0) return subCost;
+    return mat.cost || 0;
+  };
+
+  const materialCostMap = new Map<number, number>();
+  for (const mat of allMaterials) {
+    materialCostMap.set(mat.id, effectiveMaterialCost(mat));
+  }
+
+  const equipmentCostMap = new Map<number, number>();
+  const equipmentMaterialsMap = new Map<number, Array<{ skuId: number; qty: number }>>();
+  for (const equip of allEquipment) {
+    equipmentCostMap.set(equip.id, equip.cost || 0);
+    const linkedMats: Array<{ skuId: number; qty: number }> = [];
+    if (equip.equipmentMaterials && equip.equipmentMaterials.length > 0) {
+      for (const em of equip.equipmentMaterials) {
+        linkedMats.push({ skuId: em.skuId, qty: em.quantity || 1 });
+      }
+    } else if (equip.materials && equip.materials.length > 0) {
+      for (const em of equip.materials) {
+        linkedMats.push({ skuId: em.id, qty: em.quantity || 1 });
+      }
+    }
+    if (linkedMats.length > 0) {
+      equipmentMaterialsMap.set(equip.id, linkedMats);
+    }
+  }
+
+  return { materialCostMap, equipmentCostMap, equipmentMaterialsMap };
+}
+
+async function fetchCatalogSinglePass(
+  stApi: ServiceTitanAPI,
+  tenantId: number,
+  categoryIds: number[],
+  logPrefix: string,
+): Promise<{
+  allServices: any[];
+  totalCatalogServices: number;
+  unverifiableCount: number;
+  serviceCatalogDurationMs: number;
+}> {
+  const servicesStart = Date.now();
+  let expandedCategorySet = new Set<number>(categoryIds);
+
+  try {
+    const allCats = await stApi.getCategories();
+    expandedCategorySet = expandCategorySelection(categoryIds, allCats);
+  } catch (err: any) {
+    console.log(`[${logPrefix}] Warning: Could not fetch category tree for descendant expansion: ${err.message}`);
+  }
+
+  // ServiceTitan's /pricebook/v2/.../services endpoint ignores categoryId query filters
+  // and returns the full tenant catalog on every call. Fetch once and filter locally.
+  const fetchedServices = await stApi.getServices(undefined, (page, count) => {
+    emitProgress(
+      tenantId,
+      "services",
+      `Loading services catalog (page ${page}, ${count} loaded)...`,
+      Math.min(page * 5, 95),
+      100,
+    );
+  });
+
+  const { matched: allServices, unverifiableCount } = filterCatalogServicesLocally(
+    fetchedServices,
+    expandedCategorySet,
+  );
+  const serviceCatalogDurationMs = Date.now() - servicesStart;
+
+  console.log(
+    `[${logPrefix}] Single-pass catalog fetched in ${serviceCatalogDurationMs}ms: ${allServices.length} matched across ${categoryIds.length} selected (${expandedCategorySet.size} with descendants) from ${fetchedServices.length} total (${unverifiableCount} lacked category metadata)`,
+  );
+  emitProgress(
+    tenantId,
+    "services",
+    `Matched ${allServices.length} services across ${categoryIds.length} selected categories`,
+    100,
+    100,
+  );
+
+  return {
+    allServices,
+    totalCatalogServices: fetchedServices.length,
+    unverifiableCount,
+    serviceCatalogDurationMs,
+  };
+}
+
+interface PendingPriceUpdate {
+  service: any;
+  roundedPrice: number;
+  currentPrice: number;
+  currentCost: number;
+}
+
+async function executeUpdatesWithAdaptiveConcurrency(params: {
+  stApi: ServiceTitanAPI;
+  metricsCollector: ServiceTitanMetricsCollector;
+  tenantId: number;
+  pendingUpdates: PendingPriceUpdate[];
+  configuredConcurrency: number;
+  adaptiveConcurrency: boolean;
+  results: PushResult;
+  originalValues: OriginalServiceValue[];
+  checkCancelled: () => Promise<boolean>;
+  hooks?: PushExecutionHooks;
+}): Promise<{ wasCancelled: boolean; updateDurationMs: number; effectiveConcurrency: number; adaptiveAdjustments: number }> {
+  const {
+    stApi,
+    metricsCollector,
+    tenantId,
+    pendingUpdates,
+    configuredConcurrency,
+    adaptiveConcurrency,
+    results,
+    originalValues,
+    checkCancelled,
+    hooks,
+  } = params;
+
+  const updateStart = Date.now();
+  let currentConcurrency = configuredConcurrency;
+  const adaptiveFloor = Math.min(configuredConcurrency, 5);
+  let cleanStreak = 0;
+  let adaptiveAdjustments = 0;
+  let totalBatchConcurrencySum = 0;
+  let batchCount = 0;
+  let wasCancelled = false;
+
+  if (pendingUpdates.length > 0 && hooks?.onExternalWritesStart) {
+    await hooks.onExternalWritesStart();
+  }
+
+  pushProgressEmitter.startPhase(tenantId, "updating");
+  emitProgress(
+    tenantId,
+    "updating",
+    `Updating ${pendingUpdates.length} services (${currentConcurrency} at a time)...`,
+    0,
+    pendingUpdates.length,
+  );
+
+  let cursor = 0;
+  while (cursor < pendingUpdates.length) {
+    if (await checkCancelled()) {
+      wasCancelled = true;
+      results.cancelledCount = pendingUpdates.length - cursor;
+      break;
+    }
+
+    const batchSize = currentConcurrency;
+    const batch = pendingUpdates.slice(cursor, cursor + batchSize);
+    cursor += batch.length;
+    batchCount++;
+    totalBatchConcurrencySum += batch.length;
+
+    const rateLimitsBefore = metricsCollector.rateLimitCount;
+
+    const batchResults = await Promise.allSettled(
+      batch.map(async (update) => {
+        // Only write authorized writable 'price' field; never write read-only 'cost'.
+        // Retries are handled strictly inside ServiceTitanAPI.request() (no nested retry).
+        await stApi.updateService(update.service.id, {
+          price: update.roundedPrice,
+        });
+        const originalEntry: OriginalServiceValue = {
+          serviceId: update.service.id,
+          serviceName: update.service.name ?? update.service.displayName ?? "",
+          originalPrice: update.currentPrice,
+          originalCost: update.currentCost,
+          newPrice: update.roundedPrice,
+          updatedAt: new Date().toISOString(),
+        };
+        return { originalEntry, update };
+      }),
+    );
+
+    let batchErrors = 0;
+    for (let idx = 0; idx < batchResults.length; idx++) {
+      const result = batchResults[idx];
+      const item = batch[idx];
+      if (result.status === "fulfilled") {
+        results.updated++;
+        originalValues.push(result.value.originalEntry);
+      } else {
+        batchErrors++;
+        const classification = classifyError(result.reason);
+        if (classification.isAmbiguous) {
+          results.ambiguous++;
+          results.errors.push(
+            `Ambiguous update outcome for service ${item.service.id}: ${result.reason?.message || "Unknown network/timeout error"}`,
+          );
+        } else {
+          results.failed++;
+          results.errors.push(
+            `Failed to update service ${item.service.id}: ${result.reason?.message || "Unknown error"}`,
+          );
+        }
+      }
+    }
+
+    const newRateLimits = metricsCollector.rateLimitCount - rateLimitsBefore;
+    if (adaptiveConcurrency) {
+      if (newRateLimits > 0) {
+        const nextConcurrency = Math.max(adaptiveFloor, Math.floor(currentConcurrency / 2));
+        if (nextConcurrency !== currentConcurrency) {
+          currentConcurrency = nextConcurrency;
+          adaptiveAdjustments++;
+        }
+        cleanStreak = 0;
+      } else if (batchErrors === 0) {
+        cleanStreak++;
+        if (cleanStreak >= 3 && currentConcurrency < configuredConcurrency) {
+          currentConcurrency = Math.min(configuredConcurrency, currentConcurrency + 2);
+          adaptiveAdjustments++;
+          cleanStreak = 0;
+        }
+      } else {
+        cleanStreak = 0;
+      }
+    }
+
+    if (hooks?.onBatchPersist) {
+      await hooks.onBatchPersist({
+        processedCount: results.processed,
+        updatedCount: results.updated,
+        skippedCount: results.skipped,
+        errorCount: results.errors.length,
+        ambiguousCount: results.ambiguous,
+        originalValues: originalValues.length > 0 ? JSON.stringify(originalValues) : null,
+        errorMessages: results.errors.length > 0 ? JSON.stringify(results.errors) : null,
+      });
+    }
+
+    emitProgress(
+      tenantId,
+      "updating",
+      `Updated ${cursor} of ${pendingUpdates.length} services...`,
+      cursor,
+      pendingUpdates.length,
+    );
+  }
+
+  const updateDurationMs = Date.now() - updateStart;
+  const effectiveConcurrency =
+    batchCount > 0 ? Number((totalBatchConcurrencySum / batchCount).toFixed(2)) : configuredConcurrency;
+
+  return { wasCancelled, updateDurationMs, effectiveConcurrency, adaptiveAdjustments };
+}
+
+function finalizeMetrics(input: {
+  queueWaitDurationMs: number;
+  totalExecutionDurationMs: number;
+  serviceCatalogDurationMs: number;
+  materialCatalogDurationMs: number;
+  equipmentCatalogDurationMs: number;
+  calculationDurationMs: number;
+  updateDurationMs: number;
+  metricsCollector: ServiceTitanMetricsCollector;
+  configuredConcurrency: number;
+  effectiveConcurrency: number;
+  adaptiveAdjustments: number;
+  results: PushResult;
+  totalCatalogServices: number;
+  matchedServices: number;
+  unverifiableCategoryCount: number;
+}): PushMetrics {
+  const apiSnapshot = input.metricsCollector.snapshot();
+  const totalSec = Math.max(input.totalExecutionDurationMs / 1000, 0.001);
+  return {
+    queueWaitDurationMs: input.queueWaitDurationMs,
+    totalExecutionDurationMs: input.totalExecutionDurationMs,
+    serviceCatalogDurationMs: input.serviceCatalogDurationMs,
+    materialCatalogDurationMs: input.materialCatalogDurationMs,
+    equipmentCatalogDurationMs: input.equipmentCatalogDurationMs,
+    calculationDurationMs: input.calculationDurationMs,
+    updateDurationMs: input.updateDurationMs,
+    apiRequestsByOperation: apiSnapshot.apiRequestsByOperation,
+    retryCount: apiSnapshot.retryCount,
+    rateLimitCount: apiSnapshot.rateLimitCount,
+    tokenRefreshCount: apiSnapshot.tokenRefreshCount,
+    configuredConcurrency: input.configuredConcurrency,
+    effectiveConcurrency: input.effectiveConcurrency,
+    adaptiveAdjustments: input.adaptiveAdjustments,
+    successfulUpdatesPerSec: Number((input.results.updated / totalSec).toFixed(2)),
+    processedCount: input.results.processed,
+    updatedCount: input.results.updated,
+    skippedCount: input.results.skipped,
+    failedCount: input.results.failed,
+    ambiguousCount: input.results.ambiguous,
+    cancelledCount: input.results.cancelledCount,
+    totalCatalogServices: input.totalCatalogServices,
+    matchedServices: input.matchedServices,
+    unverifiableCategoryCount: input.unverifiableCategoryCount,
+  };
+}
+
+export async function processPush(
+  params: PushParams,
+  tenant: Tenant,
+  hooks?: PushExecutionHooks,
+): Promise<PushResult> {
   const {
     tenantId,
     historyId,
     categoryIds,
+    calculationMode = "me",
+    targetMePercent,
+    targetGmPercent,
+    roundUp,
+    salesTaxPercent,
+    laborMode,
+    laborPercent,
+    laborHourlyRate,
+    numTechs = 1,
+    laborBurdenPercent,
+    commissionPercent,
+    commissionBurdenPercent,
+    financingFeePercent,
+    skipZeroEquipment = false,
+    zeroEquipmentSetZeroPrice = false,
+    concurrency,
+    adaptiveConcurrency = true,
+  } = params;
+
+  const configuredConcurrency = resolveUpdateConcurrency(concurrency);
+  const execStart = Date.now();
+  const queueWaitDurationMs = hooks?.queueWaitDurationMs ?? 0;
+  const metricsCollector = new ServiceTitanMetricsCollector();
+
+  const salesTaxRate = salesTaxPercent / 100;
+  const laborPercentRate = laborPercent / 100;
+  const laborBurdenRate = laborBurdenPercent / 100;
+  const commissionRate = commissionPercent / 100;
+  const commissionBurdenRate = commissionBurdenPercent / 100;
+  const financingRate = financingFeePercent / 100;
+
+  console.log(
+    `[Push] Starting push for tenant ${tenantId} (history ${historyId}), categories: [${categoryIds.join(", ")}], targetMePercent: ${targetMePercent}%, roundUp: ${roundUp}, concurrency: ${configuredConcurrency}`,
+  );
+
+  pushProgressEmitter.startPush(tenantId);
+  pushProgressEmitter.startPhase(tenantId, "services");
+  emitProgress(tenantId, "services", "Starting push...", 0, 100);
+
+  const stApi = new ServiceTitanAPI(tenant, {
+    ...(hooks?.apiOptions ?? {}),
+    metrics: metricsCollector,
+  });
+
+  const checkCancelled = async (): Promise<boolean> => {
+    if (pushProgressEmitter.isCancelled(tenantId)) return true;
+    if (hooks?.checkCancelled) return hooks.checkCancelled();
+    return false;
+  };
+
+  const results: PushResult = {
+    processed: 0,
+    updated: 0,
+    skipped: 0,
+    failed: 0,
+    ambiguous: 0,
+    cancelledCount: 0,
+    errors: [],
+    originalValues: null,
+    metrics: {} as PushMetrics,
+  };
+
+  let serviceCatalogDurationMs = 0;
+  let materialCatalogDurationMs = 0;
+  let equipmentCatalogDurationMs = 0;
+  let calculationDurationMs = 0;
+  let updateDurationMs = 0;
+  let totalCatalogServices = 0;
+  let matchedServices = 0;
+  let unverifiableCategoryCount = 0;
+  let effectiveConcurrency = configuredConcurrency;
+  let adaptiveAdjustments = 0;
+
+  try {
+    emitProgress(tenantId, "services", "Loading services catalog...", 0, 100);
+
+    const catalogRes = await fetchCatalogSinglePass(stApi, tenantId, categoryIds, "Push");
+    const allServices = catalogRes.allServices;
+    serviceCatalogDurationMs = catalogRes.serviceCatalogDurationMs;
+    totalCatalogServices = catalogRes.totalCatalogServices;
+    matchedServices = allServices.length;
+    unverifiableCategoryCount = catalogRes.unverifiableCount;
+
+    if (allServices.length === 0) {
+      emitProgress(tenantId, "complete", "No services found in selected categories", 0, 0);
+      results.metrics = finalizeMetrics({
+        queueWaitDurationMs,
+        totalExecutionDurationMs: Date.now() - execStart,
+        serviceCatalogDurationMs,
+        materialCatalogDurationMs,
+        equipmentCatalogDurationMs,
+        calculationDurationMs,
+        updateDurationMs,
+        metricsCollector,
+        configuredConcurrency,
+        effectiveConcurrency,
+        adaptiveAdjustments,
+        results,
+        totalCatalogServices,
+        matchedServices,
+        unverifiableCategoryCount,
+      });
+      return results;
+    }
+
+    pushProgressEmitter.startPhase(tenantId, "materials");
+    emitProgress(tenantId, "materials", "Loading materials catalog...", 0, 100);
+    const materialsStart = Date.now();
+    const allMaterials = await stApi.getMaterials((page) => {
+      emitProgress(tenantId, "materials", `Loading materials catalog (page ${page})...`, Math.min(page * 10, 95), 100);
+    });
+    materialCatalogDurationMs = Date.now() - materialsStart;
+    emitProgress(tenantId, "materials", `Loaded ${allMaterials.length} materials`, 100, 100);
+
+    pushProgressEmitter.startPhase(tenantId, "equipment");
+    emitProgress(tenantId, "equipment", "Loading equipment catalog...", 0, 100);
+    const equipmentStart = Date.now();
+    const allEquipment = await stApi.getEquipment((page) => {
+      emitProgress(tenantId, "equipment", `Loading equipment catalog (page ${page})...`, Math.min(page * 10, 95), 100);
+    });
+    equipmentCatalogDurationMs = Date.now() - equipmentStart;
+    emitProgress(tenantId, "equipment", `Loaded ${allEquipment.length} equipment`, 100, 100);
+
+    const { materialCostMap, equipmentCostMap, equipmentMaterialsMap } = buildCostMaps(allMaterials, allEquipment);
+
+    const calcStart = Date.now();
+    const totalServices = allServices.length;
+    pushProgressEmitter.startPhase(tenantId, "updating");
+    emitProgress(tenantId, "updating", `Processing ${totalServices} services...`, 0, totalServices);
+
+    const originalValues: OriginalServiceValue[] = [];
+    let wasCancelled = false;
+    pushProgressEmitter.clearCancel(tenantId);
+
+    const pendingUpdates: PendingPriceUpdate[] = [];
+
+    for (const service of allServices) {
+      if (results.processed % 50 === 0 && (await checkCancelled())) {
+        wasCancelled = true;
+        break;
+      }
+
+      results.processed++;
+
+      if (results.processed % 100 === 0 || results.processed === totalServices) {
+        emitProgress(
+          tenantId,
+          "updating",
+          `Calculating ${results.processed} of ${totalServices} services...`,
+          results.processed,
+          totalServices,
+        );
+      }
+
+      let materialsCost = 0;
+      let equipmentCost = 0;
+
+      if (service.serviceMaterials && service.serviceMaterials.length > 0) {
+        for (const mat of service.serviceMaterials) {
+          const cost = materialCostMap.get(mat.skuId) || 0;
+          materialsCost += cost * (mat.quantity || 1);
+        }
+      }
+
+      if (service.serviceEquipment && service.serviceEquipment.length > 0) {
+        for (const equip of service.serviceEquipment) {
+          const equipQty = equip.quantity || 1;
+          const cost = equipmentCostMap.get(equip.skuId) || 0;
+          equipmentCost += cost * equipQty;
+
+          const equipLinkedMats = equipmentMaterialsMap.get(equip.skuId);
+          if (equipLinkedMats && equipLinkedMats.length > 0) {
+            for (const linkedMat of equipLinkedMats) {
+              const matCost = materialCostMap.get(linkedMat.skuId) || 0;
+              materialsCost += matCost * linkedMat.qty * equipQty;
+            }
+          }
+        }
+      }
+
+      const rawMeCost = materialsCost + equipmentCost;
+
+      if (skipZeroEquipment && equipmentCost === 0) {
+        if (zeroEquipmentSetZeroPrice) {
+          const currentPrice = service.price || 0;
+          const currentCost = service.cost || 0;
+          if (currentPrice !== 0) {
+            pendingUpdates.push({ service, roundedPrice: 0, currentPrice, currentCost });
+          }
+        } else {
+          results.skipped++;
+        }
+        continue;
+      }
+
+      const tax = rawMeCost * salesTaxRate;
+      const totalMe = rawMeCost + tax;
+
+      let newPrice = 0;
+      let laborCost = 0;
+
+      if (calculationMode === "gm") {
+        // System GM calculator formula — matches AutoMECalculator.tsx exactly
+        const g = (targetGmPercent ?? targetMePercent) / 100;
+        const c = commissionRate * (1 + commissionBurdenRate);
+        const f = financingRate;
+        if (laborMode === "hours") {
+          const hours = service.hours || 0;
+          laborCost = hours * numTechs * laborHourlyRate * (1 + laborBurdenRate);
+          const denom = 1 - g - c - f;
+          newPrice = denom > 0 ? (totalMe + laborCost) / denom : 0;
+        } else {
+          const lp = laborPercentRate * (1 + laborBurdenRate);
+          const denom = 1 - g - c - f - lp;
+          newPrice = denom > 0 ? totalMe / denom : 0;
+          laborCost = newPrice * lp;
+        }
+      } else {
+        newPrice = totalMe / (targetMePercent / 100);
+        if (laborMode === "hours") {
+          const hours = service.hours || 0;
+          laborCost = hours * numTechs * laborHourlyRate * (1 + laborBurdenRate);
+        } else {
+          laborCost = newPrice * laborPercentRate * (1 + laborBurdenRate);
+        }
+      }
+
+      const commissionCost = newPrice * commissionRate * (1 + commissionBurdenRate);
+      const financingCost = newPrice * financingRate;
+      const estimatedLabor = laborCost + commissionCost + tax + financingCost;
+
+      const roundedPrice = roundUp ? Math.ceil(newPrice) : Math.round(newPrice * 100) / 100;
+      const roundedCost = Math.round(estimatedLabor * 100) / 100;
+
+      const currentPrice = service.price || 0;
+      const currentCost = service.cost || 0;
+      const priceChanged = Math.abs(roundedPrice - currentPrice) > 0.01;
+      const costChanged = Math.abs(roundedCost - currentCost) > 0.01;
+
+      if (priceChanged || costChanged) {
+        pendingUpdates.push({ service, roundedPrice, currentPrice, currentCost });
+      }
+    }
+
+    calculationDurationMs = Date.now() - calcStart;
+
+    if (wasCancelled) {
+      pushProgressEmitter.clearCancel(tenantId);
+      emitProgress(tenantId, "cancelled", "Push cancelled during calculation. No services were updated.", 0, totalServices);
+      results.cancelled = true;
+      results.cancelledCount = totalServices - results.processed;
+      results.metrics = finalizeMetrics({
+        queueWaitDurationMs,
+        totalExecutionDurationMs: Date.now() - execStart,
+        serviceCatalogDurationMs,
+        materialCatalogDurationMs,
+        equipmentCatalogDurationMs,
+        calculationDurationMs,
+        updateDurationMs,
+        metricsCollector,
+        configuredConcurrency,
+        effectiveConcurrency,
+        adaptiveAdjustments,
+        results,
+        totalCatalogServices,
+        matchedServices,
+        unverifiableCategoryCount,
+      });
+      return results;
+    }
+
+    const updateOutcome = await executeUpdatesWithAdaptiveConcurrency({
+      stApi,
+      metricsCollector,
+      tenantId,
+      pendingUpdates,
+      configuredConcurrency,
+      adaptiveConcurrency,
+      results,
+      originalValues,
+      checkCancelled,
+      hooks,
+    });
+
+    wasCancelled = updateOutcome.wasCancelled;
+    updateDurationMs = updateOutcome.updateDurationMs;
+    effectiveConcurrency = updateOutcome.effectiveConcurrency;
+    adaptiveAdjustments = updateOutcome.adaptiveAdjustments;
+
+    pushProgressEmitter.clearCancel(tenantId);
+    results.originalValues = originalValues.length > 0 ? JSON.stringify(originalValues) : null;
+
+    if (wasCancelled) {
+      emitProgress(
+        tenantId,
+        "cancelled",
+        `Push cancelled. Updated ${results.updated} services before stopping.`,
+        results.updated,
+        totalServices,
+      );
+      results.cancelled = true;
+    } else {
+      const successMessage =
+        results.errors.length > 0
+          ? `Completed with ${results.errors.length} errors. Updated ${results.updated} of ${results.processed} services (${results.skipped} skipped - no M&E).`
+          : `Successfully updated ${results.updated} of ${results.processed} services (${results.skipped} skipped - no M&E).`;
+      emitProgress(tenantId, "complete", successMessage, results.updated, results.processed);
+    }
+
+    results.metrics = finalizeMetrics({
+      queueWaitDurationMs,
+      totalExecutionDurationMs: Date.now() - execStart,
+      serviceCatalogDurationMs,
+      materialCatalogDurationMs,
+      equipmentCatalogDurationMs,
+      calculationDurationMs,
+      updateDurationMs,
+      metricsCollector,
+      configuredConcurrency,
+      effectiveConcurrency,
+      adaptiveAdjustments,
+      results,
+      totalCatalogServices,
+      matchedServices,
+      unverifiableCategoryCount,
+    });
+
+    return results;
+  } catch (err: any) {
+    emitProgress(tenantId, "error", `Push failed: ${err.message}`, 0, 0);
+    throw err;
+  }
+}
+
+// ─── Repair Push ──────────────────────────────────────────────────────────────
+
+export async function processRepairPush(
+  params: RepairPushParams,
+  tenant: Tenant,
+  hooks?: PushExecutionHooks,
+): Promise<PushResult> {
+  const {
+    tenantId,
+    historyId,
+    categoryIds,
+    calculationMode = "markup",
     materialMarkupPercent,
+    targetGmPercent,
+    highestTechRate,
     salesTaxPercent,
     laborMode,
     laborHourlyRate: baseLaborHourlyRate,
@@ -563,150 +922,129 @@ export async function processRepairPush(params: RepairPushParams, tenant: Tenant
     skipNoMaterials = false,
     afterHours = false,
     afterHoursPricingMultiplier = 1,
+    concurrency,
+    adaptiveConcurrency = true,
   } = params;
 
-  // After Hours: 1.5× labor rate; separate pricing multiplier applied to final price
-  const laborHourlyRate = afterHours ? baseLaborHourlyRate * 1.5 : baseLaborHourlyRate;
+  const configuredConcurrency = resolveUpdateConcurrency(concurrency);
+  const execStart = Date.now();
+  const queueWaitDurationMs = hooks?.queueWaitDurationMs ?? 0;
+  const metricsCollector = new ServiceTitanMetricsCollector();
 
+  const laborHourlyRate = afterHours ? baseLaborHourlyRate * 1.5 : baseLaborHourlyRate;
   const markupRate = materialMarkupPercent / 100;
   const taxRate = salesTaxPercent / 100;
   const burdenRate = laborBurdenPercent / 100;
   const commissionRate = commissionPercent / 100;
   const financingRate = financingFeePercent / 100;
 
-  console.log(`[RepairPush] Starting for tenant ${tenantId} (history ${historyId}), markup: ${materialMarkupPercent}%, laborMode: ${laborMode}, skipNoMaterials: ${skipNoMaterials}`);
+  console.log(
+    `[RepairPush] Starting for tenant ${tenantId} (history ${historyId}), markup: ${materialMarkupPercent}%, laborMode: ${laborMode}, skipNoMaterials: ${skipNoMaterials}, concurrency: ${configuredConcurrency}`,
+  );
 
   pushProgressEmitter.startPush(tenantId);
-  pushProgressEmitter.startPhase(tenantId, 'services');
-  emitProgress(tenantId, 'services', 'Starting repair push...', 0, 100);
+  pushProgressEmitter.startPhase(tenantId, "services");
+  emitProgress(tenantId, "services", "Starting repair push...", 0, 100);
 
-  const stApi = new ServiceTitanAPI(tenant);
-  const results: PushResult = { processed: 0, updated: 0, skipped: 0, errors: [], originalValues: null };
+  const stApi = new ServiceTitanAPI(tenant, {
+    ...(hooks?.apiOptions ?? {}),
+    metrics: metricsCollector,
+  });
+
+  const checkCancelled = async (): Promise<boolean> => {
+    if (pushProgressEmitter.isCancelled(tenantId)) return true;
+    if (hooks?.checkCancelled) return hooks.checkCancelled();
+    return false;
+  };
+
+  const results: PushResult = {
+    processed: 0,
+    updated: 0,
+    skipped: 0,
+    failed: 0,
+    ambiguous: 0,
+    cancelledCount: 0,
+    errors: [],
+    originalValues: null,
+    metrics: {} as PushMetrics,
+  };
+
+  let serviceCatalogDurationMs = 0;
+  let materialCatalogDurationMs = 0;
+  let equipmentCatalogDurationMs = 0;
+  let calculationDurationMs = 0;
+  let updateDurationMs = 0;
+  let totalCatalogServices = 0;
+  let matchedServices = 0;
+  let unverifiableCategoryCount = 0;
+  let effectiveConcurrency = configuredConcurrency;
+  let adaptiveAdjustments = 0;
 
   try {
-    emitProgress(tenantId, 'services', 'Loading services from selected categories...', 0, categoryIds.length);
+    emitProgress(tenantId, "services", "Loading services catalog...", 0, 100);
 
-    const allServices: any[] = [];
-    const selectedCategorySet = new Set(categoryIds);
-    const seenServiceIds = new Set<number>();
-
-    let allCategoriesMap = new Map<number, { id: number; parentId?: number | null }>();
-    try {
-      const allCats = await stApi.getCategories();
-      for (const cat of allCats) allCategoriesMap.set(cat.id, { id: cat.id, parentId: cat.parentId });
-    } catch (err: any) {
-      console.log(`[RepairPush] Warning: Could not fetch category tree: ${err.message}`);
-    }
-
-    const categoriesToQuery: number[] = [];
-    for (const catId of categoryIds) {
-      const hasSelectedChild = categoryIds.some(otherId => {
-        if (otherId === catId) return false;
-        let current = allCategoriesMap.get(otherId);
-        while (current && current.parentId) {
-          if (current.parentId === catId) return true;
-          current = allCategoriesMap.get(current.parentId);
-        }
-        return false;
-      });
-      if (!hasSelectedChild) categoriesToQuery.push(catId);
-    }
-
-    for (let i = 0; i < categoriesToQuery.length; i++) {
-      const categoryId = categoriesToQuery[i];
-      try {
-        const services = await stApi.getServices(categoryId);
-        let unverifiableCount = 0;
-        let addedCount = 0;
-        for (const service of services) {
-          if (seenServiceIds.has(service.id)) continue;
-          const serviceCategoryIds = new Set<number>();
-          if (typeof service.categoryId === 'number') {
-            serviceCategoryIds.add(service.categoryId);
-          }
-          if (Array.isArray(service.categories)) {
-            for (const category of service.categories) {
-              if (typeof category?.id === 'number') {
-                serviceCategoryIds.add(category.id);
-              }
-            }
-          }
-          if (serviceCategoryIds.size === 0) {
-            unverifiableCount++;
-            continue;
-          }
-          if (![...serviceCategoryIds].some(id => selectedCategorySet.has(id))) continue;
-          seenServiceIds.add(service.id);
-          allServices.push(service);
-          addedCount++;
-        }
-        console.log(`[RepairPush] Category ${categoryId}: ${addedCount} services matched (filtered from ${services.length}; ${unverifiableCount} lacked category metadata)`);
-        emitProgress(tenantId, 'services', `Loaded ${allServices.length} services from ${i + 1}/${categoriesToQuery.length} categories`, i + 1, categoriesToQuery.length);
-      } catch (err: any) {
-        results.errors.push(`Failed to fetch category ${categoryId}: ${err.message}`);
-      }
-    }
+    const catalogRes = await fetchCatalogSinglePass(stApi, tenantId, categoryIds, "RepairPush");
+    const allServices = catalogRes.allServices;
+    serviceCatalogDurationMs = catalogRes.serviceCatalogDurationMs;
+    totalCatalogServices = catalogRes.totalCatalogServices;
+    matchedServices = allServices.length;
+    unverifiableCategoryCount = catalogRes.unverifiableCount;
 
     if (allServices.length === 0) {
-      emitProgress(tenantId, 'complete', 'No services found in selected categories', 0, 0);
+      emitProgress(tenantId, "complete", "No services found in selected categories", 0, 0);
+      results.metrics = finalizeMetrics({
+        queueWaitDurationMs,
+        totalExecutionDurationMs: Date.now() - execStart,
+        serviceCatalogDurationMs,
+        materialCatalogDurationMs,
+        equipmentCatalogDurationMs,
+        calculationDurationMs,
+        updateDurationMs,
+        metricsCollector,
+        configuredConcurrency,
+        effectiveConcurrency,
+        adaptiveAdjustments,
+        results,
+        totalCatalogServices,
+        matchedServices,
+        unverifiableCategoryCount,
+      });
       return results;
     }
 
-    pushProgressEmitter.startPhase(tenantId, 'materials');
-    emitProgress(tenantId, 'materials', 'Loading materials catalog...', 0, 100);
+    pushProgressEmitter.startPhase(tenantId, "materials");
+    emitProgress(tenantId, "materials", "Loading materials catalog...", 0, 100);
+    const materialsStart = Date.now();
     const allMaterials = await stApi.getMaterials((page) => {
-      emitProgress(tenantId, 'materials', `Loading materials catalog (page ${page})...`, page * 10, 100);
+      emitProgress(tenantId, "materials", `Loading materials catalog (page ${page})...`, Math.min(page * 10, 95), 100);
     });
-    emitProgress(tenantId, 'materials', `Loaded ${allMaterials.length} materials`, 100, 100);
+    materialCatalogDurationMs = Date.now() - materialsStart;
+    emitProgress(tenantId, "materials", `Loaded ${allMaterials.length} materials`, 100, 100);
 
-    pushProgressEmitter.startPhase(tenantId, 'equipment');
-    emitProgress(tenantId, 'equipment', 'Loading equipment catalog...', 0, 100);
+    pushProgressEmitter.startPhase(tenantId, "equipment");
+    emitProgress(tenantId, "equipment", "Loading equipment catalog...", 0, 100);
+    const equipmentStart = Date.now();
     const allEquipment = await stApi.getEquipment((page) => {
-      emitProgress(tenantId, 'equipment', `Loading equipment catalog (page ${page})...`, page * 10, 100);
+      emitProgress(tenantId, "equipment", `Loading equipment catalog (page ${page})...`, Math.min(page * 10, 95), 100);
     });
-    emitProgress(tenantId, 'equipment', `Loaded ${allEquipment.length} equipment`, 100, 100);
+    equipmentCatalogDurationMs = Date.now() - equipmentStart;
+    emitProgress(tenantId, "equipment", `Loaded ${allEquipment.length} equipment`, 100, 100);
 
-    // Use primaryVendor.primarySubAccount.cost when available — matches ST UI "Cost" display
-    const effectiveMaterialCost = (mat: any): number => {
-      const subCost = mat.primaryVendor?.primarySubAccount?.cost;
-      if (typeof subCost === 'number' && subCost > 0) return subCost;
-      return mat.cost || 0;
-    };
+    const { materialCostMap, equipmentCostMap, equipmentMaterialsMap } = buildCostMaps(allMaterials, allEquipment);
 
-    const materialCostMap = new Map<number, number>();
-    for (const mat of allMaterials) materialCostMap.set(mat.id, effectiveMaterialCost(mat));
-
-    const equipmentCostMap = new Map<number, number>();
-    const equipmentMaterialsMap = new Map<number, Array<{ skuId: number; qty: number }>>();
-    for (const equip of allEquipment) {
-      equipmentCostMap.set(equip.id, equip.cost || 0);
-      const linkedMats: Array<{ skuId: number; qty: number }> = [];
-      if (equip.equipmentMaterials && equip.equipmentMaterials.length > 0) {
-        for (const em of equip.equipmentMaterials) linkedMats.push({ skuId: em.skuId, qty: em.quantity || 1 });
-      } else if (equip.materials && equip.materials.length > 0) {
-        for (const em of equip.materials) linkedMats.push({ skuId: em.id, qty: em.quantity || 1 });
-      }
-      if (linkedMats.length > 0) equipmentMaterialsMap.set(equip.id, linkedMats);
-    }
-
+    const calcStart = Date.now();
     const totalServices = allServices.length;
-    pushProgressEmitter.startPhase(tenantId, 'updating');
-    emitProgress(tenantId, 'updating', `Processing ${totalServices} services...`, 0, totalServices);
+    pushProgressEmitter.startPhase(tenantId, "updating");
+    emitProgress(tenantId, "updating", `Processing ${totalServices} services...`, 0, totalServices);
 
-    const originalValues: Array<{ serviceId: number; serviceName?: string; originalPrice: number; originalCost: number; newPrice?: number }> = [];
+    const originalValues: OriginalServiceValue[] = [];
     let wasCancelled = false;
     pushProgressEmitter.clearCancel(tenantId);
 
-    interface PendingRepairUpdate {
-      service: any;
-      roundedPrice: number;
-      currentPrice: number;
-      currentCost: number;
-    }
-    const pendingUpdates: PendingRepairUpdate[] = [];
+    const pendingUpdates: PendingPriceUpdate[] = [];
 
     for (const service of allServices) {
-      if (results.processed % 50 === 0 && pushProgressEmitter.isCancelled(tenantId)) {
+      if (results.processed % 50 === 0 && (await checkCancelled())) {
         wasCancelled = true;
         break;
       }
@@ -714,25 +1052,28 @@ export async function processRepairPush(params: RepairPushParams, tenant: Tenant
       results.processed++;
 
       if (results.processed % 100 === 0 || results.processed === totalServices) {
-        emitProgress(tenantId, 'updating', `Calculating ${results.processed} of ${totalServices} services...`, results.processed, totalServices);
+        emitProgress(
+          tenantId,
+          "updating",
+          `Calculating ${results.processed} of ${totalServices} services...`,
+          results.processed,
+          totalServices,
+        );
       }
 
       let materialsCost = 0;
       let equipmentCost = 0;
 
-      // Direct service materials — use serviceMaterials skuId lookup only (no false positives from embedded array)
       if (service.serviceMaterials && service.serviceMaterials.length > 0) {
         for (const mat of service.serviceMaterials) {
           materialsCost += (materialCostMap.get(mat.skuId) || 0) * (mat.quantity || 1);
         }
       }
 
-      // Service equipment — use serviceEquipment skuId lookup; also add materials linked to that equipment
       if (service.serviceEquipment && service.serviceEquipment.length > 0) {
         for (const equip of service.serviceEquipment) {
           const equipQty = equip.quantity || 1;
           equipmentCost += (equipmentCostMap.get(equip.skuId) || 0) * equipQty;
-          // Equipment's own linked materials
           const equipLinkedMats = equipmentMaterialsMap.get(equip.skuId);
           if (equipLinkedMats) {
             for (const lm of equipLinkedMats) {
@@ -749,24 +1090,48 @@ export async function processRepairPush(params: RepairPushParams, tenant: Tenant
         continue;
       }
 
-      // Repair calculator formula — matches RepairCalculator.tsx exactly
       const salesTax = rawParts * taxRate;
       const subtotal1 = rawParts + salesTax;
-      const subtotal2 = subtotal1 + subtotal1 * markupRate;
+      let totalPrice = 0;
 
-      let subtotal3: number;
-      if (laborMode === 'hours') {
-        const serviceHours = service.hours || 0;
-        const burdenedLabor = serviceHours * numTechs * laborHourlyRate * (1 + burdenRate);
-        subtotal3 = subtotal2 + burdenedLabor;
+      if (calculationMode === "gm") {
+        // Repair GM calculator formula — matches RepairGMCalculator.tsx exactly
+        const g = (targetGmPercent ?? materialMarkupPercent) / 100;
+        const c = commissionRate * (1 + burdenRate);
+        const denomGM = 1 - g - c;
+        if (denomGM > 0) {
+          if (laborMode === "hours") {
+            const serviceHours = service.hours || 0;
+            const actualTechRate =
+              typeof highestTechRate === "number" && highestTechRate > 0
+                ? highestTechRate
+                : baseLaborHourlyRate;
+            const ahMultiplier = afterHours ? 1.5 : 1;
+            const techLaborBurdened =
+              serviceHours * numTechs * actualTechRate * ahMultiplier * (1 + burdenRate);
+            totalPrice = (subtotal1 + techLaborBurdened) / denomGM;
+          } else {
+            totalPrice = subtotal1 / denomGM;
+          }
+        }
       } else {
-        subtotal3 = subtotal2;
+        // Repair calculator formula — matches RepairCalculator.tsx exactly
+        const subtotal2 = subtotal1 + subtotal1 * markupRate;
+
+        let subtotal3: number;
+        if (laborMode === "hours") {
+          const serviceHours = service.hours || 0;
+          const burdenedLabor = serviceHours * numTechs * laborHourlyRate * (1 + burdenRate);
+          subtotal3 = subtotal2 + burdenedLabor;
+        } else {
+          subtotal3 = subtotal2;
+        }
+
+        const denominator = 1 - commissionRate * (1 + burdenRate) - financingRate;
+        const basePrice = denominator > 0 ? subtotal3 / denominator : subtotal3;
+        totalPrice = afterHours ? basePrice * afterHoursPricingMultiplier : basePrice;
       }
 
-      // Same denominator as RepairCalculator.tsx: burden applies to both labor and commission
-      const denominator = 1 - commissionRate * (1 + burdenRate) - financingRate;
-      const basePrice = denominator > 0 ? subtotal3 / denominator : subtotal3;
-      const totalPrice = afterHours ? basePrice * afterHoursPricingMultiplier : basePrice;
       const roundedPrice = roundUp ? Math.ceil(totalPrice) : Math.round(totalPrice * 100) / 100;
 
       const currentPrice = service.price || 0;
@@ -775,197 +1140,299 @@ export async function processRepairPush(params: RepairPushParams, tenant: Tenant
       }
     }
 
+    calculationDurationMs = Date.now() - calcStart;
+
     if (wasCancelled) {
       pushProgressEmitter.clearCancel(tenantId);
-      emitProgress(tenantId, 'cancelled', 'Push cancelled during calculation. No services were updated.', 0, totalServices);
+      emitProgress(tenantId, "cancelled", "Push cancelled during calculation. No services were updated.", 0, totalServices);
       results.cancelled = true;
+      results.cancelledCount = totalServices - results.processed;
+      results.metrics = finalizeMetrics({
+        queueWaitDurationMs,
+        totalExecutionDurationMs: Date.now() - execStart,
+        serviceCatalogDurationMs,
+        materialCatalogDurationMs,
+        equipmentCatalogDurationMs,
+        calculationDurationMs,
+        updateDurationMs,
+        metricsCollector,
+        configuredConcurrency,
+        effectiveConcurrency,
+        adaptiveAdjustments,
+        results,
+        totalCatalogServices,
+        matchedServices,
+        unverifiableCategoryCount,
+      });
       return results;
     }
 
-    const CONCURRENCY = 50;
-    emitProgress(tenantId, 'updating', `Updating ${pendingUpdates.length} services (${CONCURRENCY} at a time)...`, 0, pendingUpdates.length);
+    const updateOutcome = await executeUpdatesWithAdaptiveConcurrency({
+      stApi,
+      metricsCollector,
+      tenantId,
+      pendingUpdates,
+      configuredConcurrency,
+      adaptiveConcurrency,
+      results,
+      originalValues,
+      checkCancelled,
+      hooks,
+    });
 
-    for (let i = 0; i < pendingUpdates.length; i += CONCURRENCY) {
-      if (pushProgressEmitter.isCancelled(tenantId)) {
-        wasCancelled = true;
-        break;
-      }
-
-      const batch = pendingUpdates.slice(i, i + CONCURRENCY);
-      const batchResults = await Promise.allSettled(
-        batch.map(async (update) => {
-          await withRetry(() => stApi.updateService(update.service.id, { price: update.roundedPrice }), 3, 1000);
-          return update;
-        })
-      );
-
-      for (const result of batchResults) {
-        if (result.status === 'fulfilled') {
-          const u = result.value;
-          results.updated++;
-          originalValues.push({ serviceId: u.service.id, serviceName: u.service.name ?? '', originalPrice: u.currentPrice, originalCost: u.currentCost, newPrice: u.roundedPrice });
-        } else {
-          results.errors.push(`Failed to update service: ${result.reason?.message || 'Unknown error'}`);
-        }
-      }
-
-      emitProgress(tenantId, 'updating', `Updated ${Math.min(i + CONCURRENCY, pendingUpdates.length)} of ${pendingUpdates.length} services...`, Math.min(i + CONCURRENCY, pendingUpdates.length), pendingUpdates.length);
-    }
+    wasCancelled = updateOutcome.wasCancelled;
+    updateDurationMs = updateOutcome.updateDurationMs;
+    effectiveConcurrency = updateOutcome.effectiveConcurrency;
+    adaptiveAdjustments = updateOutcome.adaptiveAdjustments;
 
     pushProgressEmitter.clearCancel(tenantId);
+    results.originalValues = originalValues.length > 0 ? JSON.stringify(originalValues) : null;
 
     if (wasCancelled) {
-      emitProgress(tenantId, 'cancelled', `Push cancelled. Updated ${results.updated} services before stopping.`, results.updated, totalServices);
+      emitProgress(
+        tenantId,
+        "cancelled",
+        `Push cancelled. Updated ${results.updated} services before stopping.`,
+        results.updated,
+        totalServices,
+      );
       results.cancelled = true;
-      results.originalValues = originalValues.length > 0 ? JSON.stringify(originalValues) : null;
-      return results;
+    } else {
+      const msg =
+        results.errors.length > 0
+          ? `Completed with ${results.errors.length} errors. Updated ${results.updated} of ${results.processed} services (${results.skipped} skipped).`
+          : `Successfully updated ${results.updated} of ${results.processed} services (${results.skipped} skipped).`;
+      emitProgress(tenantId, "complete", msg, results.updated, results.processed);
     }
 
-    const msg = results.errors.length > 0
-      ? `Completed with ${results.errors.length} errors. Updated ${results.updated} of ${results.processed} services (${results.skipped} skipped).`
-      : `Successfully updated ${results.updated} of ${results.processed} services (${results.skipped} skipped).`;
-    emitProgress(tenantId, 'complete', msg, results.updated, results.processed);
+    results.metrics = finalizeMetrics({
+      queueWaitDurationMs,
+      totalExecutionDurationMs: Date.now() - execStart,
+      serviceCatalogDurationMs,
+      materialCatalogDurationMs,
+      equipmentCatalogDurationMs,
+      calculationDurationMs,
+      updateDurationMs,
+      metricsCollector,
+      configuredConcurrency,
+      effectiveConcurrency,
+      adaptiveAdjustments,
+      results,
+      totalCatalogServices,
+      matchedServices,
+      unverifiableCategoryCount,
+    });
 
-    results.originalValues = originalValues.length > 0 ? JSON.stringify(originalValues) : null;
     return results;
-
   } catch (err: any) {
-    emitProgress(tenantId, 'error', `Repair push failed: ${err.message}`, 0, 0);
+    emitProgress(tenantId, "error", `Repair push failed: ${err.message}`, 0, 0);
     throw err;
   }
 }
 
-// ─── Queue helpers ─────────────────────────────────────────────────────────────
+// ─── Durable Queue Execution ──────────────────────────────────────────────────
 
-/** Transient options stored at queue-time so processQueuedPush can use them later. */
+/** Legacy in-memory fallback map; durable job_params column on push_history is authoritative. */
 export const pendingPushExtras = new Map<number, { skipZeroEquipment: boolean; zeroEquipmentSetZeroPrice: boolean }>();
 
-export async function processQueuedPush(historyId: number): Promise<void> {
+function parseJobParams(historyItem: PushHistory): PersistedJobParams {
+  if (historyItem.jobParams) {
+    try {
+      return JSON.parse(historyItem.jobParams) as PersistedJobParams;
+    } catch {
+      // fall through
+    }
+  }
+  const fallback = pendingPushExtras.get(historyItem.id);
+  return {
+    skipZeroEquipment: fallback?.skipZeroEquipment ?? historyItem.skipZeroEquipment ?? false,
+    zeroEquipmentSetZeroPrice: fallback?.zeroEquipmentSetZeroPrice ?? false,
+    skipNoMaterials: fallback?.skipZeroEquipment ?? historyItem.skipZeroEquipment ?? false,
+  };
+}
+
+export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> {
+  const historyId = job.id;
   const historyItem = await storage.getPushHistoryItem(historyId);
   if (!historyItem) {
-    console.log(`[PushQueue] History item ${historyId} not found`);
+    console.log(`[PushQueue] Claimed history item ${historyId} not found`);
     return;
   }
 
-  if (historyItem.status !== 'pending') {
-    console.log(`[PushQueue] History item ${historyId} is not pending (status: ${historyItem.status})`);
-    return;
-  }
-
-  const tenant = await storage.getTenantWithCredentials(historyItem.tenantId, historyItem.workspaceId ?? undefined);
+  const tenant = await storage.getTenantWithCredentials(
+    historyItem.tenantId,
+    historyItem.workspaceId ?? undefined,
+  );
   if (!tenant) {
-    console.log(`[PushQueue] Tenant ${historyItem.tenantId} not found`);
+    console.log(`[PushQueue] Tenant ${historyItem.tenantId} not found for history ${historyId}`);
     await storage.updatePushHistory(historyId, {
-      status: 'failed',
+      status: "failed",
       completedAt: new Date(),
-      errorMessages: JSON.stringify(['Tenant not found']),
+      workerId: null,
+      leaseExpiresAt: null,
+      errorMessages: JSON.stringify(["Tenant not found"]),
       errorCount: 1,
     });
-    pushQueue.completePush(historyItem.tenantId);
     return;
   }
 
-  if (!pushQueue.startPush(historyItem.tenantId, historyId)) {
-    console.log(`[PushQueue] Could not start push for tenant ${historyItem.tenantId} (already active or queue full)`);
-    return;
+  const createdMs = historyItem.createdAt ? new Date(historyItem.createdAt).getTime() : Date.now();
+  const startedMs = historyItem.startedAt ? new Date(historyItem.startedAt).getTime() : Date.now();
+  const queueWaitDurationMs = Math.max(0, startedMs - createdMs);
+
+  const heartbeatIntervalMs = Math.max(5_000, Math.floor(DEFAULT_LEASE_DURATION_MS / 4));
+  const heartbeatTimer = setInterval(() => {
+    void pushQueue.renewLease(historyId, job.workerId, DEFAULT_LEASE_DURATION_MS).catch((err) => {
+      console.error(`[PushQueue] Lease heartbeat failed for history ${historyId}:`, err);
+    });
+  }, heartbeatIntervalMs);
+  if (typeof heartbeatTimer.unref === "function") {
+    heartbeatTimer.unref();
   }
 
-  await storage.updatePushHistory(historyId, {
-    status: 'in_progress',
-    startedAt: new Date(),
-  });
+  const categoryIds: number[] = JSON.parse(historyItem.categoryIds || "[]");
+  const persistedParams = parseJobParams(historyItem);
 
-  const categoryIds = JSON.parse(historyItem.categoryIds || '[]');
-  const extras = pendingPushExtras.get(historyId);
+  const hooks: PushExecutionHooks = {
+    queueWaitDurationMs,
+    checkCancelled: () => pushQueue.isCancellationRequestedInDb(historyId),
+    onExternalWritesStart: () => pushQueue.markExternalWritesStarted(historyId),
+    onBatchPersist: async (snapshot) => {
+      await storage.updatePushHistory(historyId, {
+        processedCount: snapshot.processedCount,
+        updatedCount: snapshot.updatedCount,
+        skippedCount: snapshot.skippedCount,
+        errorCount: snapshot.errorCount,
+        ambiguousCount: snapshot.ambiguousCount,
+        originalValues: snapshot.originalValues,
+        errorMessages: snapshot.errorMessages,
+        heartbeatAt: new Date(),
+        leaseExpiresAt: new Date(Date.now() + DEFAULT_LEASE_DURATION_MS),
+      });
+    },
+  };
 
   try {
-    const isRepairPush = historyItem.pushType === 'update_repair';
+    const isRepairPush = historyItem.pushType === "update_repair";
 
     const results = isRepairPush
-      ? await processRepairPush({
-          tenantId: historyItem.tenantId,
-          historyId,
-          categoryIds,
-          materialMarkupPercent: parseFloat(historyItem.targetMePercent), // repurposed column
-          salesTaxPercent: parseFloat(historyItem.salesTaxPercent),
-          laborMode: historyItem.laborMode,
-          laborHourlyRate: parseFloat(historyItem.laborHourlyRate),
-          laborBurdenPercent: parseFloat(historyItem.laborBurdenPercent),
-          commissionPercent: parseFloat(historyItem.commissionPercent),
-          commissionBurdenPercent: parseFloat(historyItem.commissionBurdenPercent),
-          financingFeePercent: parseFloat(historyItem.financingFeePercent),
-          roundUp: historyItem.roundUp,
-          skipNoMaterials: extras?.skipZeroEquipment ?? false,
-        }, tenant)
-      : await processPush({
-          tenantId: historyItem.tenantId,
-          historyId,
-          categoryIds,
-          targetMePercent: parseFloat(historyItem.targetMePercent),
-          roundUp: historyItem.roundUp,
-          salesTaxPercent: parseFloat(historyItem.salesTaxPercent),
-          laborMode: historyItem.laborMode,
-          laborPercent: parseFloat(historyItem.laborPercent),
-          laborHourlyRate: parseFloat(historyItem.laborHourlyRate),
-          laborBurdenPercent: parseFloat(historyItem.laborBurdenPercent),
-          commissionPercent: parseFloat(historyItem.commissionPercent),
-          commissionBurdenPercent: parseFloat(historyItem.commissionBurdenPercent),
-          financingFeePercent: parseFloat(historyItem.financingFeePercent),
-          skipZeroEquipment: extras?.skipZeroEquipment ?? false,
-          zeroEquipmentSetZeroPrice: extras?.zeroEquipmentSetZeroPrice ?? false,
-        }, tenant);
+      ? await processRepairPush(
+          {
+            tenantId: historyItem.tenantId,
+            historyId,
+            categoryIds,
+            calculationMode: persistedParams.calculationMode === "gm" ? "gm" : "markup",
+            materialMarkupPercent: parseFloat(historyItem.targetMePercent),
+            targetGmPercent: persistedParams.targetGmPercent ?? parseFloat(historyItem.targetMePercent),
+            highestTechRate: persistedParams.highestTechRate,
+            salesTaxPercent: parseFloat(historyItem.salesTaxPercent),
+            laborMode: historyItem.laborMode,
+            laborHourlyRate: parseFloat(historyItem.laborHourlyRate),
+            numTechs: persistedParams.numTechs ?? 1,
+            laborBurdenPercent: parseFloat(historyItem.laborBurdenPercent),
+            commissionPercent: parseFloat(historyItem.commissionPercent),
+            commissionBurdenPercent: parseFloat(historyItem.commissionBurdenPercent),
+            financingFeePercent: parseFloat(historyItem.financingFeePercent),
+            roundUp: historyItem.roundUp,
+            skipNoMaterials: persistedParams.skipNoMaterials ?? historyItem.skipZeroEquipment ?? false,
+            afterHours: persistedParams.afterHours ?? false,
+            afterHoursPricingMultiplier:
+              persistedParams.afterHoursPricingMultiplier ??
+              (persistedParams.afterHours ? tenant.afterHoursMultiplier ?? 1.5 : 1),
+            concurrency: persistedParams.concurrency,
+            adaptiveConcurrency: persistedParams.adaptiveConcurrency ?? true,
+          },
+          tenant,
+          hooks,
+        )
+      : await processPush(
+          {
+            tenantId: historyItem.tenantId,
+            historyId,
+            categoryIds,
+            calculationMode: persistedParams.calculationMode === "gm" ? "gm" : "me",
+            targetMePercent: parseFloat(historyItem.targetMePercent),
+            targetGmPercent: persistedParams.targetGmPercent ?? parseFloat(historyItem.targetMePercent),
+            roundUp: historyItem.roundUp,
+            salesTaxPercent: parseFloat(historyItem.salesTaxPercent),
+            laborMode: historyItem.laborMode,
+            laborPercent: parseFloat(historyItem.laborPercent),
+            laborHourlyRate: parseFloat(historyItem.laborHourlyRate),
+            numTechs: persistedParams.numTechs ?? 1,
+            laborBurdenPercent: parseFloat(historyItem.laborBurdenPercent),
+            commissionPercent: parseFloat(historyItem.commissionPercent),
+            commissionBurdenPercent: parseFloat(historyItem.commissionBurdenPercent),
+            financingFeePercent: parseFloat(historyItem.financingFeePercent),
+            skipZeroEquipment: persistedParams.skipZeroEquipment ?? historyItem.skipZeroEquipment ?? false,
+            zeroEquipmentSetZeroPrice: persistedParams.zeroEquipmentSetZeroPrice ?? false,
+            concurrency: persistedParams.concurrency,
+            adaptiveConcurrency: persistedParams.adaptiveConcurrency ?? true,
+          },
+          tenant,
+          hooks,
+        );
+
     pendingPushExtras.delete(historyId);
 
-    let finalStatus: 'completed' | 'cancelled' = 'completed';
-    if (results.cancelled) {
-      finalStatus = 'cancelled';
-    }
+    const finalStatus: "completed" | "cancelled" = results.cancelled ? "cancelled" : "completed";
 
     await storage.updatePushHistory(historyId, {
       status: finalStatus,
       completedAt: new Date(),
+      workerId: null,
+      leaseExpiresAt: null,
       processedCount: results.processed,
       updatedCount: results.updated,
       skippedCount: results.skipped,
       errorCount: results.errors.length,
+      ambiguousCount: results.ambiguous,
       errorMessages: results.errors.length > 0 ? JSON.stringify(results.errors) : null,
       originalValues: results.originalValues,
+      metrics: JSON.stringify(results.metrics),
     });
 
     // Email opted-in admins (fire-and-forget)
-    storage.getAdminEmailSubscribers().then(subscribers => {
-      if (subscribers.length > 0) {
-        sendPushCompleteNotification(subscribers.map(u => ({ email: u.email, name: u.name })), {
-          tenantName: tenant.name,
-          pushedByName: historyItem.pushedByName ?? 'Unknown',
-          status: finalStatus,
-          processedCount: results.processed,
-          updatedCount: results.updated,
-          skippedCount: results.skipped,
-          errorCount: results.errors.length,
-        }).catch(e => console.error('[PushQueue] Email notification failed:', e));
-      }
-    }).catch(() => {});
-
+    storage
+      .getAdminEmailSubscribers()
+      .then((subscribers) => {
+        if (subscribers.length > 0) {
+          sendPushCompleteNotification(
+            subscribers.map((u) => ({ email: u.email, name: u.name })),
+            {
+              tenantName: tenant.name,
+              pushedByName: historyItem.pushedByName ?? "Unknown",
+              status: finalStatus,
+              processedCount: results.processed,
+              updatedCount: results.updated,
+              skippedCount: results.skipped,
+              errorCount: results.errors.length,
+            },
+          ).catch((e) => console.error("[PushQueue] Email notification failed:", e));
+        }
+      })
+      .catch(() => {});
   } catch (err: any) {
     console.error(`[PushQueue] Push failed for history ${historyId}:`, err);
     await storage.updatePushHistory(historyId, {
-      status: 'failed',
+      status: "failed",
       completedAt: new Date(),
-      errorMessages: JSON.stringify([err.message || 'Push failed']),
+      workerId: null,
+      leaseExpiresAt: null,
+      errorMessages: JSON.stringify([err.message || "Push failed"]),
       errorCount: 1,
     });
   } finally {
-    pushQueue.completePush(historyItem.tenantId);
+    clearInterval(heartbeatTimer);
   }
 }
 
-pushQueue.on('ready', async ({ tenantId, historyId }) => {
-  console.log(`[PushQueue] Ready event received for tenant ${tenantId}, history ${historyId}`);
-  try {
-    await processQueuedPush(historyId);
-  } catch (err) {
-    console.error(`[PushQueue] Error processing queued push:`, err);
-    pushQueue.completePush(tenantId);
-  }
+// Register durable worker runner so claimNextJob -> processClaimedPushJob executes automatically
+pushQueue.setJobRunner(processClaimedPushJob);
+
+export async function processQueuedPush(historyId: number): Promise<void> {
+  await pushQueue.triggerDrain();
+}
+
+pushQueue.on("ready", async () => {
+  await pushQueue.triggerDrain();
 });

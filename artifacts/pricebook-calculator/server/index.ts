@@ -25,6 +25,7 @@ import {startBillingReconciler} from "./stripeFulfillment";
 import {registerStripeBilling} from "./stripeBillingRoutes";
 import {createWebhookTrace} from "./webhookTrace";
 import { registerInvitationEntry, registerInvitationAcceptance, registerWorkspaceTeam } from "./invitationRoutes";
+import { pushQueue } from "./pushQueue";
 
 const app = express();
 const httpServer = createServer(app);
@@ -239,6 +240,7 @@ app.use((req, res, next) => {
     },
     () => {
       log(`serving on port ${port}`);
+      pushQueue.startWorkerLoop();
     },
   );
 })();

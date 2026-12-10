@@ -6,11 +6,11 @@ import { pool } from "./db";
 import { api } from "@shared/routes";
 import { z } from "zod";
 import { ServiceTitanAPI } from "./servicetitan";
-import { pushProgressEmitter, emitProgress } from "./pushProgress";
-import { pushQueue, withRetry, MAX_CONCURRENT_PUSHES } from "./pushQueue";
-import { processPush, processRepairPush, pendingPushExtras } from "./pushProcessor";
+import { pushProgressEmitter } from "./pushProgress";
+import { pushQueue, MAX_CONCURRENT_PUSHES } from "./pushQueue";
+import { resolveUpdateConcurrency, type PersistedJobParams } from "./pushProcessor";
+import { executePushRevert } from "./pushRevert";
 import type { PushHistory } from "@shared/schema";
-import { sendPushCompleteNotification } from "./email";
 import { getCachedTechRate, setCachedTechRate, TECH_RATE_CACHE_TTL_MS } from "./techRateCache";
 import { registerWorkspaceRoutes } from "./workspaceRoutes";
 import { encryptCredential } from "./credentialEncryption";
@@ -21,14 +21,17 @@ export async function registerRoutes(
   app: Express
 ): Promise<Server> {
   
-  // Cleanup stale push history records on startup
+  // Recover expired worker leases safely on startup without cancelling valid pending jobs
+  // or blindly replaying ambiguous external writes.
   try {
-    const cleanedUp = await storage.cleanupStalePushes();
-    if (cleanedUp > 0) {
-      console.log(`[Startup] Cleaned up ${cleanedUp} stale push history records (in_progress/pending marked as failed/cancelled)`);
+    const recovery = await pushQueue.recoverExpiredLeases();
+    if (recovery.requeuedIds.length > 0 || recovery.failedAmbiguousIds.length > 0) {
+      console.log(
+        `[Startup] Recovered expired push leases: ${recovery.requeuedIds.length} re-queued, ${recovery.failedAmbiguousIds.length} marked failed/ambiguous`,
+      );
     }
   } catch (err) {
-    console.error("[Startup] Failed to cleanup stale pushes:", err);
+    console.error("[Startup] Failed to recover expired push leases:", err);
   }
   
   const BUILD_ID = Date.now().toString();
@@ -1756,23 +1759,17 @@ export async function registerRoutes(
     res.on('finish', cleanup);
   });
 
-  // Get push queue status (admin-only — exposes cross-tenant operational data)
+  // Get push queue status (admin-only — workspace-scoped durable queue state)
   app.get("/api/servicetitan/push-queue/status", requireAdmin, async (req, res) => {
-    const status = pushQueue.getStatus();
-    const tenantIds = await storage.getTenantIdsByWorkspace(req.workspace!.id);
-    const active = status.active.filter((item) => tenantIds.includes(item.tenantId));
-    const queued = status.queued.filter((item) => tenantIds.includes(item.tenantId));
-    res.json({
-      activeCount: active.length,
-      queueLength: queued.length,
-      maxConcurrent: MAX_CONCURRENT_PUSHES,
-      canStart: pushQueue.canStart(),
-      active,
-      queued,
-    });
+    try {
+      const status = await pushQueue.getDurableQueueStatus(req.workspace!.id);
+      res.json(status);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message });
+    }
   });
 
-  // Push M&E calculations to ServiceTitan
+  // Push M&E calculations to ServiceTitan (durable PostgreSQL-backed queue)
   app.post("/api/servicetitan/:tenantId/push", requireUserOrAdmin, async (req, res) => {
     const tenantId = Number(req.params.tenantId);
     if (isNaN(tenantId)) {
@@ -1780,8 +1777,10 @@ export async function registerRoutes(
     }
     
     const { 
-      categoryIds, 
-      targetMePercent, 
+      categoryIds,
+      calculationMode: clientCalculationMode,
+      targetMePercent,
+      targetGmPercent: clientTargetGmPercent,
       roundUp,
       historyId: clientHistoryId, // Optional: frontend may have already created history
       salesTaxPercent: clientSalesTaxPercent,
@@ -1795,14 +1794,22 @@ export async function registerRoutes(
       financingFeePercent: clientFinancingFeePercent,
       skipZeroEquipment: clientSkipZeroEquipment,
       zeroEquipmentSetZeroPrice: clientZeroEquipmentSetZeroPrice,
+      concurrency: clientConcurrency,
+      adaptiveConcurrency: clientAdaptiveConcurrency,
     } = req.body;
+    const calculationMode: "me" | "gm" = clientCalculationMode === "gm" ? "gm" : "me";
     const skipZeroEquipment = Boolean(clientSkipZeroEquipment);
     const zeroEquipmentSetZeroPrice = Boolean(clientZeroEquipmentSetZeroPrice);
     
     if (!Array.isArray(categoryIds) || categoryIds.length === 0) {
       return res.status(400).json({ message: "No categories selected" });
     }
-    if (typeof targetMePercent !== 'number' || targetMePercent <= 0) {
+    const targetGmPercent = typeof clientTargetGmPercent === 'number' ? clientTargetGmPercent : undefined;
+    if (calculationMode === "gm") {
+      if (typeof targetGmPercent !== 'number' || !Number.isFinite(targetGmPercent) || targetGmPercent <= 0 || targetGmPercent >= 100) {
+        return res.status(400).json({ message: "Invalid target GM percent (must be between 0 and 100)" });
+      }
+    } else if (typeof targetMePercent !== 'number' || !Number.isFinite(targetMePercent) || targetMePercent <= 0) {
       return res.status(400).json({ message: "Invalid target M&E percent" });
     }
     
@@ -1829,70 +1836,50 @@ export async function registerRoutes(
     const commissionPercent = clientCommissionPercent ?? 10;
     const commissionBurdenPercent = clientCommissionBurdenPercent ?? 20;
     const financingFeePercent = clientFinancingFeePercent ?? 6;
-    
-    // Get or create history ID
-    let historyId = clientHistoryId;
-    
-    // Queue if:
-    //  a) this tenant already has an active push (→ per-tenant lane), or
-    //  b) the global concurrent-tenant cap is reached (→ global queue)
-    if (pushQueue.isActive(tenantId) || !pushQueue.canStart()) {
-      // Create a pending history record if not already created
-      if (!historyId) {
-        const history = await storage.createPushHistory({
-          tenantId,
-          status: 'pending',
-          pushType: 'update',
-          categoryIds: JSON.stringify(categoryIds),
-          targetMePercent: targetMePercent.toString(),
-          salesTaxPercent: salesTaxPercent.toString(),
-          laborMode,
-          laborHourlyRate: laborHourlyRate.toString(),
-          laborPercent: laborPercent.toString(),
-          laborBurdenPercent: laborBurdenPercent.toString(),
-          commissionPercent: commissionPercent.toString(),
-          commissionBurdenPercent: commissionBurdenPercent.toString(),
-          financingFeePercent: financingFeePercent.toString(),
-          roundUp: shouldRoundUp,
-          skipZeroEquipment,
-          pushedByUserId: req.user?.id ?? null,
-          pushedByName: req.user?.name ?? null,
-        });
-        historyId = history.id;
-      } else {
-        // Update existing history to pending
-        await storage.updatePushHistory(historyId, { status: 'pending' });
-      }
-      
-      // Persist transient options so processQueuedPush can use them
-      pendingPushExtras.set(historyId, { skipZeroEquipment, zeroEquipmentSetZeroPrice });
 
-      // Route to the correct lane and get back the position
-      const { position: queuePosition, lane } = pushQueue.addToQueue(tenantId, historyId);
-      const queueMsg = lane === 'tenant'
-        ? `Push queued at position ${queuePosition} for this tenant. Will start automatically when the current push completes.`
-        : `Push queued at position ${queuePosition}. Will auto-start when a global slot opens.`;
-      
-      // Return 202 Accepted - push is queued and will auto-start
-      return res.status(202).json({ 
-        message: queueMsg,
-        queued: true,
-        historyId,
-        queuePosition,
-        activeCount: pushQueue.getActiveCount(),
-        maxConcurrent: MAX_CONCURRENT_PUSHES
-      });
+    if (calculationMode === "gm") {
+      const g = targetGmPercent! / 100;
+      const c = (commissionPercent / 100) * (1 + commissionBurdenPercent / 100);
+      const f = financingFeePercent / 100;
+      const lp = laborMode === "hours" ? 0 : (laborPercent / 100) * (1 + laborBurdenPercent / 100);
+      if (1 - g - c - f - lp <= 0) {
+        return res.status(400).json({
+          message: "Target GM % plus commission, financing, and labor percentages must be under 100%.",
+        });
+      }
     }
-    
-    // Register this push as active
-    if (!historyId) {
-      // Create in_progress history record
+
+    const storedTargetPercent = calculationMode === "gm" ? targetGmPercent! : targetMePercent;
+    const jobParams: PersistedJobParams = {
+      calculationMode,
+      targetGmPercent: calculationMode === "gm" ? targetGmPercent : undefined,
+      numTechs,
+      skipZeroEquipment,
+      zeroEquipmentSetZeroPrice,
+      concurrency: clientConcurrency !== undefined ? resolveUpdateConcurrency(Number(clientConcurrency)) : undefined,
+      adaptiveConcurrency: clientAdaptiveConcurrency !== undefined ? Boolean(clientAdaptiveConcurrency) : true,
+    };
+
+    // Always persist the job durably as 'pending' first so atomic claiming handles
+    // deployment-wide concurrency, per-tenant exclusivity, and fair workspace scheduling.
+    let historyId = clientHistoryId;
+    if (historyId) {
+      const existing = await storage.getPushHistoryItem(Number(historyId));
+      if (!existing || existing.workspaceId !== req.workspace!.id || existing.tenantId !== tenantId) {
+        return res.status(403).json({ message: "Invalid push history reference for this tenant." });
+      }
+      await storage.updatePushHistory(existing.id, {
+        status: 'pending',
+        jobParams: JSON.stringify(jobParams),
+      });
+      historyId = existing.id;
+    } else {
       const history = await storage.createPushHistory({
         tenantId,
-        status: 'in_progress',
+        status: 'pending',
         pushType: 'update',
         categoryIds: JSON.stringify(categoryIds),
-        targetMePercent: targetMePercent.toString(),
+        targetMePercent: storedTargetPercent.toString(),
         salesTaxPercent: salesTaxPercent.toString(),
         laborMode,
         laborHourlyRate: laborHourlyRate.toString(),
@@ -1903,106 +1890,40 @@ export async function registerRoutes(
         financingFeePercent: financingFeePercent.toString(),
         roundUp: shouldRoundUp,
         skipZeroEquipment,
+        jobParams: JSON.stringify(jobParams),
         pushedByUserId: req.user?.id ?? null,
         pushedByName: req.user?.name ?? null,
       });
       historyId = history.id;
-      // Set startedAt separately
-      await storage.updatePushHistory(historyId, { startedAt: new Date() });
-    } else {
-      // Update existing history to in_progress
-      await storage.updatePushHistory(historyId, { status: 'in_progress', startedAt: new Date() });
     }
-    
-    pushQueue.startPush(tenantId, historyId);
-    
-    // Respond immediately — push runs in the background
-    res.json({ 
+
+    // Trigger durable worker claim immediately
+    await pushQueue.triggerDrain();
+
+    const pos = await pushQueue.getDurableQueuePosition(historyId);
+    const statusAfter = await pushQueue.getDurableQueueStatus(req.workspace!.id);
+    if (pos.position > 0) {
+      const queueMsg = pos.lane === 'tenant'
+        ? `Push queued at position ${pos.position} for this tenant. Will start automatically when the current push completes.`
+        : `Push queued at position ${pos.position}. Will auto-start when a global slot opens.`;
+      return res.status(202).json({
+        message: queueMsg,
+        queued: true,
+        historyId,
+        queuePosition: pos.position,
+        activeCount: statusAfter.deploymentActiveCount,
+        maxConcurrent: MAX_CONCURRENT_PUSHES,
+      });
+    }
+
+    return res.json({
       message: "Push started",
       historyId,
       queued: false,
     });
-    
-    // Process push in background (no await — fire and forget)
-    processPush({
-      tenantId,
-      historyId,
-      categoryIds,
-      targetMePercent,
-      roundUp: shouldRoundUp,
-      salesTaxPercent,
-      laborMode,
-      laborPercent,
-      laborHourlyRate,
-      numTechs,
-      laborBurdenPercent,
-      commissionPercent,
-      commissionBurdenPercent,
-      financingFeePercent,
-      skipZeroEquipment,
-      zeroEquipmentSetZeroPrice,
-    }, tenant).then(async (results) => {
-      let finalStatus: 'completed' | 'cancelled' = 'completed';
-      if (results.cancelled) {
-        finalStatus = 'cancelled';
-      }
-      
-      await storage.updatePushHistory(historyId, {
-        status: finalStatus,
-        completedAt: new Date(),
-        processedCount: results.processed,
-        updatedCount: results.updated,
-        skippedCount: results.skipped,
-        errorCount: results.errors.length,
-        errorMessages: results.errors.length > 0 ? JSON.stringify(results.errors) : null,
-        originalValues: results.originalValues,
-      });
-
-      // Notify opted-in admins by email (fire-and-forget)
-      storage.getAdminEmailSubscribers().then(subscribers => {
-        if (subscribers.length > 0) {
-          sendPushCompleteNotification(subscribers.map(u => ({ email: u.email, name: u.name })), {
-            tenantName: tenant.name,
-            pushedByName: req.user?.name ?? 'Unknown',
-            status: finalStatus,
-            processedCount: results.processed,
-            updatedCount: results.updated,
-            skippedCount: results.skipped,
-            errorCount: results.errors.length,
-          }).catch(e => console.error('[Push] Email notification failed:', e));
-        }
-      }).catch(() => {});
-
-      pushQueue.completePush(tenantId);
-      console.log(`[Push] Background push for tenant ${tenantId} (history ${historyId}) completed: ${results.updated} updated, ${results.skipped} skipped, ${results.errors.length} errors`);
-    }).catch(async (err: any) => {
-      await storage.updatePushHistory(historyId, {
-        status: 'failed',
-        completedAt: new Date(),
-        errorMessages: JSON.stringify([err.message || 'Push failed']),
-        errorCount: 1,
-      });
-      storage.getAdminEmailSubscribers().then(subscribers => {
-        if (subscribers.length > 0) {
-          sendPushCompleteNotification(subscribers.map(u => ({ email: u.email, name: u.name })), {
-            tenantName: tenant.name,
-            pushedByName: req.user?.name ?? 'Unknown',
-            status: 'failed',
-            processedCount: 0,
-            updatedCount: 0,
-            skippedCount: 0,
-            errorCount: 1,
-          }).catch(() => {});
-        }
-      }).catch(() => {});
-
-      pushQueue.completePush(tenantId);
-      emitProgress(tenantId, 'error', `Push failed: ${err.message}`, 0, 0);
-      console.error(`[Push] Background push for tenant ${tenantId} (history ${historyId}) failed:`, err.message);
-    });
   });
 
-  // Update Repairs Push — uses Repair Calculator formula
+  // Update Repairs Push — uses Repair Calculator formula (durable PostgreSQL-backed queue)
   app.post("/api/servicetitan/:tenantId/push-repair", requireUserOrAdmin, async (req, res) => {
     const tenantId = Number(req.params.tenantId);
     if (isNaN(tenantId)) {
@@ -2011,7 +1932,10 @@ export async function registerRoutes(
 
     const {
       categoryIds,
+      calculationMode: clientCalculationMode,
       materialMarkupPercent,
+      targetGmPercent: clientTargetGmPercent,
+      highestTechRate: clientHighestTechRate,
       salesTaxPercent: clientSalesTaxPercent,
       laborMode: clientLaborMode,
       afterHours: clientAfterHours,
@@ -2023,13 +1947,21 @@ export async function registerRoutes(
       financingFeePercent: clientFinancingFeePercent,
       roundUp,
       skipNoMaterials: clientSkipNoMaterials,
+      concurrency: clientConcurrency,
+      adaptiveConcurrency: clientAdaptiveConcurrency,
     } = req.body;
+    const calculationMode: "markup" | "gm" = clientCalculationMode === "gm" ? "gm" : "markup";
     const afterHours = Boolean(clientAfterHours);
 
     if (!Array.isArray(categoryIds) || categoryIds.length === 0) {
       return res.status(400).json({ message: "No categories selected" });
     }
-    if (typeof materialMarkupPercent !== 'number' || materialMarkupPercent < 0) {
+    const targetGmPercent = typeof clientTargetGmPercent === 'number' ? clientTargetGmPercent : undefined;
+    if (calculationMode === "gm") {
+      if (typeof targetGmPercent !== 'number' || !Number.isFinite(targetGmPercent) || targetGmPercent <= 0 || targetGmPercent >= 100) {
+        return res.status(400).json({ message: "Invalid target GM percent (must be between 0 and 100)" });
+      }
+    } else if (typeof materialMarkupPercent !== 'number' || !Number.isFinite(materialMarkupPercent) || materialMarkupPercent < 0) {
       return res.status(400).json({ message: "Invalid material markup percent" });
     }
 
@@ -2050,17 +1982,46 @@ export async function registerRoutes(
     const repairNumTechs = (typeof clientRepairNumTechs === 'number' && clientRepairNumTechs >= 1) ? clientRepairNumTechs : 1;
     const laborBurdenPercent = clientLaborBurdenPercent ?? 20;
     const commissionPercent = clientCommissionPercent ?? 10;
-    // commissionBurdenPercent uses the same burden rate as labor (matching RepairCalculator.tsx)
     const commissionBurdenPercent = clientCommissionBurdenPercent ?? laborBurdenPercent;
     const financingFeePercent = clientFinancingFeePercent ?? 4;
     const shouldRoundUp = Boolean(roundUp);
     const skipNoMaterials = Boolean(clientSkipNoMaterials);
+    const highestTechRate =
+      typeof clientHighestTechRate === 'number' && Number.isFinite(clientHighestTechRate) && clientHighestTechRate > 0
+        ? clientHighestTechRate
+        : undefined;
 
-    const historyBase = {
+    if (calculationMode === "gm") {
+      const g = targetGmPercent! / 100;
+      const c = (commissionPercent / 100) * (1 + laborBurdenPercent / 100);
+      if (1 - g - c <= 0) {
+        return res.status(400).json({
+          message: "Target GM % plus burdened commission percentage must be under 100%.",
+        });
+      }
+    }
+
+    const storedTargetPercent = calculationMode === "gm" ? targetGmPercent! : materialMarkupPercent;
+    const jobParams: PersistedJobParams = {
+      calculationMode,
+      targetGmPercent: calculationMode === "gm" ? targetGmPercent : undefined,
+      highestTechRate,
+      numTechs: repairNumTechs,
+      skipZeroEquipment: skipNoMaterials,
+      skipNoMaterials,
+      zeroEquipmentSetZeroPrice: false,
+      afterHours,
+      afterHoursPricingMultiplier: afterHours ? (tenant.afterHoursMultiplier ?? 1.5) : 1,
+      concurrency: clientConcurrency !== undefined ? resolveUpdateConcurrency(Number(clientConcurrency)) : undefined,
+      adaptiveConcurrency: clientAdaptiveConcurrency !== undefined ? Boolean(clientAdaptiveConcurrency) : true,
+    };
+
+    const history = await storage.createPushHistory({
       tenantId,
+      status: 'pending',
       pushType: 'update_repair',
       categoryIds: JSON.stringify(categoryIds),
-      targetMePercent: materialMarkupPercent.toString(), // repurposed: stores markup %
+      targetMePercent: storedTargetPercent.toString(),
       salesTaxPercent: salesTaxPercent.toString(),
       laborMode,
       laborHourlyRate: laborHourlyRate.toString(),
@@ -2071,85 +2032,31 @@ export async function registerRoutes(
       financingFeePercent: financingFeePercent.toString(),
       roundUp: shouldRoundUp,
       skipZeroEquipment: skipNoMaterials,
+      jobParams: JSON.stringify(jobParams),
       pushedByUserId: req.user?.id ?? null,
       pushedByName: req.user?.name ?? null,
-    };
+    });
+    const historyId = history.id;
 
-    let historyId: number;
+    await pushQueue.triggerDrain();
 
-    if (pushQueue.isActive(tenantId) || !pushQueue.canStart()) {
-      const history = await storage.createPushHistory({ ...historyBase, status: 'pending' });
-      historyId = history.id;
-      pendingPushExtras.set(historyId, { skipZeroEquipment: skipNoMaterials, zeroEquipmentSetZeroPrice: false });
-      const { position: queuePosition, lane } = pushQueue.addToQueue(tenantId, historyId);
-      const queueMsg = lane === 'tenant'
-        ? `Repair push queued at position ${queuePosition} for this tenant.`
-        : `Repair push queued at position ${queuePosition}.`;
-      return res.status(202).json({ message: queueMsg, queued: true, historyId, queuePosition, activeCount: pushQueue.getActiveCount(), maxConcurrent: MAX_CONCURRENT_PUSHES });
+    const pos = await pushQueue.getDurableQueuePosition(historyId);
+    const statusAfter = await pushQueue.getDurableQueueStatus(req.workspace!.id);
+    if (pos.position > 0) {
+      const queueMsg = pos.lane === 'tenant'
+        ? `Repair push queued at position ${pos.position} for this tenant.`
+        : `Repair push queued at position ${pos.position}.`;
+      return res.status(202).json({
+        message: queueMsg,
+        queued: true,
+        historyId,
+        queuePosition: pos.position,
+        activeCount: statusAfter.deploymentActiveCount,
+        maxConcurrent: MAX_CONCURRENT_PUSHES,
+      });
     }
 
-    const history = await storage.createPushHistory({ ...historyBase, status: 'in_progress' });
-    historyId = history.id;
-    await storage.updatePushHistory(historyId, { startedAt: new Date() });
-    pushQueue.startPush(tenantId, historyId);
-
-    res.json({ message: "Repair push started", historyId, queued: false });
-
-    processRepairPush({
-      tenantId,
-      historyId,
-      categoryIds,
-      materialMarkupPercent,
-      salesTaxPercent,
-      laborMode,
-      laborHourlyRate,
-      numTechs: repairNumTechs,
-      laborBurdenPercent,
-      commissionPercent,
-      commissionBurdenPercent,
-      financingFeePercent,
-      roundUp: shouldRoundUp,
-      skipNoMaterials,
-      afterHours,
-      afterHoursPricingMultiplier: afterHours ? (tenant.afterHoursMultiplier ?? 1.5) : 1,
-    }, tenant).then(async (results) => {
-      const finalStatus: 'completed' | 'cancelled' = results.cancelled ? 'cancelled' : 'completed';
-      await storage.updatePushHistory(historyId, {
-        status: finalStatus,
-        completedAt: new Date(),
-        processedCount: results.processed,
-        updatedCount: results.updated,
-        skippedCount: results.skipped,
-        errorCount: results.errors.length,
-        errorMessages: results.errors.length > 0 ? JSON.stringify(results.errors) : null,
-        originalValues: results.originalValues,
-      });
-      storage.getAdminEmailSubscribers().then(subscribers => {
-        if (subscribers.length > 0) {
-          sendPushCompleteNotification(subscribers.map(u => ({ email: u.email, name: u.name })), {
-            tenantName: tenant.name,
-            pushedByName: req.user?.name ?? 'Unknown',
-            status: finalStatus,
-            processedCount: results.processed,
-            updatedCount: results.updated,
-            skippedCount: results.skipped,
-            errorCount: results.errors.length,
-          }).catch(() => {});
-        }
-      }).catch(() => {});
-      pushQueue.completePush(tenantId);
-      console.log(`[RepairPush] Completed for tenant ${tenantId} (history ${historyId}): ${results.updated} updated, ${results.skipped} skipped, ${results.errors.length} errors`);
-    }).catch(async (err: any) => {
-      await storage.updatePushHistory(historyId, {
-        status: 'failed',
-        completedAt: new Date(),
-        errorMessages: JSON.stringify([err.message || 'Repair push failed']),
-        errorCount: 1,
-      });
-      pushQueue.completePush(tenantId);
-      emitProgress(tenantId, 'error', `Repair push failed: ${err.message}`, 0, 0);
-      console.error(`[RepairPush] Failed for tenant ${tenantId} (history ${historyId}):`, err.message);
-    });
+    return res.json({ message: "Repair push started", historyId, queued: false });
   });
 
   // Push History API endpoints
@@ -2188,11 +2095,13 @@ export async function registerRoutes(
   app.post("/api/push-history", requireUserOrAdmin, async (req, res) => {
     try {
       const tenantId = Number(req.body?.tenantId);
-      if (!isNaN(tenantId) && !(await canAccessTenant(req, tenantId))) {
+      if (!Number.isInteger(tenantId) || !(await canAccessTenant(req, tenantId))) {
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
+      const { workspaceId: _ignoredWs, ...safeBody } = req.body ?? {};
       const item = await storage.createPushHistory({
-        ...req.body,
+        ...safeBody,
+        tenantId,
         pushedByUserId: req.user?.id ?? null,
         pushedByName: req.user?.name ?? null,
       });
@@ -2213,7 +2122,8 @@ export async function registerRoutes(
       if (!(await canAccessTenant(req, existing.tenantId))) {
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
-      const updated = await storage.updatePushHistory(id, req.body);
+      const { workspaceId: _ignoredWs, tenantId: _ignoredTenant, id: _ignoredId, ...safeUpdates } = req.body ?? {};
+      const updated = await storage.updatePushHistory(id, safeUpdates);
       res.json(updated);
     } catch (err: any) {
       res.status(500).json({ message: err.message });
@@ -2252,7 +2162,7 @@ export async function registerRoutes(
       if (!(await canAccessTenant(req, item.tenantId))) {
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
-      const { position, laneLength } = pushQueue.getQueuePositionDetails(historyId);
+      const { position, laneLength } = await pushQueue.getDurableQueuePosition(historyId);
       res.json({ position, queueLength: laneLength });
     } catch (err: any) {
       res.status(500).json({ message: err.message });
@@ -2276,7 +2186,7 @@ export async function registerRoutes(
     }
   });
 
-  // Cancel an in-progress push
+  // Cancel an in-progress push (durable across autoscale instances + immediate local signal)
   app.post("/api/servicetitan/:tenantId/push/cancel", requireUserOrAdmin, async (req, res) => {
     try {
       const tenantId = Number(req.params.tenantId);
@@ -2287,9 +2197,9 @@ export async function registerRoutes(
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
       
-      // Request cancellation
+      await pushQueue.requestCancelForTenant(tenantId, req.workspace!.id);
       pushProgressEmitter.requestCancel(tenantId);
-      console.log(`[Push] Cancellation requested for tenant ${tenantId}`);
+      console.log(`[Push] Durable cancellation requested for tenant ${tenantId}`);
       
       res.json({ success: true, message: "Cancellation requested" });
     } catch (err: any) {
@@ -2314,12 +2224,10 @@ export async function registerRoutes(
       if (item.status !== 'pending') {
         return res.status(400).json({ message: "Only pending (queued) pushes can be cancelled this way." });
       }
-      const removed = pushQueue.removeFromQueue(id);
-      if (!removed) {
-        // May have just started — still mark cancelled if still pending in DB
-        console.warn(`[Push] cancel-queued: history ${id} not found in queue (may have just started)`);
+      const cancelled = await pushQueue.cancelQueuedJob(id, req.workspace!.id);
+      if (!cancelled) {
+        return res.status(409).json({ message: "Push is no longer pending and could not be cancelled from the queue." });
       }
-      await storage.updatePushHistory(id, { status: 'cancelled', completedAt: new Date() });
       console.log(`[Push] Cancelled queued push history ${id} for tenant ${item.tenantId}`);
       res.json({ success: true });
     } catch (err: any) {
@@ -2327,7 +2235,7 @@ export async function registerRoutes(
     }
   });
 
-  // Revert a completed push using stored original values
+  // Revert a completed/cancelled push using stored original values (conflict-aware, price-only)
   app.post("/api/push-history/:id/revert", requireAdmin, async (req, res) => {
     try {
       const id = Number(req.params.id);
@@ -2335,7 +2243,6 @@ export async function registerRoutes(
         return res.status(400).json({ message: "Invalid ID" });
       }
       
-      // Get the push history item
       const historyItem = await storage.getPushHistoryItem(id);
       if (!historyItem) {
         return res.status(404).json({ message: "Push history item not found" });
@@ -2349,55 +2256,76 @@ export async function registerRoutes(
         return res.status(400).json({ message: "This push has already been reverted." });
       }
       
-      // Check tenant access
       if (!(await canAccessTenant(req, historyItem.tenantId))) {
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
 
-      // Get the tenant for API access
       const tenant = await storage.getTenantWithCredentials(historyItem.tenantId, req.workspace!.id);
       if (!tenant) {
         return res.status(404).json({ message: "Tenant not found" });
       }
-      
-      // Parse original values
-      const originalValues: Array<{ serviceId: number; originalPrice: number; originalCost: number }> = JSON.parse(historyItem.originalValues);
-      
-      if (originalValues.length === 0) {
+
+      const originalValues = JSON.parse(historyItem.originalValues);
+      if (!Array.isArray(originalValues) || originalValues.length === 0) {
         return res.status(400).json({ message: "No services to revert." });
       }
-      
-      console.log(`[Revert] Starting revert for push history ${id}, ${originalValues.length} services`);
-      
-      const stApi = new ServiceTitanAPI(tenant);
-      let reverted = 0;
-      const errors: string[] = [];
-      
-      for (const item of originalValues) {
-        try {
-          await stApi.updateService(item.serviceId, {
-            price: item.originalPrice,
-            cost: item.originalCost
-          });
-          reverted++;
-        } catch (err: any) {
-          errors.push(`Failed to revert service ${item.serviceId}: ${err.message}`);
-        }
+
+      const forceOverwrite = Boolean(req.body?.forceOverwrite);
+      const authorizationReason =
+        typeof req.body?.authorizationReason === "string" ? req.body.authorizationReason.trim() : null;
+
+      if (forceOverwrite && !authorizationReason) {
+        return res.status(400).json({
+          message: "An explicit authorizationReason is required when forcing a conflicting revert.",
+        });
       }
-      
-      console.log(`[Revert] Completed: ${reverted} of ${originalValues.length} services reverted, ${errors.length} errors`);
-      
-      // Update the push history status to reverted
-      await storage.updatePushHistory(id, { 
-        status: 'reverted',
-        errorMessages: errors.length > 0 ? JSON.stringify(errors) : null
+
+      const result = await executePushRevert({
+        historyItem,
+        tenant,
+        actorUserId: req.user?.id ?? null,
+        actorName: req.user?.name ?? null,
+        forceOverwrite,
+        authorizationReason,
       });
-      
-      res.json({ 
-        success: true, 
-        reverted, 
-        total: originalValues.length,
-        errors 
+
+      const priorAudits: any[] = (() => {
+        try {
+          return historyItem.revertAudit ? JSON.parse(historyItem.revertAudit) : [];
+        } catch {
+          return [];
+        }
+      })();
+      const updatedAudits = [...priorAudits, result.audit];
+
+      if (result.status === "conflict_blocked") {
+        await storage.updatePushHistory(id, {
+          revertAudit: JSON.stringify(updatedAudits),
+        });
+        return res.status(409).json({
+          code: "revert_conflict",
+          message: `Detected ${result.conflicts.length} service(s) whose prices changed externally after this push. Explicit authorization (forceOverwrite + authorizationReason) is required to overwrite them.`,
+          requiresExplicitAuthorization: true,
+          conflicts: result.conflicts,
+          total: result.total,
+        });
+      }
+
+      await storage.updatePushHistory(id, {
+        status: 'reverted',
+        revertedAt: new Date(),
+        revertedByUserId: req.user?.id ?? null,
+        revertAudit: JSON.stringify(updatedAudits),
+        errorMessages: result.errors.length > 0 ? JSON.stringify(result.errors) : null,
+      });
+
+      res.json({
+        success: result.errors.length === 0,
+        status: result.status,
+        reverted: result.reverted,
+        total: result.total,
+        conflictsOverwritten: result.conflicts.length,
+        errors: result.errors,
       });
     } catch (err: any) {
       console.error(`[Revert] Error: ${err.message}`);
@@ -2405,7 +2333,7 @@ export async function registerRoutes(
     }
   });
 
-  // Retry a previous push with identical settings — creates a new history record
+  // Retry a previous push with identical settings — creates a new durable pending history record
   app.post("/api/push-history/:id/retry", requireUserOrAdmin, async (req, res) => {
     try {
       const id = Number(req.params.id);
@@ -2421,6 +2349,9 @@ export async function registerRoutes(
       if (!(await canAccessTenant(req, historyItem.tenantId))) {
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
+      if (req.user?.role !== "admin" && req.user?.pushPermission === "add_new_only") {
+        return res.status(403).json({ message: "You don't have permission to reprice the pricebook" });
+      }
 
       const tenant = await storage.getTenantWithCredentials(historyItem.tenantId, req.workspace!.id);
       if (!tenant) {
@@ -2429,14 +2360,11 @@ export async function registerRoutes(
 
       const tenantId = historyItem.tenantId;
 
-
-      // Re-parse all settings from the stored history record
       const categoryIds: number[] = JSON.parse(historyItem.categoryIds);
       const targetMePercent = parseFloat(historyItem.targetMePercent);
       const salesTaxPercent = parseFloat(historyItem.salesTaxPercent);
       const laborMode = historyItem.laborMode;
       const laborHourlyRate = parseFloat(historyItem.laborHourlyRate);
-      const laborHours = parseFloat(historyItem.laborHours ?? '8');
       const laborPercent = parseFloat(historyItem.laborPercent);
       const laborBurdenPercent = parseFloat(historyItem.laborBurdenPercent);
       const commissionPercent = parseFloat(historyItem.commissionPercent);
@@ -2445,10 +2373,9 @@ export async function registerRoutes(
       const roundUp = historyItem.roundUp;
       const skipZeroEquipment = historyItem.skipZeroEquipment ?? false;
 
-      const isRepairRetry = historyItem.pushType === 'update_repair';
-
-      const historyBase = {
+      const newHistory = await storage.createPushHistory({
         tenantId,
+        status: 'pending',
         pushType: historyItem.pushType ?? 'update',
         categoryIds: JSON.stringify(categoryIds),
         targetMePercent: targetMePercent.toString(),
@@ -2462,99 +2389,19 @@ export async function registerRoutes(
         financingFeePercent: financingFeePercent.toString(),
         roundUp,
         skipZeroEquipment,
+        jobParams: historyItem.jobParams ?? JSON.stringify({
+          skipZeroEquipment,
+          skipNoMaterials: skipZeroEquipment,
+          zeroEquipmentSetZeroPrice: false,
+        }),
         pushedByUserId: req.user?.id ?? null,
         pushedByName: req.user?.name ?? null,
-      };
+      });
 
-      let newHistoryId: number;
-      let queued = false;
+      await pushQueue.triggerDrain();
+      const pos = await pushQueue.getDurableQueuePosition(newHistory.id);
 
-      if (pushQueue.isActive(tenantId) || !pushQueue.canStart()) {
-        const newHistory = await storage.createPushHistory({ ...historyBase, status: 'pending' });
-        newHistoryId = newHistory.id;
-        pendingPushExtras.set(newHistoryId, { skipZeroEquipment, zeroEquipmentSetZeroPrice: false });
-        pushQueue.addToQueue(tenantId, newHistoryId);
-        queued = true;
-      } else {
-        const newHistory = await storage.createPushHistory({ ...historyBase, status: 'in_progress' });
-        newHistoryId = newHistory.id;
-        await storage.updatePushHistory(newHistoryId, { startedAt: new Date() });
-        pushQueue.startPush(tenantId, newHistoryId);
-
-        const retryPromise = isRepairRetry
-          ? processRepairPush({
-              tenantId,
-              historyId: newHistoryId,
-              categoryIds,
-              materialMarkupPercent: targetMePercent, // stored in targetMePercent column
-              salesTaxPercent,
-              laborMode,
-              laborHourlyRate,
-              laborBurdenPercent,
-              commissionPercent,
-              commissionBurdenPercent,
-              financingFeePercent,
-              roundUp,
-              skipNoMaterials: skipZeroEquipment,
-            }, tenant)
-          : processPush({
-              tenantId,
-              historyId: newHistoryId,
-              categoryIds,
-              targetMePercent,
-              roundUp,
-              salesTaxPercent,
-              laborMode,
-              laborPercent,
-              laborHourlyRate,
-              laborBurdenPercent,
-              commissionPercent,
-              commissionBurdenPercent,
-              financingFeePercent,
-              skipZeroEquipment,
-            }, tenant);
-
-        retryPromise.then(async (results) => {
-          const finalStatus: 'completed' | 'cancelled' = results.cancelled ? 'cancelled' : 'completed';
-          await storage.updatePushHistory(newHistoryId, {
-            status: finalStatus,
-            completedAt: new Date(),
-            processedCount: results.processed,
-            updatedCount: results.updated,
-            skippedCount: results.skipped,
-            errorCount: results.errors.length,
-            errorMessages: results.errors.length > 0 ? JSON.stringify(results.errors) : null,
-            originalValues: results.originalValues,
-          });
-          storage.getAdminEmailSubscribers().then(subscribers => {
-            if (subscribers.length > 0) {
-              sendPushCompleteNotification(subscribers.map(u => ({ email: u.email, name: u.name })), {
-                tenantName: tenant.name,
-                pushedByName: req.user?.name ?? 'Unknown',
-                status: finalStatus,
-                processedCount: results.processed,
-                updatedCount: results.updated,
-                skippedCount: results.skipped,
-                errorCount: results.errors.length,
-              }).catch(() => {});
-            }
-          }).catch(() => {});
-          pushQueue.completePush(tenantId);
-          console.log(`[Retry] Push for tenant ${tenantId} (history ${newHistoryId}) completed: ${results.updated} updated, ${results.errors.length} errors`);
-        }).catch(async (err: any) => {
-          await storage.updatePushHistory(newHistoryId, {
-            status: 'failed',
-            completedAt: new Date(),
-            errorMessages: JSON.stringify([err.message || 'Push failed']),
-            errorCount: 1,
-          });
-          pushQueue.completePush(tenantId);
-          emitProgress(tenantId, 'error', `Push failed: ${err.message}`, 0, 0);
-          console.error(`[Retry] Push for tenant ${tenantId} (history ${newHistoryId}) failed:`, err.message);
-        });
-      }
-
-      res.json({ historyId: newHistoryId, queued });
+      res.json({ historyId: newHistory.id, queued: pos.position > 0 });
     } catch (err: any) {
       console.error(`[Retry] Error: ${err.message}`);
       res.status(500).json({ message: err.message });

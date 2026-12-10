@@ -1,5 +1,6 @@
 import type { Tenant } from "@shared/schema";
 import { createHash } from "node:crypto";
+import { parseRetryAfterMs, withRetry } from "./pushQueue";
 
 interface TokenResponse {
   access_token: string;
@@ -31,7 +32,7 @@ interface PricebookService {
   price?: number;
   memberPrice?: number;
   addOnPrice?: number;
-  cost?: number; // Estimated Labor Cost field in ServiceTitan
+  cost?: number; // Estimated Labor Cost field in ServiceTitan (read-only)
   hours?: number; // Hours field in ServiceTitan
   active: boolean;
   categoryId?: number;
@@ -97,7 +98,109 @@ interface PricebookEquipment {
   materials?: Array<{ id: number; name?: string; cost: number; quantity: number }>;
 }
 
+export type ServiceTitanOperation =
+  | "auth"
+  | "categories"
+  | "services"
+  | "materials"
+  | "equipment"
+  | "getService"
+  | "getMaterial"
+  | "updateService"
+  | "updateMaterial"
+  | "updateEquipment"
+  | "createService"
+  | "glAccounts"
+  | "technicians"
+  | "uploadImage"
+  | "other";
+
+export interface ServiceTitanMetricsSnapshot {
+  apiRequestsByOperation: Record<string, number>;
+  retryCount: number;
+  rateLimitCount: number;
+  tokenRefreshCount: number;
+}
+
+export class ServiceTitanMetricsCollector {
+  private counts: Record<string, number> = {};
+  retryCount = 0;
+  rateLimitCount = 0;
+  tokenRefreshCount = 0;
+
+  recordRequest(op: ServiceTitanOperation): void {
+    this.counts[op] = (this.counts[op] ?? 0) + 1;
+  }
+
+  recordRetry(isRateLimited: boolean): void {
+    this.retryCount++;
+    if (isRateLimited) {
+      this.rateLimitCount++;
+    }
+  }
+
+  recordRateLimit(): void {
+    this.rateLimitCount++;
+  }
+
+  recordTokenRefresh(): void {
+    this.tokenRefreshCount++;
+  }
+
+  snapshot(): ServiceTitanMetricsSnapshot {
+    return {
+      apiRequestsByOperation: { ...this.counts },
+      retryCount: this.retryCount,
+      rateLimitCount: this.rateLimitCount,
+      tokenRefreshCount: this.tokenRefreshCount,
+    };
+  }
+}
+
+export interface ServiceTitanAPIOptions {
+  environment?: string;
+  baseUrl?: string;
+  authUrl?: string;
+  requestTimeoutMs?: number;
+  authTimeoutMs?: number;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
+  metrics?: ServiceTitanMetricsCollector;
+  signal?: AbortSignal;
+}
+
+export class ServiceTitanAmbiguousWriteError extends Error {
+  readonly ambiguous = true;
+  readonly retryable = false;
+  readonly status?: number;
+
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = "ServiceTitanAmbiguousWriteError";
+    this.status = status;
+  }
+}
+
+// Workspace-, tenant-, environment-, and credential-scoped token cache.
+// Never indexed by tenant.id alone; credential rotation or environment change
+// produces a distinct SHA-256 cache key immediately.
 const tokenCache: Map<string, { token: string; expiresAt: number }> = new Map();
+
+// Single-flight map prevents concurrent token refresh storms when multiple
+// in-flight requests observe an expired token or HTTP 401 simultaneously.
+const inFlightTokenRequests: Map<string, Promise<string>> = new Map();
+
+export function clearServiceTitanTokenCache(): void {
+  tokenCache.clear();
+  inFlightTokenRequests.clear();
+}
+
+export function getServiceTitanTokenCacheStats(): { cachedKeys: number; inFlightRefreshes: number } {
+  return {
+    cachedKeys: tokenCache.size,
+    inFlightRefreshes: inFlightTokenRequests.size,
+  };
+}
 
 const serviceTitanFieldLabels: Record<string, string> = {
   account: "General ledger account",
@@ -151,127 +254,343 @@ function formatServiceTitanValidationErrors(errors: unknown): string | null {
   return `${heading} ${uniqueIssues.join(" ")}`;
 }
 
-export class ServiceTitanAPI {
-  private tenant: Tenant;
-  private baseUrl = "https://api.servicetitan.io";
-  private authUrl = "https://auth.servicetitan.io/connect/token";
+function buildFriendlyApiError(status: number, errorText: string): string {
+  let friendlyMessage = `ServiceTitan API error (${status})`;
+  try {
+    const errorJson = JSON.parse(errorText);
+    const validationMessage = formatServiceTitanValidationErrors(errorJson.errors);
+    if (validationMessage) {
+      friendlyMessage = validationMessage;
+    } else if (errorJson.title) {
+      friendlyMessage = errorJson.title;
+    } else if (errorJson.RawException) {
+      const rawEx = errorJson.RawException;
+      const match = rawEx.match(/^([^\.]+\.?\s*)/);
+      friendlyMessage = match ? match[1].trim() : rawEx.substring(0, 200);
+    } else if (errorJson.message) {
+      friendlyMessage = errorJson.message;
+    } else if (errorJson.detail) {
+      friendlyMessage = errorJson.detail;
+    }
+    if (!validationMessage && errorJson.errors && typeof errorJson.errors === "object") {
+      const fieldErrors = Object.entries(errorJson.errors)
+        .map(([field, msgs]) => `${field}: ${Array.isArray(msgs) ? msgs.join(", ") : msgs}`)
+        .join("; ");
+      if (fieldErrors) {
+        friendlyMessage += ` - ${fieldErrors}`;
+      }
+    }
+  } catch {
+    if (errorText.length > 300) {
+      friendlyMessage += `: ${errorText.substring(0, 300)}...`;
+    } else if (errorText.length > 0) {
+      friendlyMessage += `: ${errorText}`;
+    }
+  }
+  return friendlyMessage;
+}
 
-  constructor(tenant: Tenant) {
-    this.tenant = tenant;
+function combineAbortSignals(timeoutMs: number, externalSignal?: AbortSignal): {
+  signal: AbortSignal;
+  cleanup: () => void;
+  wasTimeout: () => boolean;
+} {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const onExternalAbort = () => {
+    controller.abort();
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timer);
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
   }
 
-  async getAccessToken(): Promise<string> {
-    const cacheKey = createHash("sha256").update(JSON.stringify([
-      this.tenant.workspaceId, this.tenant.tenantId, this.tenant.clientId,
-      this.tenant.clientSecret, this.tenant.appKey,
-    ])).digest("hex");
-    const cached = tokenCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      return cached.token;
+  return {
+    signal: controller.signal,
+    wasTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+    },
+  };
+}
+
+export class ServiceTitanAPI {
+  private tenant: Tenant;
+  private environment: string;
+  private baseUrl: string;
+  private authUrl: string;
+  private requestTimeoutMs: number;
+  private authTimeoutMs: number;
+  private maxRetries: number;
+  private retryBaseDelayMs: number;
+  private metrics?: ServiceTitanMetricsCollector;
+  private signal?: AbortSignal;
+
+  constructor(tenant: Tenant, options: ServiceTitanAPIOptions = {}) {
+    this.tenant = tenant;
+    this.environment = options.environment ?? (process.env.NODE_ENV || "development");
+    this.baseUrl = options.baseUrl ?? "https://api.servicetitan.io";
+    this.authUrl = options.authUrl ?? "https://auth.servicetitan.io/connect/token";
+    this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
+    this.authTimeoutMs = options.authTimeoutMs ?? 15_000;
+    this.maxRetries = options.maxRetries ?? 3;
+    this.retryBaseDelayMs = options.retryBaseDelayMs ?? 1000;
+    this.metrics = options.metrics;
+    this.signal = options.signal;
+  }
+
+  getTokenCacheKey(): string {
+    return createHash("sha256")
+      .update(
+        JSON.stringify([
+          this.tenant.workspaceId ?? null,
+          this.tenant.id,
+          this.tenant.tenantId,
+          this.environment,
+          this.baseUrl,
+          this.authUrl,
+          this.tenant.clientId,
+          this.tenant.clientSecret,
+          this.tenant.appKey,
+        ]),
+      )
+      .digest("hex");
+  }
+
+  private invalidateCachedToken(cacheKey: string, failedToken: string): void {
+    const current = tokenCache.get(cacheKey);
+    if (current && current.token === failedToken) {
+      tokenCache.delete(cacheKey);
+    }
+  }
+
+  async getAccessToken(forceRefresh = false): Promise<string> {
+    const cacheKey = this.getTokenCacheKey();
+    if (!forceRefresh) {
+      const cached = tokenCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.token;
+      }
     }
 
-    const response = await fetch(this.authUrl, {
-      method: "POST",
-      signal: AbortSignal.timeout(15000),
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body: new URLSearchParams({
-        grant_type: "client_credentials",
-        client_id: this.tenant.clientId,
-        client_secret: this.tenant.clientSecret,
-      }),
-    });
-
-    if (!response.ok) {
-      throw new Error(`Failed to authenticate with ServiceTitan (HTTP ${response.status}).`);
+    // Deduplicate concurrent token fetches for the exact same credential/environment scope
+    const existingInFlight = inFlightTokenRequests.get(cacheKey);
+    if (existingInFlight) {
+      return existingInFlight;
     }
 
-    const data: TokenResponse = await response.json();
-    const expiresAt = Date.now() + (data.expires_in - 60) * 1000;
-    
-    if (tokenCache.size > 1000) tokenCache.clear();
-    tokenCache.set(cacheKey, {
-      token: data.access_token,
-      expiresAt,
-    });
+    const refreshPromise = (async () => {
+      const data = await withRetry(
+        async () => {
+          this.metrics?.recordRequest("auth");
+          const { signal, cleanup, wasTimeout } = combineAbortSignals(this.authTimeoutMs, this.signal);
+          try {
+            const response = await fetch(this.authUrl, {
+              method: "POST",
+              signal,
+              headers: {
+                "Content-Type": "application/x-www-form-urlencoded",
+              },
+              body: new URLSearchParams({
+                grant_type: "client_credentials",
+                client_id: this.tenant.clientId,
+                client_secret: this.tenant.clientSecret,
+              }),
+            });
 
-    return data.access_token;
+            if (!response.ok) {
+              // Do not log raw response bodies that could echo credentials or auth parameters
+              const err: any = new Error(`Failed to authenticate with ServiceTitan (HTTP ${response.status}).`);
+              err.status = response.status;
+              err.retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+              if (response.status === 400 || response.status === 401 || response.status === 403) {
+                err.retryable = false;
+              }
+              throw err;
+            }
+
+            return (await response.json()) as TokenResponse;
+          } catch (error: any) {
+            if (error?.name === "AbortError") {
+              if (wasTimeout()) {
+                const err: any = new Error(`ServiceTitan auth timeout after ${Math.round(this.authTimeoutMs / 1000)}s`);
+                err.name = "TimeoutError";
+                throw err;
+              }
+              error.retryable = false;
+              throw error;
+            }
+            throw error;
+          } finally {
+            cleanup();
+          }
+        },
+        {
+          maxRetries: this.maxRetries,
+          baseDelayMs: this.retryBaseDelayMs,
+          signal: this.signal,
+          onRetry: ({ isRateLimited }) => this.metrics?.recordRetry(isRateLimited),
+        },
+      );
+
+      const ttlSeconds = Math.max(30, (Number(data.expires_in) || 900) - 60);
+      const expiresAt = Date.now() + ttlSeconds * 1000;
+
+      if (tokenCache.size > 1000) tokenCache.clear();
+      tokenCache.set(cacheKey, {
+        token: data.access_token,
+        expiresAt,
+      });
+      this.metrics?.recordTokenRefresh();
+      return data.access_token;
+    })();
+
+    inFlightTokenRequests.set(cacheKey, refreshPromise);
+    try {
+      return await refreshPromise;
+    } finally {
+      if (inFlightTokenRequests.get(cacheKey) === refreshPromise) {
+        inFlightTokenRequests.delete(cacheKey);
+      }
+    }
   }
 
   private async request<T>(
     endpoint: string,
-    options: RequestInit = {}
+    options: RequestInit = {},
+    meta: {
+      operation?: ServiceTitanOperation;
+      idempotent?: boolean;
+      maxRetries?: number;
+    } = {},
   ): Promise<T> {
-    const token = await this.getAccessToken();
-    
-    // Add 30 second timeout for API requests
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 30000);
-    
-    try {
-      const response = await fetch(`${this.baseUrl}${endpoint}`, {
-        ...options,
-        signal: controller.signal,
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "ST-App-Key": this.tenant.appKey,
-          "Content-Type": "application/json",
-          ...options.headers,
-        },
-      });
+    const operation = meta.operation ?? "other";
+    const method = (options.method ?? "GET").toUpperCase();
+    const isIdempotent = meta.idempotent ?? (method !== "POST");
+    const effectiveMaxRetries = isIdempotent ? (meta.maxRetries ?? this.maxRetries) : 0;
+    const cacheKey = this.getTokenCacheKey();
+    let refreshedTokenOnce = false;
 
-      if (!response.ok) {
-        const errorText = await response.text();
-        let friendlyMessage = `ServiceTitan API error (${response.status})`;
+    return withRetry(
+      async () => {
+        const token = await this.getAccessToken();
+        const { signal, cleanup, wasTimeout } = combineAbortSignals(this.requestTimeoutMs, this.signal);
+
         try {
-          const errorJson = JSON.parse(errorText);
-          const validationMessage = formatServiceTitanValidationErrors(errorJson.errors);
-          if (validationMessage) {
-            friendlyMessage = validationMessage;
-          } else if (errorJson.title) {
-            friendlyMessage = errorJson.title;
-          } else if (errorJson.RawException) {
-            const rawEx = errorJson.RawException;
-            const match = rawEx.match(/^([^\.]+\.?\s*)/);
-            friendlyMessage = match ? match[1].trim() : rawEx.substring(0, 200);
-          } else if (errorJson.message) {
-            friendlyMessage = errorJson.message;
-          } else if (errorJson.detail) {
-            friendlyMessage = errorJson.detail;
-          }
-          if (!validationMessage && errorJson.errors && typeof errorJson.errors === 'object') {
-            const fieldErrors = Object.entries(errorJson.errors)
-              .map(([field, msgs]) => `${field}: ${Array.isArray(msgs) ? msgs.join(', ') : msgs}`)
-              .join('; ');
-            if (fieldErrors) {
-              friendlyMessage += ` - ${fieldErrors}`;
-            }
-          }
-        } catch {
-          if (errorText.length > 300) {
-            friendlyMessage += `: ${errorText.substring(0, 300)}...`;
-          } else {
-            friendlyMessage += `: ${errorText}`;
-          }
-        }
-        console.error(`[ServiceTitan] API error ${response.status} on ${endpoint}`);
-        throw new Error(friendlyMessage);
-      }
+          this.metrics?.recordRequest(operation);
+          let response = await fetch(`${this.baseUrl}${endpoint}`, {
+            ...options,
+            signal,
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "ST-App-Key": this.tenant.appKey,
+              "Content-Type": "application/json",
+              ...options.headers,
+            },
+          });
 
-      return response.json();
-    } catch (error: any) {
-      if (error.name === 'AbortError') {
-        throw new Error(`ServiceTitan API timeout after 30s: ${endpoint}`);
-      }
-      throw error;
-    } finally {
-      clearTimeout(timeoutId);
-    }
+          // Bounded single OAuth token refresh on HTTP 401 with single-flight deduplication
+          if (response.status === 401 && !refreshedTokenOnce) {
+            refreshedTokenOnce = true;
+            this.invalidateCachedToken(cacheKey, token);
+            const freshToken = await this.getAccessToken();
+            this.metrics?.recordRequest(operation);
+            response = await fetch(`${this.baseUrl}${endpoint}`, {
+              ...options,
+              signal,
+              headers: {
+                Authorization: `Bearer ${freshToken}`,
+                "ST-App-Key": this.tenant.appKey,
+                "Content-Type": "application/json",
+                ...options.headers,
+              },
+            });
+          }
+
+          if (!response.ok) {
+            const errorText = await response.text();
+            const friendlyMessage = buildFriendlyApiError(response.status, errorText);
+            const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+
+            console.error(`[ServiceTitan] API error ${response.status} on ${operation} (${endpoint})`);
+
+            if (!isIdempotent && (response.status >= 500 || response.status === 408)) {
+              throw new ServiceTitanAmbiguousWriteError(
+                `Ambiguous non-idempotent write response (${response.status}): ${friendlyMessage}`,
+                response.status,
+              );
+            }
+
+            const err: any = new Error(friendlyMessage);
+            err.status = response.status;
+            err.retryAfterMs = retryAfterMs;
+            if (response.status === 401 || response.status === 403 || response.status === 400 || response.status === 404 || response.status === 422) {
+              err.retryable = false;
+            }
+            if (response.status === 502 || response.status === 504 || response.status === 408) {
+              err.ambiguous = true;
+            }
+            throw err;
+          }
+
+          return (await response.json()) as T;
+        } catch (error: any) {
+          if (error instanceof ServiceTitanAmbiguousWriteError) {
+            throw error;
+          }
+          if (error?.name === "AbortError") {
+            if (wasTimeout()) {
+              const timeoutMsg = `ServiceTitan API timeout after ${Math.round(this.requestTimeoutMs / 1000)}s: ${endpoint}`;
+              if (!isIdempotent) {
+                throw new ServiceTitanAmbiguousWriteError(timeoutMsg);
+              }
+              const err: any = new Error(timeoutMsg);
+              err.name = "TimeoutError";
+              err.ambiguous = true;
+              throw err;
+            }
+            error.retryable = false;
+            throw error;
+          }
+          if (error?.message === "fetch failed" && error?.cause) {
+            const causeDetail = [error.cause.code, error.cause.message].filter(Boolean).join(": ");
+            const msg = causeDetail ? `fetch failed (${causeDetail})` : "fetch failed";
+            if (!isIdempotent) {
+              throw new ServiceTitanAmbiguousWriteError(`Ambiguous write network failure: ${msg}`);
+            }
+            const wrapped: any = new Error(msg);
+            wrapped.cause = error.cause;
+            wrapped.ambiguous = true;
+            throw wrapped;
+          }
+          throw error;
+        } finally {
+          cleanup();
+        }
+      },
+      {
+        maxRetries: effectiveMaxRetries,
+        baseDelayMs: this.retryBaseDelayMs,
+        signal: this.signal,
+        onRetry: ({ isRateLimited }) => this.metrics?.recordRetry(isRateLimited),
+      },
+    );
   }
 
   async testConnection(): Promise<void> {
-    // This will throw with a detailed error if authentication fails
     await this.getAccessToken();
   }
 
@@ -279,138 +598,129 @@ export class ServiceTitanAPI {
     const allCategories: PricebookCategory[] = [];
     let page = 1;
     let hasMore = true;
-    
+
     while (hasMore) {
-      const response = await this.request<{ 
-        data: PricebookCategory[]; 
+      const response = await this.request<{
+        data: PricebookCategory[];
         page: number;
         pageSize: number;
         totalCount: number;
         hasMore: boolean;
       }>(
-        `/pricebook/v2/tenant/${this.tenant.tenantId}/categories?pageSize=500&page=${page}`
+        `/pricebook/v2/tenant/${this.tenant.tenantId}/categories?pageSize=500&page=${page}`,
+        {},
+        { operation: "categories", idempotent: true },
       );
-      
-      console.log(`[ServiceTitan] Page ${page}: fetched ${response.data.length} categories, hasMore: ${response.hasMore}`);
-      
-      // Flatten categories - ServiceTitan returns nested subcategories
+
+      const pageItems = Array.isArray(response?.data) ? response.data : [];
+      console.log(`[ServiceTitan] Page ${page}: fetched ${pageItems.length} categories, hasMore: ${response.hasMore}`);
+
       let topLevelOrder = 0;
-      for (const category of response.data) {
-        // Skip inactive top-level categories
+      for (const category of pageItems) {
         if (category.active === false) continue;
-        // Skip non-service categories (e.g. Materials)
         if (category.categoryType && category.categoryType !== "Services") continue;
-        // Stamp apiOrder = position within this sibling group so the frontend
-        // can sort by the ST API's natural return order when sortOrder/displayOrder
-        // are absent or all zero.
         allCategories.push({ ...category, apiOrder: topLevelOrder++ });
-        // Recursively add all nested subcategories
         this.flattenSubcategories(category, allCategories);
       }
-      
-      hasMore = response.hasMore;
+
+      hasMore = Boolean(response.hasMore) && pageItems.length > 0;
       page++;
-      
-      // Safety limit to prevent infinite loops
       if (page > 50) break;
     }
-    
+
     console.log(`[ServiceTitan] Total categories (including subcategories): ${allCategories.length}`);
-    // Log sort-related fields so we can determine which to use for ordering
-    console.log(`[ServiceTitan] Category sort fields (first 15):`, allCategories.slice(0, 15).map(c => ({
-      id: c.id, name: c.name, parentId: c.parentId ?? null,
-      sortOrder: c.sortOrder, displayOrder: c.displayOrder, order: c.order,
-      position: c.position, rank: c.rank, index: c.index, apiOrder: c.apiOrder
-    })));
     return allCategories;
   }
-  
+
   private flattenSubcategories(category: PricebookCategory, result: PricebookCategory[]): void {
     if (category.subcategories && Array.isArray(category.subcategories)) {
       let siblingOrder = 0;
       for (const sub of category.subcategories) {
-        // Skip inactive subcategories; if 'active' is absent on the nested object,
-        // treat it as active (inherit from parent which was already confirmed active).
         if (sub.active === false) continue;
-        // Skip non-service category types (e.g. Materials)
         if (sub.categoryType && sub.categoryType !== "Services") continue;
-        // Stamp parentId so the frontend hierarchy builder can reconstruct the tree.
-        // Also ensure 'active' is explicitly set so downstream filters work correctly.
-        // apiOrder = position within this parent's subcategory list (ST's return order).
-        const withParent: PricebookCategory = { ...sub, parentId: category.id, active: true, apiOrder: siblingOrder++ };
+        const withParent: PricebookCategory = {
+          ...sub,
+          parentId: category.id,
+          active: true,
+          apiOrder: siblingOrder++,
+        };
         result.push(withParent);
-        // Recurse with the stamped copy so deeper children also get correct parentId
         this.flattenSubcategories(withParent, result);
       }
     }
   }
 
-  async getServices(categoryId?: number): Promise<PricebookService[]> {
+  async getServices(
+    categoryId?: number,
+    onProgress?: (page: number, count: number) => void,
+  ): Promise<PricebookService[]> {
     const allServices: PricebookService[] = [];
     let page = 1;
     let hasMore = true;
-    
+
     while (hasMore) {
       let url = `/pricebook/v2/tenant/${this.tenant.tenantId}/services?pageSize=500&page=${page}&expand=materials,equipment`;
       if (categoryId) {
         url += `&categoryId=${categoryId}`;
       }
-      const response = await this.request<{ data: PricebookService[]; hasMore: boolean }>(url);
-      allServices.push(...response.data);
-      hasMore = response.hasMore;
+      const response = await this.request<{ data: PricebookService[]; hasMore: boolean }>(
+        url,
+        {},
+        { operation: "services", idempotent: true },
+      );
+      const pageItems = Array.isArray(response?.data) ? response.data : [];
+      allServices.push(...pageItems);
+      hasMore = Boolean(response.hasMore) && pageItems.length > 0;
+      if (onProgress) {
+        onProgress(page, allServices.length);
+      }
       page++;
+      if (page > 200) {
+        console.log("[ServiceTitan] Hit services safety limit at page 200");
+        break;
+      }
     }
-    
+
     return allServices;
   }
 
   async getServiceById(serviceId: number): Promise<any> {
-    // Get a single service with all details for diagnostics
     const url = `/pricebook/v2/tenant/${this.tenant.tenantId}/services/${serviceId}`;
-    const response = await this.request<any>(url);
-    return response;
+    return this.request<any>(url, {}, { operation: "getService", idempotent: true });
   }
 
   async getMaterialById(materialId: number): Promise<any> {
-    // Get a single material for diagnostics
     const url = `/pricebook/v2/tenant/${this.tenant.tenantId}/materials/${materialId}`;
-    const response = await this.request<any>(url);
-    return response;
+    return this.request<any>(url, {}, { operation: "getMaterial", idempotent: true });
   }
 
   async getMaterials(onProgress?: (page: number, count: number) => void): Promise<PricebookMaterial[]> {
     const allMaterials: PricebookMaterial[] = [];
     let page = 1;
     let hasMore = true;
-    
-    console.log(`[ServiceTitan] Starting materials fetch (all categories)...`);
-    
+
     while (hasMore) {
       const url = `/pricebook/v2/tenant/${this.tenant.tenantId}/materials?pageSize=500&page=${page}`;
-      console.log(`[ServiceTitan] Fetching materials page ${page}...`);
-      const response = await this.request<{ 
-        data: PricebookMaterial[]; 
+      const response = await this.request<{
+        data: PricebookMaterial[];
         hasMore: boolean;
-      }>(url);
-      
-      console.log(`[ServiceTitan] Materials page ${page}: got ${response.data.length} items, hasMore: ${response.hasMore}`);
-      allMaterials.push(...response.data);
-      hasMore = response.hasMore;
-      
-      // Report progress
+      }>(url, {}, { operation: "materials", idempotent: true });
+
+      const pageItems = Array.isArray(response?.data) ? response.data : [];
+      allMaterials.push(...pageItems);
+      hasMore = Boolean(response.hasMore) && pageItems.length > 0;
+
       if (onProgress) {
         onProgress(page, allMaterials.length);
       }
-      
+
       page++;
-      
-      if (page > 50) {
-        console.log(`[ServiceTitan] Hit materials safety limit at page 50`);
+      if (page > 100) {
+        console.log("[ServiceTitan] Hit materials safety limit at page 100");
         break;
       }
     }
-    
-    console.log(`[ServiceTitan] Finished materials fetch: ${allMaterials.length} total items`);
+
     return allMaterials;
   }
 
@@ -418,124 +728,119 @@ export class ServiceTitanAPI {
     const allEquipment: PricebookEquipment[] = [];
     let page = 1;
     let hasMore = true;
-    
-    console.log(`[ServiceTitan] Starting equipment fetch (all categories)...`);
-    
+
     while (hasMore) {
       const url = `/pricebook/v2/tenant/${this.tenant.tenantId}/equipment?pageSize=500&page=${page}&expand=materials`;
-      console.log(`[ServiceTitan] Fetching equipment page ${page}...`);
-      const response = await this.request<{ 
-        data: PricebookEquipment[]; 
+      const response = await this.request<{
+        data: PricebookEquipment[];
         hasMore: boolean;
-      }>(url);
-      
-      console.log(`[ServiceTitan] Equipment page ${page}: got ${response.data.length} items, hasMore: ${response.hasMore}`);
-      allEquipment.push(...response.data);
-      hasMore = response.hasMore;
-      
-      // Report progress
+      }>(url, {}, { operation: "equipment", idempotent: true });
+
+      const pageItems = Array.isArray(response?.data) ? response.data : [];
+      allEquipment.push(...pageItems);
+      hasMore = Boolean(response.hasMore) && pageItems.length > 0;
+
       if (onProgress) {
         onProgress(page, allEquipment.length);
       }
-      
+
       page++;
-      
-      if (page > 50) {
-        console.log(`[ServiceTitan] Hit equipment safety limit at page 50`);
+      if (page > 100) {
+        console.log("[ServiceTitan] Hit equipment safety limit at page 100");
         break;
       }
     }
-    
-    console.log(`[ServiceTitan] Finished equipment fetch: ${allEquipment.length} total items`);
+
     return allEquipment;
   }
 
   async updateService(
     serviceId: number,
-    updates: { price?: number; memberPrice?: number; cost?: number }
+    updates: { price?: number; memberPrice?: number },
   ): Promise<PricebookService> {
-    console.log(`[ServiceTitan] Updating service ${serviceId} with:`, JSON.stringify(updates));
-    const result = await this.request<PricebookService>(
+    // Only forward explicitly authorized writable pricing fields; never write read-only 'cost'.
+    const safeUpdates: { price?: number; memberPrice?: number } = {};
+    if (typeof updates.price === "number" && Number.isFinite(updates.price)) {
+      safeUpdates.price = updates.price;
+    }
+    if (typeof updates.memberPrice === "number" && Number.isFinite(updates.memberPrice)) {
+      safeUpdates.memberPrice = updates.memberPrice;
+    }
+    if (Object.keys(safeUpdates).length === 0) {
+      throw new Error("No authorized writable pricing fields supplied for service update.");
+    }
+
+    return this.request<PricebookService>(
       `/pricebook/v2/tenant/${this.tenant.tenantId}/services/${serviceId}`,
       {
         method: "PATCH",
-        body: JSON.stringify(updates),
-      }
+        body: JSON.stringify(safeUpdates),
+      },
+      { operation: "updateService", idempotent: true },
     );
-    console.log(`[ServiceTitan] Update response - price: ${result.price}, cost: ${result.cost}`);
-    return result;
   }
 
   async updateMaterial(
     materialId: number,
-    updates: { price?: number }
+    updates: { price?: number },
   ): Promise<PricebookMaterial> {
     return this.request<PricebookMaterial>(
       `/pricebook/v2/tenant/${this.tenant.tenantId}/materials/${materialId}`,
       {
         method: "PATCH",
         body: JSON.stringify(updates),
-      }
+      },
+      { operation: "updateMaterial", idempotent: true },
     );
   }
 
   async updateEquipment(
     equipmentId: number,
-    updates: { price?: number }
+    updates: { price?: number },
   ): Promise<PricebookEquipment> {
     return this.request<PricebookEquipment>(
       `/pricebook/v2/tenant/${this.tenant.tenantId}/equipment/${equipmentId}`,
       {
         method: "PATCH",
         body: JSON.stringify(updates),
-      }
+      },
+      { operation: "updateEquipment", idempotent: true },
     );
   }
 
   async getGLAccounts(): Promise<GLAccount[]> {
-    // Use Pricebook accounts endpoint instead of accounting GL accounts
-    // The Pricebook API requires account IDs from this endpoint, not accounting GL accounts
     const allAccounts: GLAccount[] = [];
     let page = 1;
     let hasMore = true;
-    
-    console.log(`[ServiceTitan] Starting Pricebook accounts fetch...`);
-    
+
     while (hasMore) {
       const url = `/pricebook/v2/tenant/${this.tenant.tenantId}/accounts?pageSize=500&page=${page}`;
-      const response = await this.request<{ 
+      const response = await this.request<{
         data: Array<{
           id: number;
           name: string;
           number: string | null;
           type: string;
           active: boolean;
-        }>; 
+        }>;
         hasMore: boolean;
-      }>(url);
-      
-      console.log(`[ServiceTitan] Pricebook accounts page ${page}: got ${response.data.length} items, hasMore: ${response.hasMore}`);
-      
-      // Map Pricebook accounts to GLAccount format
-      const mappedAccounts: GLAccount[] = response.data.map(acc => ({
+      }>(url, {}, { operation: "glAccounts", idempotent: true });
+
+      const pageItems = Array.isArray(response?.data) ? response.data : [];
+      const mappedAccounts: GLAccount[] = pageItems.map((acc) => ({
         id: acc.id,
         name: acc.name,
         number: acc.number ?? undefined,
         type: acc.type,
         active: acc.active,
       }));
-      
+
       allAccounts.push(...mappedAccounts);
-      hasMore = response.hasMore;
+      hasMore = Boolean(response.hasMore) && pageItems.length > 0;
       page++;
-      
-      if (page > 20) {
-        console.log(`[ServiceTitan] Hit Pricebook accounts safety limit at page 20`);
-        break;
-      }
+      if (page > 20) break;
     }
-    
-    console.log(`[ServiceTitan] Finished Pricebook accounts fetch: ${allAccounts.length} total items`);
+
     return allAccounts;
   }
 
@@ -550,43 +855,62 @@ export class ServiceTitanAPI {
     if (serviceData.warranty && serviceData.warranty.description) {
       payload.warranty = serviceData.warranty;
     }
-    if (typeof serviceData.taxable === 'boolean') payload.taxable = serviceData.taxable;
-    if (typeof serviceData.price === 'number' && !isNaN(serviceData.price)) payload.price = serviceData.price;
-    if (typeof serviceData.memberPrice === 'number' && !isNaN(serviceData.memberPrice)) payload.memberPrice = serviceData.memberPrice;
-    if (typeof serviceData.hours === 'number' && !isNaN(serviceData.hours)) payload.hours = serviceData.hours;
+    if (typeof serviceData.taxable === "boolean") payload.taxable = serviceData.taxable;
+    if (typeof serviceData.price === "number" && !isNaN(serviceData.price)) payload.price = serviceData.price;
+    if (typeof serviceData.memberPrice === "number" && !isNaN(serviceData.memberPrice)) payload.memberPrice = serviceData.memberPrice;
+    if (typeof serviceData.hours === "number" && !isNaN(serviceData.hours)) payload.hours = serviceData.hours;
     if (serviceData.categories && serviceData.categories.length > 0) payload.categories = serviceData.categories;
     if (serviceData.account) payload.account = serviceData.account;
-    if (typeof serviceData.allowDiscountCodes === 'boolean') payload.allowDiscountCodes = serviceData.allowDiscountCodes;
-    if (typeof serviceData.allowMembershipDiscounts === 'boolean') payload.allowMembershipDiscounts = serviceData.allowMembershipDiscounts;
+    if (typeof serviceData.allowDiscountCodes === "boolean") payload.allowDiscountCodes = serviceData.allowDiscountCodes;
+    if (typeof serviceData.allowMembershipDiscounts === "boolean") payload.allowMembershipDiscounts = serviceData.allowMembershipDiscounts;
 
-    console.log(`[ServiceTitan] Creating new service:`, JSON.stringify(payload));
-    const result = await this.request<PricebookService>(
-      `/pricebook/v2/tenant/${this.tenant.tenantId}/services`,
-      {
-        method: "POST",
-        body: JSON.stringify(payload),
+    try {
+      // Non-idempotent POST: do NOT blindly retry on ambiguous timeout/5xx/network failure
+      return await this.request<PricebookService>(
+        `/pricebook/v2/tenant/${this.tenant.tenantId}/services`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+        { operation: "createService", idempotent: false, maxRetries: 0 },
+      );
+    } catch (error) {
+      if (error instanceof ServiceTitanAmbiguousWriteError && serviceData.code) {
+        // Safe read-only reconciliation: check whether the service was actually created by code
+        try {
+          const existing = await this.findServiceByCode(serviceData.code);
+          if (existing) {
+            return existing;
+          }
+        } catch {
+          // Reconciliation failed; surface the original ambiguous error rather than duplicating
+        }
       }
+      throw error;
+    }
+  }
+
+  private async findServiceByCode(code: string): Promise<PricebookService | null> {
+    const target = code.trim().toLowerCase();
+    if (!target) return null;
+    const response = await this.request<{ data: PricebookService[] }>(
+      `/pricebook/v2/tenant/${this.tenant.tenantId}/services?pageSize=50&page=1&code=${encodeURIComponent(code)}`,
+      {},
+      { operation: "services", idempotent: true, maxRetries: 1 },
     );
-    console.log(`[ServiceTitan] Created service - id: ${result.id}, displayName: ${result.displayName}, price: ${result.price}`);
-    return result;
+    const items = Array.isArray(response?.data) ? response.data : [];
+    return items.find((s) => (s.code ?? "").trim().toLowerCase() === target) ?? null;
   }
 
   /**
-   * Fetch the highest hourly pay rate among all technicians.
-   * Flow:
-   *   1. GET /payroll/v2/tenant/{tenantId}/technicians  — list all technicians
-   *   2. GET /payroll/v2/tenant/{tenantId}/technicians/{id}/payroll-settings  — per-tech hourlyRate
-   * Returns the highest hourlyRate found across all technicians.
+   * Fetch the highest hourly pay rate among all active technicians.
+   * Names and per-technician compensation are never logged, returned, or persisted.
    */
   async getHighestTechnicianRate(): Promise<{
     rate: number;
   }> {
-    // Keep only technician IDs needed for fallback lookups and their rates in memory.
-    // Names and per-technician compensation are never logged, returned, or persisted.
     const techMap = new Map<number, number | null>();
 
-    // Try list endpoints in priority order. Settings v2 technicians is the confirmed
-    // working path and returns hourlyRate directly on each record.
     const listEndpoints = [
       `/settings/v2/tenant/${this.tenant.tenantId}/technicians`,
       `/hrm/v2/tenant/${this.tenant.tenantId}/technicians`,
@@ -599,9 +923,11 @@ export class ServiceTitanAPI {
       try {
         let page = 1;
         let hasMore = true;
-        while (hasMore) {
+        while (hasMore && page <= 20) {
           const resp = await this.request<any>(
-            `${source}?pageSize=200&page=${page}`
+            `${source}?pageSize=200&page=${page}`,
+            {},
+            { operation: "technicians", idempotent: true },
           );
           const items: any[] = Array.isArray(resp)
             ? resp
@@ -609,38 +935,33 @@ export class ServiceTitanAPI {
           for (const rec of items) {
             const id: number | undefined =
               rec.id ?? rec.technicianId ?? rec.technician?.id ?? rec.employeeId;
-            // Skip inactive technicians — only price off active employees
             if (rec.active === false || rec.isActive === false) continue;
-            // hourlyRate is often embedded directly on the technician record
             const rate: number | null =
               rec.hourlyRate != null ? Number(rec.hourlyRate) : null;
             if (id != null) techMap.set(id, rate !== null && Number.isFinite(rate) && rate >= 0 ? rate : null);
           }
-          hasMore = resp?.hasMore ?? resp?.more ?? false;
+          hasMore = (resp?.hasMore ?? resp?.more ?? false) && items.length > 0;
           page++;
         }
       } catch {
         if (techMap.size > 0) {
           throw new Error("Could not retrieve the complete active technician list. Check the tenant connection.");
         }
-        // Try the next supported technician-list endpoint without logging API payloads.
       }
     }
 
     if (techMap.size === 0) {
       throw new Error(
-        "Could not retrieve technicians. Enable the Technicians read permission and check the tenant connection."
+        "Could not retrieve technicians. Enable the Technicians read permission and check the tenant connection.",
       );
     }
 
-    // If all records already have hourlyRate, use them directly (fast path).
     const allHaveRate = Array.from(techMap.values()).every((rate) => rate !== null);
     const rates: number[] = [];
 
     if (allHaveRate) {
       for (const rate of Array.from(techMap.values())) rates.push(rate!);
     } else {
-      // Fall back to per-technician payroll settings without retaining employee identities.
       const BATCH = 5;
       for (const rate of Array.from(techMap.values())) {
         if (rate !== null) rates.push(rate);
@@ -653,13 +974,15 @@ export class ServiceTitanAPI {
         const settled = await Promise.allSettled(
           batch.map(async (techId) => {
             const settings = await this.request<any>(
-              `/payroll/v2/tenant/${this.tenant.tenantId}/technicians/${techId}/payroll-settings`
+              `/payroll/v2/tenant/${this.tenant.tenantId}/technicians/${techId}/payroll-settings`,
+              {},
+              { operation: "technicians", idempotent: true },
             );
             if (settings.hourlyRate == null) throw new Error("Hourly rate unavailable");
             const rate = Number(settings.hourlyRate);
             if (!Number.isFinite(rate) || rate < 0) return null;
             return rate;
-          })
+          }),
         );
         if (settled.some((result) => result.status === "rejected" || result.value === null)) {
           throw new Error("Could not read all active technician pay rates. Check Payroll Settings read access.");
@@ -672,15 +995,14 @@ export class ServiceTitanAPI {
 
     if (rates.length === 0) {
       throw new Error(
-        "Could not retrieve technician pay rates. Enable the Payroll Settings read permission and confirm pay rates are configured."
+        "Could not retrieve technician pay rates. Enable the Payroll Settings read permission and confirm pay rates are configured.",
       );
     }
 
     const highestRate = Math.max(...rates);
-
     if (highestRate <= 0) {
       throw new Error(
-        "ServiceTitan returned no positive technician pay rate. Confirm pay rates are configured for the tenant."
+        "ServiceTitan returned no positive technician pay rate. Confirm pay rates are configured for the tenant.",
       );
     }
 
@@ -689,51 +1011,46 @@ export class ServiceTitanAPI {
 
   async uploadServiceImage(serviceId: number, imageBuffer: Buffer, filename: string, mimeType: string): Promise<any> {
     const token = await this.getAccessToken();
-    
+
     const formData = new FormData();
     const blob = new Blob([imageBuffer], { type: mimeType });
-    formData.append('file', blob, filename);
-    
-    // First upload image to the pricebook images endpoint
+    formData.append("file", blob, filename);
+
+    this.metrics?.recordRequest("uploadImage");
     const uploadResponse = await fetch(
       `${this.baseUrl}/pricebook/v2/tenant/${this.tenant.tenantId}/images`,
       {
-        method: 'POST',
+        method: "POST",
+        signal: AbortSignal.timeout(this.requestTimeoutMs),
         headers: {
           Authorization: `Bearer ${token}`,
           "ST-App-Key": this.tenant.appKey,
         },
         body: formData,
-      }
+      },
     );
 
     if (!uploadResponse.ok) {
       const error = await uploadResponse.text();
-      console.log(`[UploadImage] Upload failed: ${uploadResponse.status} - ${error}`);
       throw new Error(`Failed to upload image: ${uploadResponse.status} - ${error}`);
     }
 
     const uploadResult = await uploadResponse.json();
-    console.log(`[UploadImage] Image uploaded, result:`, JSON.stringify(uploadResult));
-    
-    // Then update the service with the image as an asset
     if (uploadResult && uploadResult.path) {
-      const updateResponse = await this.request<PricebookService>(
+      return this.request<PricebookService>(
         `/pricebook/v2/tenant/${this.tenant.tenantId}/services/${serviceId}`,
         {
           method: "PATCH",
-          body: JSON.stringify({ 
-            assets: [{ type: "Image", url: uploadResult.path }]
+          body: JSON.stringify({
+            assets: [{ type: "Image", url: uploadResult.path }],
           }),
-        }
+        },
+        { operation: "uploadImage", idempotent: true },
       );
-      console.log(`[UploadImage] Service updated with asset image path: ${uploadResult.path}`);
-      return updateResponse;
     }
-    
+
     return uploadResult;
   }
-
 }
 
 interface GLAccount {
@@ -756,7 +1073,7 @@ interface CreateServiceRequest {
   memberPrice?: number;
   hours?: number;
   categories?: number[];
-  account?: string; // Account name like "Sales", not a numeric ID
+  account?: string;
   allowDiscountCodes?: boolean;
   allowMembershipDiscounts?: boolean;
 }

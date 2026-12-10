@@ -1,35 +1,760 @@
-import { EventEmitter } from 'events';
+import { EventEmitter } from "events";
+import { randomUUID } from "node:crypto";
+import os from "node:os";
+import { pool } from "./db";
+import type { PushHistory } from "@shared/schema";
 
-export const MAX_CONCURRENT_PUSHES = 3;
+const DEFAULT_MAX_CONCURRENT_PUSHES = 3;
+const MIN_CONCURRENT_PUSHES = 1;
+const MAX_ALLOWED_CONCURRENT_PUSHES = 10;
+
+function parseBoundedInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, parsed));
+}
+
+export const MAX_CONCURRENT_PUSHES = parseBoundedInt(
+  process.env.PUSH_MAX_CONCURRENT_TENANTS,
+  DEFAULT_MAX_CONCURRENT_PUSHES,
+  MIN_CONCURRENT_PUSHES,
+  MAX_ALLOWED_CONCURRENT_PUSHES,
+);
+
+export const DEFAULT_LEASE_DURATION_MS = parseBoundedInt(
+  process.env.PUSH_WORKER_LEASE_MS,
+  120_000,
+  5_000,
+  600_000,
+);
+
+export const MAX_JOB_ATTEMPTS = 3;
+
+// Stable advisory lock key for atomic push job claiming across autoscale instances
+const PUSH_CLAIM_LOCK_KEY = 948271;
+
+export interface RetryOptions {
+  maxRetries?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  signal?: AbortSignal;
+  onRetry?: (info: {
+    attempt: number;
+    maxRetries: number;
+    delayMs: number;
+    reason: string;
+    isRateLimited: boolean;
+    statusCode: number | null;
+  }) => void;
+}
+
+export interface RetryClassification {
+  isTransient: boolean;
+  isRateLimited: boolean;
+  isGatewayError: boolean;
+  isSnapshotIsolation: boolean;
+  isNetworkError: boolean;
+  isAmbiguous: boolean;
+  statusCode: number | null;
+  retryAfterMs: number | null;
+  reason: string;
+}
+
+export function parseRetryAfterMs(headerValue: string | null | undefined, nowMs = Date.now()): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+
+  // Delta-seconds format: e.g. "5" or "1.5"
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.min(Math.round(secs * 1000), 60_000);
+    }
+    return null;
+  }
+
+  // HTTP-date format: e.g. "Wed, 21 Oct 2026 07:28:00 GMT"
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - nowMs;
+    return Math.max(0, Math.min(delta, 60_000));
+  }
+
+  return null;
+}
+
+export function classifyError(error: any): RetryClassification {
+  const msg = String(error?.message ?? "").toLowerCase();
+  const causeCode = String(error?.cause?.code ?? error?.code ?? "").toLowerCase();
+  const causeMsg = String(error?.cause?.message ?? "").toLowerCase();
+  const combined = `${msg} ${causeCode} ${causeMsg}`;
+
+  const parsedStatus =
+    typeof error?.status === "number"
+      ? error.status
+      : (() => {
+          const m = msg.match(/\((\d{3})\)/);
+          return m ? Number(m[1]) : null;
+        })();
+
+  const isRateLimited =
+    parsedStatus === 429 ||
+    msg.includes("429") ||
+    msg.includes("rate limit") ||
+    msg.includes("too many requests");
+
+  // 408 and 500/502/503/504/520-524: Cloudflare and ServiceTitan transient infra failures
+  const isGatewayError =
+    parsedStatus === 408 ||
+    parsedStatus === 500 ||
+    parsedStatus === 502 ||
+    parsedStatus === 503 ||
+    parsedStatus === 504 ||
+    (parsedStatus !== null && parsedStatus >= 520 && parsedStatus <= 524) ||
+    msg.includes("(408)") ||
+    msg.includes("(500)") ||
+    msg.includes("(502)") ||
+    msg.includes("(503)") ||
+    msg.includes("(504)") ||
+    /\(52[0-4]\)/.test(msg);
+
+  const isSnapshotIsolation =
+    msg.includes("snapshot isolation") ||
+    msg.includes("ddl statement");
+
+  const isNetworkError =
+    msg.includes("fetch failed") ||
+    msg.includes("timeout after") ||
+    msg.includes("network timeout") ||
+    msg.includes("other side closed") ||
+    msg.includes("socket hang up") ||
+    combined.includes("econnreset") ||
+    combined.includes("etimedout") ||
+    combined.includes("econnrefused") ||
+    combined.includes("epipe") ||
+    combined.includes("enotfound") ||
+    combined.includes("eai_again") ||
+    combined.includes("und_err_socket") ||
+    combined.includes("und_err_connect_timeout") ||
+    combined.includes("und_err_headers_timeout") ||
+    combined.includes("und_err_body_timeout") ||
+    error?.name === "AbortError" ||
+    error?.name === "TimeoutError";
+
+  const explicitlyNonRetryable = error?.retryable === false;
+  const isPermanentClientError =
+    parsedStatus !== null &&
+    parsedStatus >= 400 &&
+    parsedStatus < 500 &&
+    parsedStatus !== 408 &&
+    parsedStatus !== 429;
+
+  const isTransient =
+    !explicitlyNonRetryable &&
+    !isPermanentClientError &&
+    (isRateLimited || isGatewayError || isSnapshotIsolation || isNetworkError);
+
+  const isAmbiguous = Boolean(error?.ambiguous) || isNetworkError || parsedStatus === 504 || parsedStatus === 502 || parsedStatus === 408;
+
+  const retryAfterMs =
+    typeof error?.retryAfterMs === "number" && Number.isFinite(error.retryAfterMs) && error.retryAfterMs >= 0
+      ? Math.min(error.retryAfterMs, 60_000)
+      : null;
+
+  const reason = isRateLimited
+    ? "Rate limited (429)"
+    : isGatewayError
+    ? `Gateway error (${parsedStatus ?? "5xx"})`
+    : isNetworkError
+    ? `Network error (${causeCode || error?.name || "fetch failed"})`
+    : isSnapshotIsolation
+    ? "Snapshot isolation conflict"
+    : parsedStatus !== null
+    ? `HTTP ${parsedStatus}`
+    : "Non-retryable error";
+
+  return {
+    isTransient,
+    isRateLimited,
+    isGatewayError,
+    isSnapshotIsolation,
+    isNetworkError,
+    isAmbiguous,
+    statusCode: parsedStatus,
+    retryAfterMs,
+    reason,
+  };
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err: any = new Error("Operation cancelled during retry backoff");
+      err.name = "AbortError";
+      err.retryable = false;
+      reject(err);
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err: any = new Error("Operation cancelled during retry backoff");
+      err.name = "AbortError";
+      err.retryable = false;
+      reject(err);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export async function withRetry<T>(
+  fn: () => Promise<T>,
+  maxRetriesOrOptions: number | RetryOptions = 3,
+  baseDelayMsArg: number = 1000,
+): Promise<T> {
+  const opts: RetryOptions =
+    typeof maxRetriesOrOptions === "number"
+      ? { maxRetries: maxRetriesOrOptions, baseDelayMs: baseDelayMsArg }
+      : maxRetriesOrOptions;
+
+  const maxRetries = opts.maxRetries ?? 3;
+  const baseDelayMs = opts.baseDelayMs ?? 1000;
+  const maxDelayMs = opts.maxDelayMs ?? 30_000;
+  let lastError: Error | undefined;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (opts.signal?.aborted) {
+      const err: any = new Error("Operation cancelled");
+      err.name = "AbortError";
+      err.retryable = false;
+      throw err;
+    }
+    try {
+      return await fn();
+    } catch (error: any) {
+      lastError = error;
+      const classification = classifyError(error);
+
+      if (!classification.isTransient || attempt === maxRetries) {
+        throw error;
+      }
+
+      const delayBase = classification.isNetworkError
+        ? Math.max(baseDelayMs, 1500)
+        : classification.isGatewayError || classification.isSnapshotIsolation
+        ? Math.max(baseDelayMs, 1500)
+        : baseDelayMs;
+
+      const exponentialDelay = Math.min(delayBase * Math.pow(2, attempt), maxDelayMs);
+      const jitter = Math.floor(Math.random() * Math.min(300, Math.max(50, exponentialDelay * 0.25)));
+      const delayMs =
+        classification.retryAfterMs !== null
+          ? Math.min(classification.retryAfterMs + jitter, 60_000)
+          : Math.min(exponentialDelay + jitter, maxDelayMs);
+
+      opts.onRetry?.({
+        attempt: attempt + 1,
+        maxRetries,
+        delayMs,
+        reason: classification.reason,
+        isRateLimited: classification.isRateLimited,
+        statusCode: classification.statusCode,
+      });
+
+      console.log(
+        `[Retry] ${classification.reason}. Attempt ${attempt + 1}/${maxRetries}. Waiting ${delayMs}ms...`,
+      );
+      await sleepWithAbort(delayMs, opts.signal);
+    }
+  }
+
+  throw lastError;
+}
 
 interface QueuedPush {
   tenantId: number;
   historyId: number;
+  workspaceId?: number | null;
+}
+
+export interface ClaimedPushJob {
+  id: number;
+  workspaceId: number | null;
+  tenantId: number;
+  attemptCount: number;
+  workerId: string;
+  leaseExpiresAt: Date;
+}
+
+export interface LeaseRecoverySummary {
+  requeuedIds: number[];
+  failedAmbiguousIds: number[];
+}
+
+export interface DurableQueueStatus {
+  activeCount: number;
+  deploymentActiveCount: number;
+  queueLength: number;
+  maxConcurrent: number;
+  canStart: boolean;
+  active: Array<{ tenantId: number; historyId: number; workspaceId: number | null; workerId: string | null }>;
+  queued: Array<{ tenantId: number; historyId: number; workspaceId: number | null }>;
 }
 
 class PushQueue extends EventEmitter {
-  private activePushes: Map<number, number> = new Map(); // tenantId -> historyId
-
-  // Per-tenant lane: holds pushes queued because that tenant already has an active push.
-  // A tenant's next push starts automatically the moment the current one finishes.
+  readonly workerId: string;
+  private activePushes: Map<number, number> = new Map(); // local tenantId -> historyId
   private tenantQueues: Map<number, QueuedPush[]> = new Map();
-
-  // Global queue: holds pushes for tenants that have no active push but the
-  // system-wide concurrent-tenant cap (MAX_CONCURRENT_PUSHES) is reached.
   private globalQueue: QueuedPush[] = [];
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private draining = false;
+  private jobRunner: ((job: ClaimedPushJob) => Promise<void>) | null = null;
+
+  constructor() {
+    super();
+    this.workerId = `${os.hostname()}-${process.pid}-${randomUUID().slice(0, 8)}`;
+  }
+
+  setJobRunner(runner: (job: ClaimedPushJob) => Promise<void>): void {
+    this.jobRunner = runner;
+  }
+
+  startWorkerLoop(pollIntervalMs = 2000): void {
+    if (this.pollTimer) return;
+    this.pollTimer = setInterval(() => {
+      void this.triggerDrain();
+    }, pollIntervalMs);
+    if (typeof this.pollTimer.unref === "function") {
+      this.pollTimer.unref();
+    }
+    // Kick off an immediate recovery + drain on startup
+    void this.triggerDrain();
+  }
+
+  stopWorkerLoop(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  async triggerDrain(maxConcurrent = MAX_CONCURRENT_PUSHES): Promise<void> {
+    if (!this.jobRunner || this.draining) return;
+    this.draining = true;
+    try {
+      while (true) {
+        const claimed = await this.claimNextJob(this.workerId, { maxConcurrent });
+        if (!claimed) break;
+        const runner = this.jobRunner;
+        this.activePushes.set(claimed.tenantId, claimed.id);
+        void runner(claimed)
+          .catch((err) => {
+            console.error(`[PushQueue] Worker ${this.workerId} unhandled error on job ${claimed.id}:`, err);
+          })
+          .finally(() => {
+            this.activePushes.delete(claimed.tenantId);
+            void this.triggerDrain(maxConcurrent);
+          });
+      }
+    } catch (err) {
+      console.error("[PushQueue] Drain error:", err);
+    } finally {
+      this.draining = false;
+    }
+  }
+
+  /**
+   * Recover in_progress jobs whose worker lease has expired.
+   * Safety rule: never auto-replay jobs that already started external writes.
+   */
+  async recoverExpiredLeases(now: Date = new Date()): Promise<LeaseRecoverySummary> {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock($1)", [PUSH_CLAIM_LOCK_KEY]);
+      const summary = await this.recoverExpiredLeasesInTx(client, now);
+      await client.query("COMMIT");
+      return summary;
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  private async recoverExpiredLeasesInTx(
+    client: { query: (sql: string, params?: any[]) => Promise<any> },
+    now: Date,
+  ): Promise<LeaseRecoverySummary> {
+    const { rows: expired } = await client.query(
+      `SELECT id, attempt_count, external_writes_started, error_messages, error_count, ambiguous_count
+       FROM push_history
+       WHERE status = 'in_progress'
+         AND (
+           (lease_expires_at IS NOT NULL AND lease_expires_at < $1)
+           OR (lease_expires_at IS NULL AND started_at IS NOT NULL AND started_at < $1 - interval '10 minutes')
+         )
+       FOR UPDATE`,
+      [now],
+    );
+
+    const requeuedIds: number[] = [];
+    const failedAmbiguousIds: number[] = [];
+
+    for (const row of expired) {
+      const existingErrors: string[] = (() => {
+        try {
+          return row.error_messages ? JSON.parse(row.error_messages) : [];
+        } catch {
+          return [];
+        }
+      })();
+
+      if (row.external_writes_started) {
+        const msg =
+          "Worker lease expired after external writes started; automatic replay suppressed to prevent duplicate or ambiguous updates. Review partial history or reconcile.";
+        const nextErrors = [...existingErrors, msg];
+        await client.query(
+          `UPDATE push_history
+           SET status = 'failed',
+               completed_at = $2,
+               worker_id = NULL,
+               lease_expires_at = NULL,
+               error_count = GREATEST(COALESCE(error_count, 0), $3),
+               ambiguous_count = GREATEST(COALESCE(ambiguous_count, 0), 1),
+               error_messages = $4
+           WHERE id = $1`,
+          [row.id, now, nextErrors.length, JSON.stringify(nextErrors)],
+        );
+        failedAmbiguousIds.push(row.id);
+      } else if ((row.attempt_count ?? 0) < MAX_JOB_ATTEMPTS) {
+        await client.query(
+          `UPDATE push_history
+           SET status = 'pending',
+               worker_id = NULL,
+               lease_expires_at = NULL,
+               heartbeat_at = NULL
+           WHERE id = $1`,
+          [row.id],
+        );
+        requeuedIds.push(row.id);
+      } else {
+        const msg = `Push exceeded maximum worker recovery attempts (${MAX_JOB_ATTEMPTS}).`;
+        const nextErrors = [...existingErrors, msg];
+        await client.query(
+          `UPDATE push_history
+           SET status = 'failed',
+               completed_at = $2,
+               worker_id = NULL,
+               lease_expires_at = NULL,
+               error_count = GREATEST(COALESCE(error_count, 0), $3),
+               error_messages = $4
+           WHERE id = $1`,
+          [row.id, now, nextErrors.length, JSON.stringify(nextErrors)],
+        );
+        failedAmbiguousIds.push(row.id);
+      }
+    }
+
+    return { requeuedIds, failedAmbiguousIds };
+  }
+
+  /**
+   * Atomically claim the next eligible pending push job in PostgreSQL.
+   * Enforces:
+   * - Deployment-wide concurrency cap (maxConcurrent)
+   * - Per-tenant execution exclusivity (no two active jobs for the same tenant)
+   * - Fair scheduling across workspaces (least-active workspace, then least-recently-started workspace)
+   * - Durable cancellation check (skips jobs with cancel_requested_at set)
+   */
+  async claimNextJob(
+    workerId: string = this.workerId,
+    options?: { maxConcurrent?: number; leaseDurationMs?: number; now?: Date },
+  ): Promise<ClaimedPushJob | null> {
+    const maxConcurrent = options?.maxConcurrent ?? MAX_CONCURRENT_PUSHES;
+    const leaseDurationMs = options?.leaseDurationMs ?? DEFAULT_LEASE_DURATION_MS;
+    const now = options?.now ?? new Date();
+    const leaseExpiresAt = new Date(now.getTime() + leaseDurationMs);
+
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock($1)", [PUSH_CLAIM_LOCK_KEY]);
+
+      await this.recoverExpiredLeasesInTx(client, now);
+
+      // Cancel any pending jobs that already have a durable cancellation request
+      await client.query(
+        `UPDATE push_history
+         SET status = 'cancelled', completed_at = COALESCE(completed_at, $1)
+         WHERE status = 'pending' AND cancel_requested_at IS NOT NULL`,
+        [now],
+      );
+
+      const { rows: activeRows } = await client.query(
+        `SELECT COUNT(*)::int AS cnt
+         FROM push_history
+         WHERE status = 'in_progress'
+           AND (lease_expires_at IS NULL OR lease_expires_at > $1)`,
+        [now],
+      );
+
+      if ((activeRows[0]?.cnt ?? 0) >= maxConcurrent) {
+        await client.query("COMMIT");
+        return null;
+      }
+
+      // Fair workspace scheduling:
+      // 1. Prefer workspaces with fewer currently active jobs
+      // 2. Prefer workspaces whose most recent started_at is oldest (or never started)
+      // 3. FIFO within the same fairness tier
+      const { rows: candidates } = await client.query(
+        `WITH active_jobs AS (
+           SELECT tenant_id, workspace_id
+           FROM push_history
+           WHERE status = 'in_progress'
+             AND (lease_expires_at IS NULL OR lease_expires_at > $1)
+         ),
+         ws_active_counts AS (
+           SELECT workspace_id, COUNT(*)::int AS active_cnt
+           FROM active_jobs
+           GROUP BY workspace_id
+         ),
+         ws_last_started AS (
+           SELECT workspace_id, MAX(started_at) AS last_started_at
+           FROM push_history
+           WHERE started_at IS NOT NULL
+           GROUP BY workspace_id
+         )
+         SELECT ph.id, ph.workspace_id, ph.tenant_id
+         FROM push_history ph
+         LEFT JOIN ws_active_counts wac ON wac.workspace_id IS NOT DISTINCT FROM ph.workspace_id
+         LEFT JOIN ws_last_started wls ON wls.workspace_id IS NOT DISTINCT FROM ph.workspace_id
+         WHERE ph.status = 'pending'
+           AND ph.cancel_requested_at IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM active_jobs aj WHERE aj.tenant_id = ph.tenant_id
+           )
+         ORDER BY
+           COALESCE(wac.active_cnt, 0) ASC,
+           wls.last_started_at ASC NULLS FIRST,
+           ph.created_at ASC,
+           ph.id ASC
+         LIMIT 1
+         FOR UPDATE OF ph SKIP LOCKED`,
+        [now],
+      );
+
+      if (candidates.length === 0) {
+        await client.query("COMMIT");
+        return null;
+      }
+
+      const chosen = candidates[0];
+      const { rows: updated } = await client.query(
+        `UPDATE push_history
+         SET status = 'in_progress',
+             worker_id = $2,
+             started_at = COALESCE(started_at, $3),
+             heartbeat_at = $3,
+             lease_expires_at = $4,
+             attempt_count = COALESCE(attempt_count, 0) + 1
+         WHERE id = $1
+         RETURNING id, workspace_id, tenant_id, attempt_count, worker_id, lease_expires_at`,
+        [chosen.id, workerId, now, leaseExpiresAt],
+      );
+
+      await client.query("COMMIT");
+
+      const job = updated[0];
+      return {
+        id: job.id,
+        workspaceId: job.workspace_id,
+        tenantId: job.tenant_id,
+        attemptCount: job.attempt_count,
+        workerId: job.worker_id,
+        leaseExpiresAt: new Date(job.lease_expires_at),
+      };
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async renewLease(
+    historyId: number,
+    workerId: string = this.workerId,
+    leaseDurationMs: number = DEFAULT_LEASE_DURATION_MS,
+  ): Promise<boolean> {
+    const now = new Date();
+    const leaseExpiresAt = new Date(now.getTime() + leaseDurationMs);
+    const { rowCount } = await pool.query(
+      `UPDATE push_history
+       SET heartbeat_at = $3, lease_expires_at = $4
+       WHERE id = $1 AND status = 'in_progress' AND worker_id = $2`,
+      [historyId, workerId, now, leaseExpiresAt],
+    );
+    return (rowCount ?? 0) > 0;
+  }
+
+  async markExternalWritesStarted(historyId: number): Promise<void> {
+    await pool.query(
+      `UPDATE push_history SET external_writes_started = true WHERE id = $1`,
+      [historyId],
+    );
+  }
+
+  async requestCancelForTenant(tenantId: number, workspaceId?: number): Promise<number> {
+    const now = new Date();
+    const params: any[] = [tenantId, now];
+    let sql = `UPDATE push_history
+               SET cancel_requested_at = COALESCE(cancel_requested_at, $2)
+               WHERE tenant_id = $1 AND status = 'in_progress'`;
+    if (workspaceId !== undefined) {
+      params.push(workspaceId);
+      sql += ` AND workspace_id = $3`;
+    }
+    const { rowCount } = await pool.query(sql, params);
+    return rowCount ?? 0;
+  }
+
+  async cancelQueuedJob(historyId: number, workspaceId?: number): Promise<boolean> {
+    const now = new Date();
+    const params: any[] = [historyId, now];
+    let sql = `UPDATE push_history
+               SET status = 'cancelled',
+                   cancel_requested_at = COALESCE(cancel_requested_at, $2),
+                   completed_at = COALESCE(completed_at, $2)
+               WHERE id = $1 AND status = 'pending'`;
+    if (workspaceId !== undefined) {
+      params.push(workspaceId);
+      sql += ` AND workspace_id = $3`;
+    }
+    const { rowCount } = await pool.query(sql, params);
+    this.removeFromQueue(historyId);
+    return (rowCount ?? 0) > 0;
+  }
+
+  async isCancellationRequestedInDb(historyId: number): Promise<boolean> {
+    const { rows } = await pool.query(
+      `SELECT cancel_requested_at, status FROM push_history WHERE id = $1`,
+      [historyId],
+    );
+    if (!rows[0]) return false;
+    return rows[0].cancel_requested_at !== null || rows[0].status === "cancelled";
+  }
+
+  async getDurableQueueStatus(workspaceId?: number): Promise<DurableQueueStatus> {
+    const now = new Date();
+    const { rows: allActive } = await pool.query(
+      `SELECT id, tenant_id, workspace_id, worker_id
+       FROM push_history
+       WHERE status = 'in_progress'
+         AND (lease_expires_at IS NULL OR lease_expires_at > $1)
+       ORDER BY started_at ASC, id ASC`,
+      [now],
+    );
+    const { rows: allQueued } = await pool.query(
+      `SELECT id, tenant_id, workspace_id
+       FROM push_history
+       WHERE status = 'pending' AND cancel_requested_at IS NULL
+       ORDER BY created_at ASC, id ASC`,
+    );
+
+    const active = (workspaceId !== undefined
+      ? allActive.filter((r: any) => r.workspace_id === workspaceId)
+      : allActive
+    ).map((r: any) => ({
+      tenantId: r.tenant_id,
+      historyId: r.id,
+      workspaceId: r.workspace_id,
+      workerId: r.worker_id,
+    }));
+
+    const queued = (workspaceId !== undefined
+      ? allQueued.filter((r: any) => r.workspace_id === workspaceId)
+      : allQueued
+    ).map((r: any) => ({
+      tenantId: r.tenant_id,
+      historyId: r.id,
+      workspaceId: r.workspace_id,
+    }));
+
+    return {
+      activeCount: active.length,
+      deploymentActiveCount: allActive.length,
+      queueLength: queued.length,
+      maxConcurrent: MAX_CONCURRENT_PUSHES,
+      canStart: allActive.length < MAX_CONCURRENT_PUSHES,
+      active,
+      queued,
+    };
+  }
+
+  async getDurableQueuePosition(historyId: number): Promise<{ position: number; laneLength: number; lane: "tenant" | "global" | "none" }> {
+    const { rows: targetRows } = await pool.query(
+      `SELECT id, tenant_id, status FROM push_history WHERE id = $1`,
+      [historyId],
+    );
+    const target = targetRows[0];
+    if (!target || target.status !== "pending") {
+      return { position: -1, laneLength: -1, lane: "none" };
+    }
+
+    const now = new Date();
+    const { rows: activeForTenant } = await pool.query(
+      `SELECT 1 FROM push_history
+       WHERE tenant_id = $1 AND status = 'in_progress'
+         AND (lease_expires_at IS NULL OR lease_expires_at > $2)
+       LIMIT 1`,
+      [target.tenant_id, now],
+    );
+
+    if (activeForTenant.length > 0) {
+      const { rows: tenantPending } = await pool.query(
+        `SELECT id FROM push_history
+         WHERE tenant_id = $1 AND status = 'pending' AND cancel_requested_at IS NULL
+         ORDER BY created_at ASC, id ASC`,
+        [target.tenant_id],
+      );
+      const idx = tenantPending.findIndex((r: any) => r.id === historyId);
+      return idx === -1
+        ? { position: -1, laneLength: -1, lane: "none" }
+        : { position: idx + 1, laneLength: tenantPending.length, lane: "tenant" };
+    }
+
+    const { rows: globalPending } = await pool.query(
+      `SELECT id FROM push_history
+       WHERE status = 'pending' AND cancel_requested_at IS NULL
+       ORDER BY created_at ASC, id ASC`,
+    );
+    const idx = globalPending.findIndex((r: any) => r.id === historyId);
+    return idx === -1
+      ? { position: -1, laneLength: -1, lane: "none" }
+      : { position: idx + 1, laneLength: globalPending.length, lane: "global" };
+  }
+
+  // ── Backward-compatible local state helpers ──
 
   getActiveCount(): number {
     return this.activePushes.size;
   }
 
-  /** Total items waiting across all tenant lanes and the global queue. */
   getQueueLength(): number {
     let total = this.globalQueue.length;
     for (const lane of this.tenantQueues.values()) total += lane.length;
     return total;
   }
 
-  /** Number of pushes queued in a specific tenant's lane (not counting the one running). */
   getTenantQueueLength(tenantId: number): number {
     return this.tenantQueues.get(tenantId)?.length ?? 0;
   }
@@ -47,121 +772,94 @@ class PushQueue extends EventEmitter {
   }
 
   startPush(tenantId: number, historyId: number): boolean {
-    if (this.activePushes.size >= MAX_CONCURRENT_PUSHES) {
+    if (this.activePushes.size >= MAX_CONCURRENT_PUSHES || this.activePushes.has(tenantId)) {
       return false;
     }
     this.activePushes.set(tenantId, historyId);
-    console.log(`[PushQueue] Started push for tenant ${tenantId} (history ${historyId}). Active: ${this.activePushes.size}/${MAX_CONCURRENT_PUSHES}`);
+    console.log(
+      `[PushQueue] Started push for tenant ${tenantId} (history ${historyId}). Local active: ${this.activePushes.size}/${MAX_CONCURRENT_PUSHES}`,
+    );
     return true;
   }
 
   completePush(tenantId: number): void {
     this.activePushes.delete(tenantId);
-    console.log(`[PushQueue] Completed push for tenant ${tenantId}. Active: ${this.activePushes.size}/${MAX_CONCURRENT_PUSHES}`);
+    console.log(
+      `[PushQueue] Completed push for tenant ${tenantId}. Local active: ${this.activePushes.size}/${MAX_CONCURRENT_PUSHES}`,
+    );
     this.processQueue(tenantId);
   }
 
-  /**
-   * Queue a push. Routes to the correct lane:
-   * - If the tenant is already active → add to that tenant's per-tenant lane.
-   * - If the global cap is reached but the tenant is free → add to the global queue.
-   *
-   * Returns the 1-based position within the chosen lane and which lane was used.
-   */
-  addToQueue(tenantId: number, historyId: number): { position: number; lane: 'tenant' | 'global' } {
+  addToQueue(tenantId: number, historyId: number): { position: number; lane: "tenant" | "global" } {
     if (this.activePushes.has(tenantId)) {
-      // Tenant is busy — queue in its own lane
       if (!this.tenantQueues.has(tenantId)) {
         this.tenantQueues.set(tenantId, []);
       }
       const lane = this.tenantQueues.get(tenantId)!;
       lane.push({ tenantId, historyId });
-      const position = lane.length;
-      console.log(`[PushQueue] Queued tenant ${tenantId} (history ${historyId}) in tenant lane at position ${position}`);
-      return { position, lane: 'tenant' };
+      return { position: lane.length, lane: "tenant" };
     } else {
-      // Global cap reached — add to global queue
       this.globalQueue.push({ tenantId, historyId });
-      const position = this.globalQueue.length;
-      console.log(`[PushQueue] Queued tenant ${tenantId} (history ${historyId}) in global queue at position ${position}`);
-      return { position, lane: 'global' };
+      return { position: this.globalQueue.length, lane: "global" };
     }
   }
 
   removeFromQueue(historyId: number): boolean {
-    // Check global queue first
-    const gi = this.globalQueue.findIndex(q => q.historyId === historyId);
+    const gi = this.globalQueue.findIndex((q) => q.historyId === historyId);
     if (gi !== -1) {
       this.globalQueue.splice(gi, 1);
-      console.log(`[PushQueue] Removed history ${historyId} from global queue`);
       return true;
     }
-    // Check all per-tenant lanes
     for (const [tenantId, lane] of this.tenantQueues.entries()) {
-      const ti = lane.findIndex(q => q.historyId === historyId);
+      const ti = lane.findIndex((q) => q.historyId === historyId);
       if (ti !== -1) {
         lane.splice(ti, 1);
         if (lane.length === 0) this.tenantQueues.delete(tenantId);
-        console.log(`[PushQueue] Removed history ${historyId} from tenant ${tenantId} lane`);
         return true;
       }
     }
     return false;
   }
 
-  /** Returns 1-based queue position (within the tenant's own lane, or within the global queue). */
   getQueuePosition(historyId: number): number {
-    // Check per-tenant lanes first
     for (const lane of this.tenantQueues.values()) {
-      const idx = lane.findIndex(q => q.historyId === historyId);
+      const idx = lane.findIndex((q) => q.historyId === historyId);
       if (idx !== -1) return idx + 1;
     }
-    // Check global queue
-    const gi = this.globalQueue.findIndex(q => q.historyId === historyId);
+    const gi = this.globalQueue.findIndex((q) => q.historyId === historyId);
     return gi === -1 ? -1 : gi + 1;
   }
 
-  /**
-   * Returns position and the size of the lane this historyId belongs to.
-   * laneLength is the tenant-lane length when in a tenant lane, or the global
-   * queue length when in the global queue.  Both are -1 when not found.
-   */
   getQueuePositionDetails(historyId: number): { position: number; laneLength: number } {
     for (const lane of this.tenantQueues.values()) {
-      const idx = lane.findIndex(q => q.historyId === historyId);
+      const idx = lane.findIndex((q) => q.historyId === historyId);
       if (idx !== -1) return { position: idx + 1, laneLength: lane.length };
     }
-    const gi = this.globalQueue.findIndex(q => q.historyId === historyId);
+    const gi = this.globalQueue.findIndex((q) => q.historyId === historyId);
     if (gi !== -1) return { position: gi + 1, laneLength: this.globalQueue.length };
     return { position: -1, laneLength: -1 };
   }
 
   private processQueue(completedTenantId: number): void {
-    // Priority 1: promote the next item from the tenant that just finished.
-    // This keeps the tenant's own backlog moving without competing for the global cap.
     const tenantLane = this.tenantQueues.get(completedTenantId);
     if (tenantLane && tenantLane.length > 0 && this.activePushes.size < MAX_CONCURRENT_PUSHES) {
       const next = tenantLane.shift()!;
       if (tenantLane.length === 0) this.tenantQueues.delete(completedTenantId);
-      console.log(`[PushQueue] Promoting tenant lane: history ${next.historyId} for tenant ${next.tenantId}`);
-      this.emit('ready', next);
+      this.emit("ready", next);
     }
 
-    // Priority 2: promote waiting items from the global queue for different tenants.
     while (this.globalQueue.length > 0 && this.activePushes.size < MAX_CONCURRENT_PUSHES) {
       const next = this.globalQueue.shift()!;
-      // Safety: if this tenant somehow became active in the meantime, re-route to its lane
       if (this.activePushes.has(next.tenantId)) {
         if (!this.tenantQueues.has(next.tenantId)) this.tenantQueues.set(next.tenantId, []);
         this.tenantQueues.get(next.tenantId)!.unshift(next);
         continue;
       }
-      console.log(`[PushQueue] Promoting global queue: history ${next.historyId} for tenant ${next.tenantId}`);
-      this.emit('ready', next);
+      this.emit("ready", next);
     }
   }
 
-  getStatus(): { active: Array<{tenantId: number; historyId: number}>; queued: QueuedPush[] } {
+  getStatus(): { active: Array<{ tenantId: number; historyId: number }>; queued: QueuedPush[] } {
     const allQueued: QueuedPush[] = [...this.globalQueue];
     for (const lane of this.tenantQueues.values()) allQueued.push(...lane);
     return {
@@ -172,64 +870,4 @@ class PushQueue extends EventEmitter {
 }
 
 export const pushQueue = new PushQueue();
-
-export async function withRetry<T>(
-  fn: () => Promise<T>,
-  maxRetries: number = 3,
-  baseDelayMs: number = 1000
-): Promise<T> {
-  let lastError: Error | undefined;
-  
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (error: any) {
-      lastError = error;
-      
-      const msg = (error.message ?? '').toLowerCase();
-
-      const isRateLimited =
-        error.status === 429 ||
-        msg.includes('429') ||
-        msg.includes('rate limit') ||
-        msg.includes('too many requests');
-
-      // 500 included: Cloudflare returns 500 for its own infra failures (not just app errors)
-      const isGatewayError =
-        error.status === 500 || error.status === 502 || error.status === 503 || error.status === 504 ||
-        msg.includes('(500)') || msg.includes('(502)') || msg.includes('(503)') || msg.includes('(504)');
-
-      const isSnapshotIsolation =
-        msg.includes('snapshot isolation') ||
-        msg.includes('ddl statement');
-
-      // Timeouts: fetch aborted after 30s, connection reset, or ECONNRESET
-      const isTimeout =
-        msg.includes('timeout after 30s') ||
-        msg.includes('network timeout') ||
-        msg.includes('econnreset') ||
-        error.name === 'AbortError';
-
-      const isTransient = isRateLimited || isGatewayError || isSnapshotIsolation || isTimeout;
-
-      if (!isTransient || attempt === maxRetries) {
-        throw error;
-      }
-
-      const delayBase = isTimeout ? 5000 : isGatewayError || isSnapshotIsolation ? 2000 : baseDelayMs;
-      const delay = delayBase * Math.pow(2, attempt);
-      const statusCode = error.status ?? (msg.match(/\((\d{3})\)/)?.[1] ?? null);
-      const reason = isRateLimited
-        ? 'Rate limited (429)'
-        : isGatewayError
-        ? `Gateway error (${statusCode ?? '5xx'})`
-        : isTimeout
-        ? 'Request timeout'
-        : 'Snapshot isolation conflict';
-      console.log(`[Retry] ${reason}. Attempt ${attempt + 1}/${maxRetries}. Waiting ${delay}ms...`);
-      await new Promise(resolve => setTimeout(resolve, delay));
-    }
-  }
-  
-  throw lastError;
-}
+export type { PushHistory };

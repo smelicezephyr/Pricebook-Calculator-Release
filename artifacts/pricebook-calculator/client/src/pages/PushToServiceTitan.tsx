@@ -13,7 +13,7 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { Loader2, CheckCircle2, XCircle, Upload, Building2, ChevronRight, ChevronDown, ArrowLeft, RefreshCw, Percent, Clock, DollarSign, ArrowUp, Plus, ImagePlus, Search, Check, ChevronsUpDown, Wrench, MapPin, Edit, Trash2, ListOrdered, Info, Moon } from "lucide-react";
+import { Loader2, CheckCircle2, XCircle, Upload, Building2, ChevronRight, ChevronDown, ArrowLeft, RefreshCw, Percent, Clock, DollarSign, ArrowUp, Plus, ImagePlus, Search, Check, ChevronsUpDown, Wrench, MapPin, Edit, Trash2, ListOrdered, Info, Moon, Target } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
@@ -234,7 +234,9 @@ export default function PushToServiceTitan() {
   const [isPushing, setIsPushing] = useState(false);
 
   // Local pricing settings (initialized from global settings)
+  const [systemCalcMode, setSystemCalcMode] = useState<"me" | "gm">("me");
   const [targetMePercent, setTargetMePercent] = useState<string>("23.00");
+  const [targetGmPercent, setTargetGmPercent] = useState<string>("52.0");
   const [salesTaxPercent, setSalesTaxPercent] = useState<string>("6.35");
   const [laborMode, setLaborMode] = useState<"hours" | "percent">("percent");
   const [laborHourlyRate, setLaborHourlyRate] = useState<string>("125.00");
@@ -256,7 +258,9 @@ export default function PushToServiceTitan() {
 
   // Update Repairs Tab State
   const [selectedRepairCategories, setSelectedRepairCategories] = useState<Set<number>>(new Set());
+  const [repairUpdateCalcMode, setRepairUpdateCalcMode] = useState<"markup" | "gm">("markup");
   const [repairUpdateMaterialMarkup, setRepairUpdateMaterialMarkup] = useState<string>("200");
+  const [repairUpdateTargetGm, setRepairUpdateTargetGm] = useState<string>("72.0");
   const [repairUpdateSalesTaxPercent, setRepairUpdateSalesTaxPercent] = useState<string>(settings?.salesTaxPercent || "6.35");
   const [repairUpdateLaborMode, setRepairUpdateLaborMode] = useState<"hours" | "percent">("hours");
   const [repairUpdateLaborHourlyRate, setRepairUpdateLaborHourlyRate] = useState<string>("125.00");
@@ -277,6 +281,10 @@ export default function PushToServiceTitan() {
   useEffect(() => {
     if (settings) {
       setTargetMePercent(settings.targetMePercent);
+      const baseGm = parseFloat(settings.grossMarginMinPercent || "52") || 52;
+      setTargetGmPercent(baseGm.toFixed(1));
+      setRepairUpdateTargetGm((baseGm + 20).toFixed(1));
+      setNewRepairTargetGm((baseGm + 20).toFixed(1));
       setSalesTaxPercent(settings.salesTaxPercent);
       setLaborMode(settings.laborMode as "hours" | "percent");
       setLaborHourlyRate(computeRecommendedLaborRate(settings).toFixed(2));
@@ -350,7 +358,9 @@ export default function PushToServiceTitan() {
   const [repairGlAccount, setRepairGlAccount] = useState<string>("Revenue");
   const [repairCategoryId, setRepairCategoryId] = useState<number | null>(null);
   const [repairMaterialsCost, setRepairMaterialsCost] = useState("");
+  const [newRepairCalcMode, setNewRepairCalcMode] = useState<"markup" | "gm">("markup");
   const [repairMaterialMarkup, setRepairMaterialMarkup] = useState("200");
+  const [newRepairTargetGm, setNewRepairTargetGm] = useState("72.0");
   const [repairSalesTaxPercent, setRepairSalesTaxPercent] = useState(settings?.salesTaxPercent || "6.35");
   const [repairCommissionPercent, setRepairCommissionPercent] = useState("10.00");
   const [repairFinancingFeePercent, setRepairFinancingFeePercent] = useState("4");
@@ -362,53 +372,77 @@ export default function PushToServiceTitan() {
   const [isCreatingRepair, setIsCreatingRepair] = useState(false);
   const [repairCategorySelectOpen, setRepairCategorySelectOpen] = useState(false);
 
-  // Calculate price and metrics for new task
+  // Calculate price and metrics for new task (supports M&E and GM modes)
   const newTaskCalculations = useMemo(() => {
     const matVal = parseFloat(newTaskMaterialsCost) || 0;
     const equipVal = parseFloat(newTaskEquipmentCost) || 0;
-    const salesTaxRate = parseFloat(salesTaxPercent) / 100;
+    const salesTaxRate = (parseFloat(salesTaxPercent) || 0) / 100;
     const tax = (matVal + equipVal) * salesTaxRate;
     const totalMe = matVal + equipVal + tax;
-    const targetMeRate = parseFloat(targetMePercent) / 100;
-    const rawPrice = targetMeRate > 0 ? totalMe / targetMeRate : 0;
-    const price = roundUp ? Math.ceil(rawPrice) : rawPrice;
-    
-    // Calculate direct labor
+    const burdenRate = (parseFloat(laborBurdenPercent) || 0) / 100;
+    const commBurdenRate = (parseFloat(commissionBurdenPercent) || 0) / 100;
+    const commissionRate = (parseFloat(commissionPercent) || 0) / 100;
+    const financingRate = (parseFloat(financingFeePercent) || 0) / 100;
+
+    let rawPrice = 0;
     let directLabor = 0;
-    if (laborMode === "hours") {
-      const hours = parseFloat(laborHours) || 0;
-      const rate = parseFloat(laborHourlyRate) || 0;
-      directLabor = hours * rate;
+    let laborWithBurden = 0;
+
+    if (systemCalcMode === "gm") {
+      // System GM calculator formula — matches AutoMECalculator.tsx
+      const g = (parseFloat(targetGmPercent) || 0) / 100;
+      const c = commissionRate * (1 + commBurdenRate);
+      const f = financingRate;
+      if (laborMode === "hours") {
+        const hours = parseFloat(laborHours) || 0;
+        const rate = parseFloat(laborHourlyRate) || 0;
+        directLabor = hours * rate;
+        laborWithBurden = directLabor * (1 + burdenRate);
+        const denom = 1 - g - c - f;
+        rawPrice = denom > 0 ? (totalMe + laborWithBurden) / denom : 0;
+      } else {
+        const lp = ((parseFloat(laborPercent) || 0) / 100) * (1 + burdenRate);
+        const denom = 1 - g - c - f - lp;
+        rawPrice = denom > 0 ? totalMe / denom : 0;
+        directLabor = rawPrice * ((parseFloat(laborPercent) || 0) / 100);
+        laborWithBurden = rawPrice * lp;
+      }
     } else {
-      const laborRate = parseFloat(laborPercent) / 100;
-      directLabor = price * laborRate;
+      const targetMeRate = (parseFloat(targetMePercent) || 0) / 100;
+      rawPrice = targetMeRate > 0 ? totalMe / targetMeRate : 0;
     }
-    
-    // Calculate burden rate (applies to both labor and commission)
-    const burdenRate = parseFloat(laborBurdenPercent) / 100;
-    
-    // Calculate labor with burden
-    const laborWithBurden = directLabor * (1 + burdenRate);
-    
+
+    const price = roundUp ? Math.ceil(rawPrice) : rawPrice;
+
+    if (systemCalcMode !== "gm") {
+      if (laborMode === "hours") {
+        const hours = parseFloat(laborHours) || 0;
+        const rate = parseFloat(laborHourlyRate) || 0;
+        directLabor = hours * rate;
+      } else {
+        const laborRate = (parseFloat(laborPercent) || 0) / 100;
+        directLabor = price * laborRate;
+      }
+      laborWithBurden = directLabor * (1 + burdenRate);
+    }
+
     // Calculate commission with burden
-    const commissionRate = parseFloat(commissionPercent) / 100;
     const commission = price * commissionRate;
-    const commissionWithBurden = commission * (1 + burdenRate);
-    
+    const commissionWithBurden = commission * (1 + (systemCalcMode === "gm" ? commBurdenRate : burdenRate));
+
     // Calculate financing
-    const financingRate = parseFloat(financingFeePercent) / 100;
     const financing = price * financingRate;
-    
+
     // Calculate total COGS
     const totalCogs = totalMe + laborWithBurden + commissionWithBurden + financing;
-    
+
     // Calculate gross margin
     const grossMarginAmount = price - totalCogs;
     const grossMarginPercent = price > 0 ? (grossMarginAmount / price) * 100 : 0;
-    
+
     // Actual M&E percent achieved
     const actualMePercent = price > 0 ? (totalMe / price) * 100 : 0;
-    
+
     return {
       price,
       totalMe,
@@ -423,14 +457,14 @@ export default function PushToServiceTitan() {
       actualMePercent,
     };
   }, [
-    newTaskMaterialsCost, newTaskEquipmentCost, salesTaxPercent, targetMePercent, roundUp,
+    systemCalcMode, newTaskMaterialsCost, newTaskEquipmentCost, salesTaxPercent, targetMePercent, targetGmPercent, roundUp,
     laborMode, laborHours, laborHourlyRate, laborPercent, laborBurdenPercent,
     commissionPercent, commissionBurdenPercent, financingFeePercent
   ]);
   
   const newTaskCalculatedPrice = newTaskCalculations.price;
 
-  // Calculate price for repair task (matching RepairCalculator logic)
+  // Calculate price for repair task (supports Markup and GM modes)
   const repairCalculations = useMemo(() => {
     const partsTotal = parseFloat(repairMaterialsCost) || 0;
     const markupRate = (parseFloat(repairMaterialMarkup) || 200) / 100;
@@ -440,44 +474,59 @@ export default function PushToServiceTitan() {
     const taxRate = (parseFloat(repairSalesTaxPercent) || 0) / 100;
     const commissionRate = (parseFloat(repairCommissionPercent) || 0) / 100;
     const financingRate = (parseFloat(repairFinancingFeePercent) || 0) / 100;
+    const highestTechRateVal = parseFloat(repairHighestTechRate) || 0;
 
     const salesTax = partsTotal * taxRate;
     const subtotal1 = partsTotal + salesTax;
 
-    const markupAmount = subtotal1 * markupRate;
-    const subtotal2 = subtotal1 + markupAmount;
+    let markupAmount = 0;
+    let subtotal2 = subtotal1;
+    let directLaborCost = 0;
+    let laborBurden = 0;
+    let burdenedLaborCost = 0;
+    let subtotal3 = subtotal1;
+    let directCommission = 0;
+    let commissionBurden = 0;
+    let burdenedCommission = 0;
+    let subtotal4 = 0;
+    let financingFee = 0;
+    let totalBeforeRounding = 0;
 
-    let directLaborCost: number;
-    let laborBurden: number;
-    let burdenedLaborCost: number;
-    let subtotal3: number;
-    let directCommission: number;
-    let commissionBurden: number;
-    let burdenedCommission: number;
-    let subtotal4: number;
-    let financingFee: number;
-    let totalBeforeRounding: number;
+    if (newRepairCalcMode === "gm") {
+      // Repair GM calculator formula — matches RepairGMCalculator.tsx
+      const g = (parseFloat(newRepairTargetGm) || 0) / 100;
+      const c = commissionRate * (1 + burdenRate);
+      const denomGM = 1 - g - c;
+      const actualTechRate = highestTechRateVal > 0 ? highestTechRateVal : laborRateVal;
 
-    if (repairLaborMode === "percent") {
-      directLaborCost = 0;
-      laborBurden = 0;
-      burdenedLaborCost = 0;
-      subtotal3 = subtotal2;
+      if (repairLaborMode === "percent") {
+        totalBeforeRounding = denomGM > 0 ? subtotal1 / denomGM : 0;
+      } else {
+        directLaborCost = laborRateVal * laborHoursVal;
+        laborBurden = directLaborCost * burdenRate;
+        burdenedLaborCost = directLaborCost + laborBurden;
+        const techLaborBurdened = laborHoursVal * actualTechRate * (1 + burdenRate);
+        totalBeforeRounding = denomGM > 0 ? (subtotal1 + techLaborBurdened) / denomGM : 0;
+      }
 
-      const denominator = 1 - commissionRate * (1 + burdenRate) - financingRate;
-      const totalPriceCalc = denominator > 0 ? subtotal3 / denominator : subtotal3;
-
-      directCommission = totalPriceCalc * commissionRate;
+      directCommission = totalBeforeRounding * commissionRate;
       commissionBurden = directCommission * burdenRate;
       burdenedCommission = directCommission + commissionBurden;
-      financingFee = totalPriceCalc * financingRate;
+      financingFee = totalBeforeRounding * financingRate;
+      subtotal3 = subtotal1 + burdenedLaborCost;
       subtotal4 = subtotal3 + burdenedCommission;
-      totalBeforeRounding = subtotal4 + financingFee;
     } else {
-      directLaborCost = laborRateVal * laborHoursVal;
-      laborBurden = directLaborCost * burdenRate;
-      burdenedLaborCost = directLaborCost + laborBurden;
-      subtotal3 = subtotal2 + burdenedLaborCost;
+      markupAmount = subtotal1 * markupRate;
+      subtotal2 = subtotal1 + markupAmount;
+
+      if (repairLaborMode === "percent") {
+        subtotal3 = subtotal2;
+      } else {
+        directLaborCost = laborRateVal * laborHoursVal;
+        laborBurden = directLaborCost * burdenRate;
+        burdenedLaborCost = directLaborCost + laborBurden;
+        subtotal3 = subtotal2 + burdenedLaborCost;
+      }
 
       const denominator = 1 - commissionRate * (1 + burdenRate) - financingRate;
       const totalPriceCalc = denominator > 0 ? subtotal3 / denominator : subtotal3;
@@ -492,12 +541,12 @@ export default function PushToServiceTitan() {
 
     const totalPrice = roundUp ? Math.ceil(totalBeforeRounding) : totalBeforeRounding;
 
-    const highestTechRateVal = parseFloat(repairHighestTechRate) || 0;
+    const actualTechRateForGM = highestTechRateVal > 0 ? highestTechRateVal : laborRateVal;
     const techLaborCost = repairLaborMode === "percent"
       ? 0
-      : highestTechRateVal * laborHoursVal;
+      : (newRepairCalcMode === "gm" ? actualTechRateForGM : highestTechRateVal) * laborHoursVal;
     const burdenedTechLabor = techLaborCost * (1 + burdenRate);
-    const cogs = partsTotal + burdenedTechLabor + burdenedCommission;
+    const cogs = (newRepairCalcMode === "gm" ? subtotal1 : partsTotal) + burdenedTechLabor + burdenedCommission;
     const grossMargin = totalPrice - cogs;
     const grossMarginPercent = totalPrice > 0 ? (grossMargin / totalPrice) * 100 : 0;
 
@@ -523,7 +572,7 @@ export default function PushToServiceTitan() {
       grossMarginPercent,
       laborHours: laborHoursVal,
     };
-  }, [repairMaterialsCost, repairMaterialMarkup, repairLaborRate, repairLaborHours, repairSalesTaxPercent, repairCommissionPercent, repairFinancingFeePercent, repairHighestTechRate, roundUp, repairLaborMode]);
+  }, [newRepairCalcMode, newRepairTargetGm, repairMaterialsCost, repairMaterialMarkup, repairLaborRate, repairLaborHours, repairSalesTaxPercent, repairCommissionPercent, repairFinancingFeePercent, repairHighestTechRate, roundUp, repairLaborMode]);
 
   const repairCalculatedPrice = repairCalculations.price;
 
@@ -1110,7 +1159,10 @@ export default function PushToServiceTitan() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           categoryIds: Array.from(selectedRepairCategories),
+          calculationMode: repairUpdateCalcMode,
           materialMarkupPercent: parseFloat(repairUpdateMaterialMarkup),
+          targetGmPercent: repairUpdateCalcMode === "gm" ? parseFloat(repairUpdateTargetGm) : undefined,
+          highestTechRate: parseFloat(repairHighestTechRate) > 0 ? parseFloat(repairHighestTechRate) : undefined,
           salesTaxPercent: parseFloat(repairUpdateSalesTaxPercent),
           laborMode: repairUpdateLaborMode,
           laborHourlyRate: parseFloat(repairUpdateLaborHourlyRate),
@@ -1183,7 +1235,9 @@ export default function PushToServiceTitan() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           categoryIds: Array.from(selectedCategories),
+          calculationMode: systemCalcMode,
           targetMePercent: parseFloat(targetMePercent),
+          targetGmPercent: systemCalcMode === "gm" ? parseFloat(targetGmPercent) : undefined,
           salesTaxPercent: parseFloat(salesTaxPercent),
           laborMode,
           laborHourlyRate: parseFloat(laborHourlyRate),
@@ -1531,7 +1585,7 @@ export default function PushToServiceTitan() {
                     <div>
                       <CardTitle className="text-lg">2. Select Categories</CardTitle>
                       <CardDescription>
-                        Choose which pricebook categories to apply the M&E calculation
+                        Choose which pricebook categories to apply the {systemCalcMode === "gm" ? "GM" : "M&E"} calculation
                       </CardDescription>
                     </div>
                     <div className="flex gap-2">
@@ -1637,60 +1691,125 @@ export default function PushToServiceTitan() {
               {/* Section 3: Pricing Settings */}
               <Card>
                 <CardHeader>
-                  <CardTitle className="text-lg">3. Pricing Settings</CardTitle>
-                  <CardDescription>
-                    Configure the pricing calculations for this push (defaults from your global settings)
-                  </CardDescription>
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                    <div>
+                      <CardTitle className="text-lg">3. Pricing Settings</CardTitle>
+                      <CardDescription>
+                        Configure the pricing calculations for this push (defaults from your global settings)
+                      </CardDescription>
+                    </div>
+                    <div
+                      className="inline-flex items-center rounded-lg border border-border bg-muted p-1 self-start"
+                      role="group"
+                      aria-label="System calculation mode"
+                      data-testid="toggle-system-calc-mode"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setSystemCalcMode("me")}
+                        data-testid="button-system-calc-me"
+                        className={cn(
+                          "px-3 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5",
+                          systemCalcMode === "me"
+                            ? "bg-background text-foreground shadow-sm"
+                            : "text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        <Percent className="w-3.5 h-3.5" />
+                        M&E %
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSystemCalcMode("gm")}
+                        data-testid="button-system-calc-gm"
+                        className={cn(
+                          "px-3 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5",
+                          systemCalcMode === "gm"
+                            ? "bg-background text-foreground shadow-sm"
+                            : "text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        <Target className="w-3.5 h-3.5" />
+                        GM %
+                      </button>
+                    </div>
+                  </div>
                 </CardHeader>
                 <CardContent className="space-y-6">
-                  {/* Target M&E and Sales Tax Row */}
+                  {/* Target M&E or Target GM and Sales Tax Row */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                    <div className="space-y-2">
-                      <Label htmlFor="targetMePercent" className="flex items-center gap-2">
-                        <Percent className="w-4 h-4 text-primary" />
-                        Target M&E %
-                      </Label>
-                      <select
-                        id="targetMePercent"
-                        value={targetMePercent}
-                        onChange={(e) => setTargetMePercent(e.target.value)}
-                        data-testid="select-target-me-percent"
-                        className="flex h-9 w-full items-center justify-between rounded-md border border-input bg-background px-2.5 py-1.5 text-sm font-medium ring-offset-background placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
-                      >
-                        {Array.from(
-                          { length: Math.round((30 - (standaloneEquipment ? 10 : 15)) / 0.5) + 1 },
-                          (_, i) => ((standaloneEquipment ? 10 : 15) + i * 0.5).toFixed(1)
-                        ).map((opt) => (
-                          <option key={opt} value={opt}>
-                            {opt}%
-                          </option>
-                        ))}
-                      </select>
-                      <p className="text-xs text-muted-foreground">
-                        Materials & Equipment as a percentage of total price
-                      </p>
-                      <div className="flex items-center justify-between gap-3 rounded-md border border-border bg-muted/30 px-3 py-2">
-                        <div>
-                          <Label htmlFor="push-standalone-equipment" className="text-sm font-medium cursor-pointer">
-                            Stand-Alone Equipment
-                          </Label>
-                          <p className="text-xs text-muted-foreground">
-                            Allows Target M&E to go as low as 10%
-                          </p>
+                    {systemCalcMode === "gm" ? (
+                      <div className="space-y-2">
+                        <Label htmlFor="targetGmPercent" className="flex items-center gap-2">
+                          <Target className="w-4 h-4 text-primary" />
+                          Target GM %
+                        </Label>
+                        <div className="relative">
+                          <Input
+                            id="targetGmPercent"
+                            type="number"
+                            step="0.1"
+                            min="1"
+                            max="95"
+                            value={targetGmPercent}
+                            onChange={(e) => setTargetGmPercent(e.target.value)}
+                            className="pr-8"
+                            data-testid="input-target-gm-percent"
+                          />
+                          <span className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground">%</span>
                         </div>
-                        <Switch
-                          id="push-standalone-equipment"
-                          checked={standaloneEquipment}
-                          onCheckedChange={(checked) => {
-                            setStandaloneEquipment(checked);
-                            if (!checked && parseFloat(targetMePercent) < 15) {
-                              setTargetMePercent("15.0");
-                            }
-                          }}
-                          data-testid="switch-push-standalone-equipment"
-                        />
+                        <p className="text-xs text-muted-foreground">
+                          Solves sell price directly for your target Gross Margin % (matches the System GM Calculator)
+                        </p>
                       </div>
-                    </div>
+                    ) : (
+                      <div className="space-y-2">
+                        <Label htmlFor="targetMePercent" className="flex items-center gap-2">
+                          <Percent className="w-4 h-4 text-primary" />
+                          Target M&E %
+                        </Label>
+                        <select
+                          id="targetMePercent"
+                          value={targetMePercent}
+                          onChange={(e) => setTargetMePercent(e.target.value)}
+                          data-testid="select-target-me-percent"
+                          className="flex h-9 w-full items-center justify-between rounded-md border border-input bg-background px-2.5 py-1.5 text-sm font-medium ring-offset-background placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {Array.from(
+                            { length: Math.round((30 - (standaloneEquipment ? 10 : 15)) / 0.5) + 1 },
+                            (_, i) => ((standaloneEquipment ? 10 : 15) + i * 0.5).toFixed(1)
+                          ).map((opt) => (
+                            <option key={opt} value={opt}>
+                              {opt}%
+                            </option>
+                          ))}
+                        </select>
+                        <p className="text-xs text-muted-foreground">
+                          Materials & Equipment as a percentage of total price
+                        </p>
+                        <div className="flex items-center justify-between gap-3 rounded-md border border-border bg-muted/30 px-3 py-2">
+                          <div>
+                            <Label htmlFor="push-standalone-equipment" className="text-sm font-medium cursor-pointer">
+                              Stand-Alone Equipment
+                            </Label>
+                            <p className="text-xs text-muted-foreground">
+                              Allows Target M&E to go as low as 10%
+                            </p>
+                          </div>
+                          <Switch
+                            id="push-standalone-equipment"
+                            checked={standaloneEquipment}
+                            onCheckedChange={(checked) => {
+                              setStandaloneEquipment(checked);
+                              if (!checked && parseFloat(targetMePercent) < 15) {
+                                setTargetMePercent("15.0");
+                              }
+                            }}
+                            data-testid="switch-push-standalone-equipment"
+                          />
+                        </div>
+                      </div>
+                    )}
 
                     <div className="space-y-2">
                       <Label htmlFor="salesTaxPercent" className="flex items-center gap-2">
@@ -2171,34 +2290,99 @@ export default function PushToServiceTitan() {
                 {/* Section 3: Pricing Settings */}
                 <Card>
                   <CardHeader>
-                    <CardTitle className="text-lg">3. Repair Pricing Settings</CardTitle>
-                    <CardDescription>
-                      Configure the repair calculator parameters for this bulk reprice
-                    </CardDescription>
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                      <div>
+                        <CardTitle className="text-lg">3. Repair Pricing Settings</CardTitle>
+                        <CardDescription>
+                          Configure the repair calculator parameters for this bulk reprice
+                        </CardDescription>
+                      </div>
+                      <div
+                        className="inline-flex items-center rounded-lg border border-border bg-muted p-1 self-start"
+                        role="group"
+                        aria-label="Repair calculation mode"
+                        data-testid="toggle-repair-update-calc-mode"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setRepairUpdateCalcMode("markup")}
+                          data-testid="button-repair-update-calc-markup"
+                          className={cn(
+                            "px-3 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5",
+                            repairUpdateCalcMode === "markup"
+                              ? "bg-background text-foreground shadow-sm"
+                              : "text-muted-foreground hover:text-foreground"
+                          )}
+                        >
+                          <Percent className="w-3.5 h-3.5" />
+                          Markup %
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRepairUpdateCalcMode("gm")}
+                          data-testid="button-repair-update-calc-gm"
+                          className={cn(
+                            "px-3 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5",
+                            repairUpdateCalcMode === "gm"
+                              ? "bg-background text-foreground shadow-sm"
+                              : "text-muted-foreground hover:text-foreground"
+                          )}
+                        >
+                          <Target className="w-3.5 h-3.5" />
+                          GM %
+                        </button>
+                      </div>
+                    </div>
                   </CardHeader>
                   <CardContent className="space-y-6">
-                    {/* Material Markup and Sales Tax */}
+                    {/* Material Markup or Target GM and Sales Tax */}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                      <div className="space-y-2">
-                        <Label htmlFor="repairUpdateMaterialMarkup" className="flex items-center gap-2">
-                          <Percent className="w-4 h-4 text-primary" />
-                          Material Markup %
-                        </Label>
-                        <select
-                          id="repairUpdateMaterialMarkup"
-                          value={repairUpdateMaterialMarkup}
-                          onChange={(e) => setRepairUpdateMaterialMarkup(e.target.value)}
-                          data-testid="select-repair-update-material-markup"
-                          className="flex h-9 w-full items-center justify-between rounded-md border border-input bg-background px-2.5 py-1.5 text-sm font-medium ring-offset-background placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
-                        >
-                          {[20, 30, 40, 50, 60, 70, 80, 90, 100, 125, 150, 175, 200, 225, 250, 275, 300].map(v => (
-                            <option key={v} value={v.toString()}>{v}%</option>
-                          ))}
-                        </select>
-                        <p className="text-xs text-muted-foreground">
-                          Markup applied to parts + tax before adding labor
-                        </p>
-                      </div>
+                      {repairUpdateCalcMode === "gm" ? (
+                        <div className="space-y-2">
+                          <Label htmlFor="repairUpdateTargetGm" className="flex items-center gap-2">
+                            <Target className="w-4 h-4 text-primary" />
+                            Target GM %
+                          </Label>
+                          <div className="relative">
+                            <Input
+                              id="repairUpdateTargetGm"
+                              type="number"
+                              step="0.1"
+                              min="1"
+                              max="95"
+                              value={repairUpdateTargetGm}
+                              onChange={(e) => setRepairUpdateTargetGm(e.target.value)}
+                              className="pr-8"
+                              data-testid="input-repair-update-target-gm"
+                            />
+                            <span className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground">%</span>
+                          </div>
+                          <p className="text-xs text-muted-foreground">
+                            Solves repair price directly for your target Gross Margin % (matches the Repair GM Calculator)
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          <Label htmlFor="repairUpdateMaterialMarkup" className="flex items-center gap-2">
+                            <Percent className="w-4 h-4 text-primary" />
+                            Material Markup %
+                          </Label>
+                          <select
+                            id="repairUpdateMaterialMarkup"
+                            value={repairUpdateMaterialMarkup}
+                            onChange={(e) => setRepairUpdateMaterialMarkup(e.target.value)}
+                            data-testid="select-repair-update-material-markup"
+                            className="flex h-9 w-full items-center justify-between rounded-md border border-input bg-background px-2.5 py-1.5 text-sm font-medium ring-offset-background placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            {[20, 30, 40, 50, 60, 70, 80, 90, 100, 125, 150, 175, 200, 225, 250, 275, 300].map(v => (
+                              <option key={v} value={v.toString()}>{v}%</option>
+                            ))}
+                          </select>
+                          <p className="text-xs text-muted-foreground">
+                            Markup applied to parts + tax before adding labor
+                          </p>
+                        </div>
+                      )}
 
                       <div className="space-y-2">
                         <Label htmlFor="repairUpdateSalesTax" className="flex items-center gap-2">
@@ -2513,27 +2697,84 @@ export default function PushToServiceTitan() {
                   <CardContent className="space-y-6">
                     {/* Calculator Section */}
                     <div className="p-4 bg-muted/30 rounded-lg border space-y-4">
-                      <h3 className="font-medium text-sm flex items-center gap-2">
-                        <DollarSign className="w-4 h-4 text-primary" />
-                        Price Calculator
-                      </h3>
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                        <h3 className="font-medium text-sm flex items-center gap-2">
+                          <DollarSign className="w-4 h-4 text-primary" />
+                          Price Calculator
+                        </h3>
+                        <div
+                          className="inline-flex items-center rounded-lg border border-border bg-muted p-1 self-start"
+                          role="group"
+                          aria-label="New system task calculation mode"
+                          data-testid="toggle-new-task-calc-mode"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setSystemCalcMode("me")}
+                            data-testid="button-new-task-calc-me"
+                            className={cn(
+                              "px-2.5 py-1 text-xs font-medium rounded-md transition-colors flex items-center gap-1",
+                              systemCalcMode === "me"
+                                ? "bg-background text-foreground shadow-sm"
+                                : "text-muted-foreground hover:text-foreground"
+                            )}
+                          >
+                            <Percent className="w-3 h-3" />
+                            M&E %
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSystemCalcMode("gm")}
+                            data-testid="button-new-task-calc-gm"
+                            className={cn(
+                              "px-2.5 py-1 text-xs font-medium rounded-md transition-colors flex items-center gap-1",
+                              systemCalcMode === "gm"
+                                ? "bg-background text-foreground shadow-sm"
+                                : "text-muted-foreground hover:text-foreground"
+                            )}
+                          >
+                            <Target className="w-3 h-3" />
+                            GM %
+                          </button>
+                        </div>
+                      </div>
                       
                       {/* Settings Row */}
                       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-                        <div className="space-y-2">
-                          <Label htmlFor="newTaskMePercent">Target M&E %</Label>
-                          <Select value={targetMePercent} onValueChange={setTargetMePercent}>
-                            <SelectTrigger id="newTaskMePercent" data-testid="select-new-task-me-percent">
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {Array.from({ length: 31 }, (_, i) => {
-                                const val = (15 + i * 0.5).toFixed(2);
-                                return <SelectItem key={val} value={val}>{val}%</SelectItem>;
-                              })}
-                            </SelectContent>
-                          </Select>
-                        </div>
+                        {systemCalcMode === "gm" ? (
+                          <div className="space-y-2">
+                            <Label htmlFor="newTaskGmPercent">Target GM %</Label>
+                            <div className="relative">
+                              <Input
+                                id="newTaskGmPercent"
+                                type="number"
+                                step="0.1"
+                                min="1"
+                                max="95"
+                                value={targetGmPercent}
+                                onChange={(e) => setTargetGmPercent(e.target.value)}
+                                className="pr-7"
+                                data-testid="input-new-task-gm-percent"
+                              />
+                              <span className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground">%</span>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            <Label htmlFor="newTaskMePercent">Target M&E %</Label>
+                            <Select value={targetMePercent} onValueChange={setTargetMePercent}>
+                              <SelectTrigger id="newTaskMePercent" data-testid="select-new-task-me-percent">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {Array.from({ length: 31 }, (_, i) => {
+                                  const val = (15 + i * 0.5).toFixed(2);
+                                  return <SelectItem key={val} value={val}>{val}%</SelectItem>;
+                                })}
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        )}
                         <div className="space-y-2">
                           <Label htmlFor="newTaskSalesTax">Sales Tax %</Label>
                           <Input
@@ -3044,12 +3285,49 @@ export default function PushToServiceTitan() {
                   <CardContent className="space-y-6">
                     {/* Calculator Section */}
                     <div className="p-4 bg-muted/30 rounded-lg border space-y-4">
-                      <h3 className="font-medium text-sm flex items-center gap-2">
-                        <DollarSign className="w-4 h-4 text-primary" />
-                        Repair Price Calculator
-                      </h3>
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                        <h3 className="font-medium text-sm flex items-center gap-2">
+                          <DollarSign className="w-4 h-4 text-primary" />
+                          Repair Price Calculator
+                        </h3>
+                        <div
+                          className="inline-flex items-center rounded-lg border border-border bg-muted p-1 self-start"
+                          role="group"
+                          aria-label="New repair task calculation mode"
+                          data-testid="toggle-new-repair-calc-mode"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setNewRepairCalcMode("markup")}
+                            data-testid="button-new-repair-calc-markup"
+                            className={cn(
+                              "px-2.5 py-1 text-xs font-medium rounded-md transition-colors flex items-center gap-1",
+                              newRepairCalcMode === "markup"
+                                ? "bg-background text-foreground shadow-sm"
+                                : "text-muted-foreground hover:text-foreground"
+                            )}
+                          >
+                            <Percent className="w-3 h-3" />
+                            Markup %
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setNewRepairCalcMode("gm")}
+                            data-testid="button-new-repair-calc-gm"
+                            className={cn(
+                              "px-2.5 py-1 text-xs font-medium rounded-md transition-colors flex items-center gap-1",
+                              newRepairCalcMode === "gm"
+                                ? "bg-background text-foreground shadow-sm"
+                                : "text-muted-foreground hover:text-foreground"
+                            )}
+                          >
+                            <Target className="w-3 h-3" />
+                            GM %
+                          </button>
+                        </div>
+                      </div>
                       
-                      {/* Parts & Markup Row */}
+                      {/* Parts & Markup/GM Row */}
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                         <div className="space-y-2">
                           <Label htmlFor="repairMaterialsCost">Parts Total</Label>
@@ -3067,22 +3345,42 @@ export default function PushToServiceTitan() {
                             />
                           </div>
                         </div>
-                        <div className="space-y-2">
-                          <Label htmlFor="repairMarkup">Material Markup</Label>
-                          <select
-                            id="repairMarkup"
-                            value={repairMaterialMarkup}
-                            onChange={(e) => setRepairMaterialMarkup(e.target.value)}
-                            data-testid="select-repair-markup"
-                            className="flex h-9 w-full items-center justify-between rounded-md border border-input bg-background px-2.5 py-1.5 text-sm font-medium ring-offset-background focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2"
-                          >
-                            {Array.from({ length: 30 }, (_, i) => 300 - i * 10).map((opt) => (
-                              <option key={opt} value={opt}>
-                                {opt}%
-                              </option>
-                            ))}
-                          </select>
-                        </div>
+                        {newRepairCalcMode === "gm" ? (
+                          <div className="space-y-2">
+                            <Label htmlFor="newRepairTargetGm">Target GM %</Label>
+                            <div className="relative">
+                              <Input
+                                id="newRepairTargetGm"
+                                type="number"
+                                step="0.1"
+                                min="1"
+                                max="95"
+                                value={newRepairTargetGm}
+                                onChange={(e) => setNewRepairTargetGm(e.target.value)}
+                                className="pr-7"
+                                data-testid="input-new-repair-target-gm"
+                              />
+                              <span className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground">%</span>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            <Label htmlFor="repairMarkup">Material Markup</Label>
+                            <select
+                              id="repairMarkup"
+                              value={repairMaterialMarkup}
+                              onChange={(e) => setRepairMaterialMarkup(e.target.value)}
+                              data-testid="select-repair-markup"
+                              className="flex h-9 w-full items-center justify-between rounded-md border border-input bg-background px-2.5 py-1.5 text-sm font-medium ring-offset-background focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2"
+                            >
+                              {Array.from({ length: 30 }, (_, i) => 300 - i * 10).map((opt) => (
+                                <option key={opt} value={opt}>
+                                  {opt}%
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
                         <div className="space-y-2">
                           <Label htmlFor="repairSalesTax">Sales Tax %</Label>
                           <div className="relative">

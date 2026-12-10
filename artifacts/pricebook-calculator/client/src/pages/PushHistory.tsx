@@ -601,20 +601,35 @@ export default function PushHistoryPage() {
                               </TooltipContent>
                             </Tooltip>
                           )}
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <Badge variant="outline" className="cursor-default">
-                                {item.pushType === 'update_repair' ? `Markup: ${item.targetMePercent}%` : `M&E: ${item.targetMePercent}%`}
-                              </Badge>
-                            </TooltipTrigger>
-                            <TooltipContent>
-                              <p>
-                                {item.pushType === 'update_repair'
-                                  ? 'Material markup percentage applied to parts + tax in the repair pricing formula.'
-                                  : 'Target Materials & Equipment margin — the gross profit percentage applied to equipment costs when calculating the sell price.'}
-                              </p>
-                            </TooltipContent>
-                          </Tooltip>
+                          {(() => {
+                            let isGmPush = false;
+                            try {
+                              const jp = (item as any).jobParams ? JSON.parse((item as any).jobParams) : null;
+                              isGmPush = jp?.calculationMode === 'gm';
+                            } catch {}
+                            return (
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <Badge variant="outline" className="cursor-default">
+                                    {isGmPush
+                                      ? `GM: ${item.targetMePercent}%`
+                                      : item.pushType === 'update_repair'
+                                        ? `Markup: ${item.targetMePercent}%`
+                                        : `M&E: ${item.targetMePercent}%`}
+                                  </Badge>
+                                </TooltipTrigger>
+                                <TooltipContent>
+                                  <p>
+                                    {isGmPush
+                                      ? 'Target Gross Margin percentage used to solve the sell price directly.'
+                                      : item.pushType === 'update_repair'
+                                        ? 'Material markup percentage applied to parts + tax in the repair pricing formula.'
+                                        : 'Target Materials & Equipment margin — the gross profit percentage applied to equipment costs when calculating the sell price.'}
+                                  </p>
+                                </TooltipContent>
+                              </Tooltip>
+                            );
+                          })()}
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <Badge variant="outline" className="cursor-default">Tax: {item.salesTaxPercent}%</Badge>

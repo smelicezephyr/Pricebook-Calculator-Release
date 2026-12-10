@@ -287,11 +287,31 @@ export const pushHistory = pgTable("push_history", {
   errorCount: integer("error_count").default(0),
   errorMessages: text("error_messages"),
   
-  // Original values for revert functionality (JSON: [{serviceId, originalPrice, originalCost}])
+  // Original values for revert functionality (JSON: [{serviceId, serviceName, originalPrice, originalCost, newPrice, updatedAt}])
   originalValues: text("original_values"),
 
-  // Push type — update (bulk reprice), new_system (new install task), new_repair (new repair task)
+  // Push type — update (bulk reprice), update_repair, new_system (new install task), new_repair (new repair task)
   pushType: text("push_type").default("update"),
+
+  // Durable job parameters (JSON: numTechs, zeroEquipmentSetZeroPrice, afterHours, afterHoursPricingMultiplier, concurrency, etc.)
+  jobParams: text("job_params"),
+
+  // Durable queue / worker lease coordination
+  workerId: text("worker_id"),
+  leaseExpiresAt: timestamp("lease_expires_at"),
+  heartbeatAt: timestamp("heartbeat_at"),
+  cancelRequestedAt: timestamp("cancel_requested_at"),
+  attemptCount: integer("attempt_count").notNull().default(0),
+  ambiguousCount: integer("ambiguous_count").notNull().default(0),
+  externalWritesStarted: boolean("external_writes_started").notNull().default(false),
+
+  // Structured non-sensitive performance observability metrics (JSON)
+  metrics: text("metrics"),
+
+  // Revert audit metadata
+  revertedAt: timestamp("reverted_at"),
+  revertedByUserId: integer("reverted_by_user_id"),
+  revertAudit: text("revert_audit"),
 
   // Attribution — who initiated this push
   pushedByUserId: integer("pushed_by_user_id"),
