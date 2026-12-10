@@ -21,6 +21,11 @@ import { registerWorkspaceRoutes } from "./workspaceRoutes";
 import { encryptCredential } from "./credentialEncryption";
 import { requireWorkspaceOwner } from "./workspaceAuth";
 
+export function sanitizeSettingsResponse<T extends Record<string, any>>(settingsRow: T): Omit<T, "serviceTitanPassword" | "adminPin"> & { highestTechRate: string } {
+  const { serviceTitanPassword: _pw, adminPin: _pin, ...rest } = settingsRow;
+  return { ...rest, highestTechRate: "0.00" };
+}
+
 export async function registerRoutes(
   httpServer: Server,
   app: Express
@@ -669,7 +674,7 @@ export async function registerRoutes(
 
   app.get(api.settings.get.path, requireAuth, async (req, res) => {
     const settings = await storage.getSettings(req.workspace!.id);
-    res.json({ ...settings, highestTechRate: "0.00" });
+    res.json(sanitizeSettingsResponse(settings));
   });
 
   app.put(api.settings.update.path, requireAuth, async (req, res) => {
@@ -688,11 +693,12 @@ export async function registerRoutes(
         await storage.saveTenantLaborRate(workspaceId, tenantId, rate);
         setCachedTechRate(tenantId, rate);
       }
+      const { serviceTitanPassword: _ignoredPw, adminPin: _ignoredPin, ...safeInput } = input as any;
       const updated = await storage.updateSettings(workspaceId, {
-        ...input,
+        ...safeInput,
         highestTechRate: "0.00",
       });
-      res.json({ ...updated, highestTechRate: "0.00" });
+      res.json(sanitizeSettingsResponse(updated));
     } catch (err) {
       if (err instanceof z.ZodError) {
         res.status(400).json({
@@ -1345,8 +1351,16 @@ export async function registerRoutes(
     if (req.user?.role !== "admin" && (req.user?.pushPermission === "reprice_only" || req.user?.pushPermission === "none")) {
       return res.status(403).json({ message: "You don't have permission to add new tasks" });
     }
+    if (await pushQueue.hasActivePushForExternalTenant(tenant.tenantId)) {
+      return res.status(409).json({
+        message: "A bulk pricebook push is currently active for this ServiceTitan tenant. Wait for it to finish before creating a new task.",
+      });
+    }
     try {
       const validatedBody = createServiceSchema.parse(req.body);
+      if (validatedBody.price !== undefined && (!Number.isFinite(validatedBody.price) || validatedBody.price < 0)) {
+        return res.status(400).json({ message: "Calculated task price must be a finite non-negative amount." });
+      }
       const api = new ServiceTitanAPI(tenant);
       const service = await api.createService(validatedBody);
       res.status(201).json(service);
@@ -2341,6 +2355,12 @@ export async function registerRoutes(
       const tenant = await storage.getTenantWithCredentials(historyItem.tenantId, req.workspace!.id);
       if (!tenant) {
         return res.status(404).json({ message: "Tenant not found" });
+      }
+
+      if (await pushQueue.hasActivePushForExternalTenant(tenant.tenantId)) {
+        return res.status(409).json({
+          message: "A bulk pricebook push is currently active for this ServiceTitan tenant. Wait for it to finish before reverting.",
+        });
       }
 
       const originalValues = JSON.parse(historyItem.originalValues);

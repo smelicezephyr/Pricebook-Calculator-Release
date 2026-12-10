@@ -17,6 +17,7 @@ import {
   calculateSystemPrice,
   calculateRepairPrice,
   resolveJobFormulaVersionPolicies,
+  assertSafeExternalWritePrice,
   type SystemCalculationMode,
   type RepairCalculationMode,
   type AdditionalCostPolicy,
@@ -143,6 +144,7 @@ export interface PushParams {
   financingFeePercent: number;
   skipZeroEquipment?: boolean;
   zeroEquipmentSetZeroPrice?: boolean;
+  formulaVersion?: string;
   additionalCostPolicy?: AdditionalCostPolicy;
   financingRecoveryPolicy?: FinancingRecoveryPolicy;
   financingReportingPolicy?: FinancingReportingPolicy;
@@ -170,6 +172,7 @@ export interface RepairPushParams {
   skipNoMaterials?: boolean;
   afterHours?: boolean;
   afterHoursPricingMultiplier?: number;
+  formulaVersion?: string;
   additionalCostPolicy?: AdditionalCostPolicy;
   financingRecoveryPolicy?: FinancingRecoveryPolicy;
   financingReportingPolicy?: FinancingReportingPolicy;
@@ -792,6 +795,7 @@ export async function processPush(
       }
 
       const calc = calculateSystemPrice({
+        formulaVersion: params.formulaVersion,
         calculationMode,
         materialsCost,
         equipmentCost,
@@ -812,6 +816,18 @@ export async function processPush(
         financingReportingPolicy: params.financingReportingPolicy,
         roundUp,
       });
+
+      const safety = assertSafeExternalWritePrice({
+        price: calc.price,
+        roundedPrice: calc.roundedPrice,
+        denominator: calc.denominator,
+        rawCost: rawMeCost,
+      });
+      if (!safety.safe) {
+        results.failed++;
+        results.errors.push(`Service ${service.id}: ${safety.reason}`);
+        continue;
+      }
 
       const roundedPrice = calc.roundedPrice;
       const roundedCost = calc.roundedEstimatedLabor;
@@ -1111,6 +1127,7 @@ export async function processRepairPush(
       }
 
       const calc = calculateRepairPrice({
+        formulaVersion: params.formulaVersion,
         calculationMode,
         partsCost: rawParts,
         materialMarkupPercent,
@@ -1130,6 +1147,18 @@ export async function processRepairPush(
         financingReportingPolicy: params.financingReportingPolicy,
         roundUp,
       });
+
+      const safety = assertSafeExternalWritePrice({
+        price: calc.price,
+        roundedPrice: calc.roundedPrice,
+        denominator: calc.denominator,
+        rawCost: rawParts,
+      });
+      if (!safety.safe) {
+        results.failed++;
+        results.errors.push(`Service ${service.id}: ${safety.reason}`);
+        continue;
+      }
 
       const roundedPrice = calc.roundedPrice;
 
@@ -1374,6 +1403,7 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
             afterHoursPricingMultiplier:
               persistedParams.afterHoursPricingMultiplier ??
               (persistedParams.afterHours ? tenant.afterHoursMultiplier ?? 1.5 : 1),
+            formulaVersion: versionResolution.effectiveVersion,
             financingRecoveryPolicy: versionResolution.financingRecoveryPolicy,
             financingReportingPolicy: versionResolution.financingReportingPolicy,
             concurrency: persistedParams.concurrency,
@@ -1411,6 +1441,7 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
               persistedParams.financingFeePercent ?? parseFloat(historyItem.financingFeePercent),
             skipZeroEquipment: persistedParams.skipZeroEquipment ?? historyItem.skipZeroEquipment ?? false,
             zeroEquipmentSetZeroPrice: persistedParams.zeroEquipmentSetZeroPrice ?? false,
+            formulaVersion: versionResolution.effectiveVersion,
             additionalCostPolicy: versionResolution.additionalCostPolicy,
             financingRecoveryPolicy: versionResolution.financingRecoveryPolicy,
             financingReportingPolicy: versionResolution.financingReportingPolicy,

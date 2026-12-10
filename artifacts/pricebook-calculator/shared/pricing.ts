@@ -26,6 +26,7 @@ export type FinancingRecoveryPolicy = "legacy" | "recover" | "exclude";
 export type FinancingReportingPolicy = "legacy" | "include_in_cogs" | "separate_expense";
 
 export interface FinancialPolicyConfig {
+  formulaVersion?: string;
   additionalCostPolicy?: AdditionalCostPolicy;
   financingRecoveryPolicy?: FinancingRecoveryPolicy;
   financingReportingPolicy?: FinancingReportingPolicy;
@@ -451,7 +452,11 @@ export function calculateSystemPrice(input: SystemPricingInput): SystemPricingRe
     }
   }
 
-  const roundedPrice = input.roundUp ? Math.ceil(price) : Math.round(price * 100 + 1e-9) / 100;
+  const roundCents = (val: number) =>
+    input.formulaVersion === LEGACY_PHASE1_FORMULA_VERSION
+      ? Math.round(val * 100) / 100
+      : Math.round(val * 100 + 1e-9) / 100;
+  const roundedPrice = input.roundUp ? Math.ceil(price) : roundCents(price);
   const commissionCost = price * c;
   const financingCost = price * f;
   const estimatedLabor = laborCost + commissionCost + tax + financingCost;
@@ -593,7 +598,11 @@ export function calculateRepairPrice(input: RepairPricingInput): RepairPricingRe
     subtotal4 = subtotal3 + burdenedCommission;
   }
 
-  const roundedPrice = input.roundUp ? Math.ceil(price) : Math.round(price * 100 + 1e-9) / 100;
+  const roundCents = (val: number) =>
+    input.formulaVersion === LEGACY_PHASE1_FORMULA_VERSION
+      ? Math.round(val * 100) / 100
+      : Math.round(val * 100 + 1e-9) / 100;
+  const roundedPrice = input.roundUp ? Math.ceil(price) : roundCents(price);
   const financingOnRounded = roundedPrice * financingRate;
   const financingInCogs = effectiveFinancing.includeInCogs ? financingOnRounded : 0;
   const cogs = subtotal1 + (isHourly ? techLaborBurdened : 0) + roundedPrice * c + financingInCogs;
@@ -938,4 +947,54 @@ export function resolveJobFormulaVersionPolicies(params: {
     error: `Unsupported pricing formula version "${version}". Manual reconciliation is required before executing this push job.`,
   };
 }
+
+export type ExternalWriteSafetyCheck =
+  | { safe: true }
+  | { safe: false; reason: string };
+
+/**
+ * Fail-closed financial guard before any external ServiceTitan write (bulk reprice or new task creation).
+ * Distinguishes valid zero-cost inputs and explicitly authorized zero-price operations from invalid,
+ * non-finite, or mathematically impossible calculations (which must never write $0 externally).
+ */
+export function assertSafeExternalWritePrice(params: {
+  price: number;
+  roundedPrice: number;
+  denominator: number;
+  rawCost: number;
+  explicitlyAuthorizedZeroPrice?: boolean;
+}): ExternalWriteSafetyCheck {
+  const { price, roundedPrice, denominator, rawCost, explicitlyAuthorizedZeroPrice = false } = params;
+  if (!Number.isFinite(rawCost) || rawCost < 0) {
+    return { safe: false, reason: `Invalid or non-finite raw cost (${String(rawCost)}); refusing external price write.` };
+  }
+  if (!Number.isFinite(denominator) || denominator <= 0) {
+    return { safe: false, reason: `Impossible pricing denominator (${String(denominator)}); refusing external price write.` };
+  }
+  if (!Number.isFinite(price) || !Number.isFinite(roundedPrice) || roundedPrice < 0) {
+    return { safe: false, reason: `Non-finite or negative calculated price (${String(roundedPrice)}); refusing external price write.` };
+  }
+  if (roundedPrice === 0 && rawCost > 0 && !explicitlyAuthorizedZeroPrice) {
+    return { safe: false, reason: `Calculated $0.00 price for positive-cost service ($${rawCost.toFixed(2)}) without explicit zero-price authorization.` };
+  }
+  return { safe: true };
+}
+
+export type PushOperation = "reprice" | "add_new" | "retry" | "cancel";
+export type PushPermissionLevel = "both" | "reprice_only" | "add_new_only" | "none";
+
+export function isPushPermissionAllowed(
+  role: string | undefined,
+  pushPermission: PushPermissionLevel | undefined,
+  operation: PushOperation,
+): boolean {
+  if (role === "admin") return true;
+  if (role === "everyone" || !role) return false;
+  if (!pushPermission || pushPermission === "none") return false;
+  if (operation === "add_new") return pushPermission === "both" || pushPermission === "add_new_only";
+  if (operation === "reprice" || operation === "retry") return pushPermission === "both" || pushPermission === "reprice_only";
+  if (operation === "cancel") return true;
+  return false;
+}
+
 

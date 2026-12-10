@@ -713,6 +713,26 @@ class PushQueue extends EventEmitter {
     };
   }
 
+  /**
+   * Checks whether any active in-progress push job currently holds a live lease
+   * on the given external ServiceTitan tenant ID (across all workspaces).
+   * Used to coordinate revert and new-task writes against concurrent bulk pushes.
+   */
+  async hasActivePushForExternalTenant(externalTenantId: string): Promise<boolean> {
+    const now = new Date();
+    const { rows } = await pool.query(
+      `SELECT 1
+       FROM push_history ph
+       JOIN tenants t ON t.id = ph.tenant_id
+       WHERE t.tenant_id = $1
+         AND ph.status = 'in_progress'
+         AND (ph.lease_expires_at IS NULL OR ph.lease_expires_at > $2)
+       LIMIT 1`,
+      [externalTenantId, now],
+    );
+    return rows.length > 0;
+  }
+
   async getDurableQueuePosition(historyId: number): Promise<{ position: number; laneLength: number; lane: "tenant" | "global" | "none" }> {
     const { rows: targetRows } = await pool.query(
       `SELECT id, tenant_id, status FROM push_history WHERE id = $1`,
