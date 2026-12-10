@@ -744,7 +744,7 @@ export class DatabaseStorage implements IStorage {
         throw new AccountLinkRequiredError();
       }
 
-      await tx.insert(settings).values({ userId: created.id });
+      await tx.insert(settings).values({ userId: created.id, ...NEW_WORKSPACE_FINANCIAL_POLICY_DEFAULTS });
       return created;
     });
   }
@@ -766,7 +766,7 @@ export class DatabaseStorage implements IStorage {
 
       // Give each new account its own settings row instead of exposing a
       // legacy global settings row as its initial calculator configuration.
-      await tx.insert(settings).values({ userId: created.id });
+      await tx.insert(settings).values({ userId: created.id, ...NEW_WORKSPACE_FINANCIAL_POLICY_DEFAULTS });
       return created;
     });
   }

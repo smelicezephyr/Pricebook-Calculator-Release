@@ -2268,6 +2268,9 @@ export async function registerRoutes(
       if (!(await canAccessTenant(req, tenantId))) {
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
+      if (req.user?.role !== "admin" && req.user?.pushPermission === "none") {
+        return res.status(403).json({ message: "You don't have permission to manage ServiceTitan pushes" });
+      }
       
       await pushQueue.requestCancelForTenant(tenantId, req.workspace!.id);
       pushProgressEmitter.requestCancel(tenantId);
@@ -2292,6 +2295,9 @@ export async function registerRoutes(
       }
       if (!(await canAccessTenant(req, item.tenantId))) {
         return res.status(403).json({ message: "You don't have access to this tenant" });
+      }
+      if (req.user?.role !== "admin" && req.user?.pushPermission === "none") {
+        return res.status(403).json({ message: "You don't have permission to manage ServiceTitan pushes" });
       }
       if (item.status !== 'pending') {
         return res.status(400).json({ message: "Only pending (queued) pushes can be cancelled this way." });

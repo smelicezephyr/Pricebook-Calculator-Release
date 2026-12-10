@@ -824,3 +824,118 @@ export function calculateReverseRepairPrice(input: ReverseRepairInput): ReverseR
     effectiveFinancing,
   };
 }
+
+export interface LaborBillingRateInput {
+  highestTechRate: number;
+  annualPaidHours: number;
+  billableUtilizationPercent: number;
+  annualTruckFieldCost: number;
+  laborBurdenPercent: number;
+  targetOverheadPercent: number;
+  targetOperatingProfitPercent: number;
+  laborRateRoundingIncrement: number;
+}
+
+export interface LaborBillingRateResult {
+  annualBillableHours: number;
+  burdenedHourlyWage: number;
+  laborCostPerBillableHour: number;
+  truckCostPerBillableHour: number;
+  directCostPerBillableHour: number;
+  recoveryMargin: number;
+  rawLaborRate: number;
+  recommendedLaborRate: number;
+  impliedWageMultiplier: number;
+}
+
+/**
+ * Pure cost-buildup customer labor billing rate engine.
+ * Keeps technician compensation (highestTechRate), burdened labor cost,
+ * and customer billing labor rate explicitly distinct.
+ */
+export function calculateLaborBillingRate(input: LaborBillingRateInput): LaborBillingRateResult {
+  const highestTechRate = Math.max(0, Number.isFinite(input.highestTechRate) ? input.highestTechRate : 0);
+  const annualPaidHours = Math.max(0, Number.isFinite(input.annualPaidHours) ? input.annualPaidHours : 0);
+  const billableUtil = Math.max(0, Number.isFinite(input.billableUtilizationPercent) ? input.billableUtilizationPercent : 0) / 100;
+  const annualTruckCost = Math.max(0, Number.isFinite(input.annualTruckFieldCost) ? input.annualTruckFieldCost : 0);
+  const burdenPct = Math.max(0, Number.isFinite(input.laborBurdenPercent) ? input.laborBurdenPercent : 0) / 100;
+  const overheadPct = Math.max(0, Number.isFinite(input.targetOverheadPercent) ? input.targetOverheadPercent : 0) / 100;
+  const opProfitPct = Math.max(0, Number.isFinite(input.targetOperatingProfitPercent) ? input.targetOperatingProfitPercent : 0) / 100;
+  const roundingIncrement = Math.max(0, Number.isFinite(input.laborRateRoundingIncrement) ? input.laborRateRoundingIncrement : 0);
+
+  const annualBillableHours = annualPaidHours * billableUtil;
+  const burdenedHourlyWage = highestTechRate * (1 + burdenPct);
+  const laborCostPerBillableHour = billableUtil > 0 ? burdenedHourlyWage / billableUtil : 0;
+  const truckCostPerBillableHour = annualBillableHours > 0 ? annualTruckCost / annualBillableHours : 0;
+  const directCostPerBillableHour = laborCostPerBillableHour + truckCostPerBillableHour;
+  const recoveryMargin = 1 - overheadPct - opProfitPct;
+  const rawLaborRate = recoveryMargin > 0 ? directCostPerBillableHour / recoveryMargin : 0;
+  const recommendedLaborRate =
+    roundingIncrement > 0 ? Math.ceil((rawLaborRate - 1e-12) / roundingIncrement) * roundingIncrement : rawLaborRate;
+  const impliedWageMultiplier = highestTechRate > 0 ? recommendedLaborRate / highestTechRate : 0;
+
+  return {
+    annualBillableHours,
+    burdenedHourlyWage,
+    laborCostPerBillableHour,
+    truckCostPerBillableHour,
+    directCostPerBillableHour,
+    recoveryMargin,
+    rawLaborRate,
+    recommendedLaborRate,
+    impliedWageMultiplier,
+  };
+}
+
+export type ResolvedFormulaVersionResult =
+  | {
+      supported: true;
+      effectiveVersion: typeof LEGACY_PHASE1_FORMULA_VERSION | typeof PRICING_FORMULA_VERSION;
+      additionalCostPolicy: AdditionalCostPolicy;
+      financingRecoveryPolicy: FinancingRecoveryPolicy;
+      financingReportingPolicy: FinancingReportingPolicy;
+    }
+  | {
+      supported: false;
+      effectiveVersion: string;
+      error: string;
+    };
+
+/**
+ * Resolves exact execution policies for a persisted push job based on its stored formulaVersion.
+ * - Absent or Phase 1 ("2026-12-phase1-v1"): enforces Phase 1 legacy semantics (pass_through / legacy).
+ * - Phase 2 ("2026-12-phase2-v1"): uses the job's persisted Phase 2 financial policies.
+ * - Unknown/unsupported version: fails closed so jobs are never silently mispriced.
+ */
+export function resolveJobFormulaVersionPolicies(params: {
+  formulaVersion?: string;
+  additionalCostPolicy?: AdditionalCostPolicy;
+  financingRecoveryPolicy?: FinancingRecoveryPolicy;
+  financingReportingPolicy?: FinancingReportingPolicy;
+}): ResolvedFormulaVersionResult {
+  const version = params.formulaVersion;
+  if (!version || version === LEGACY_PHASE1_FORMULA_VERSION) {
+    return {
+      supported: true,
+      effectiveVersion: LEGACY_PHASE1_FORMULA_VERSION,
+      additionalCostPolicy: "pass_through",
+      financingRecoveryPolicy: "legacy",
+      financingReportingPolicy: "legacy",
+    };
+  }
+  if (version === PRICING_FORMULA_VERSION) {
+    return {
+      supported: true,
+      effectiveVersion: PRICING_FORMULA_VERSION,
+      additionalCostPolicy: params.additionalCostPolicy ?? "pass_through",
+      financingRecoveryPolicy: params.financingRecoveryPolicy ?? "legacy",
+      financingReportingPolicy: params.financingReportingPolicy ?? "legacy",
+    };
+  }
+  return {
+    supported: false,
+    effectiveVersion: version,
+    error: `Unsupported pricing formula version "${version}". Manual reconciliation is required before executing this push job.`,
+  };
+}
+

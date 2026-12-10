@@ -4,6 +4,8 @@ import { useAuth } from "@/contexts/AuthContext";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { insertSettingsSchema, PRICING_DEFAULTS } from "@shared/schema";
+import { calculateLaborBillingRate } from "@shared/pricing";
+import { Switch } from "@/components/ui/switch";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Location } from "@shared/schema";
 import { Button } from "@/components/ui/button";
@@ -28,28 +30,16 @@ function safeNum(raw: string | null | undefined, fallback: number): number {
 }
 
 function computeLaborRateOutputs(values: SettingsFormValues) {
-  const highestTechRate = safeNum(values.highestTechRate, 0);
-  const annualPaidHours = safeNum(values.annualPaidHours, PRICING_DEFAULTS.ANNUAL_PAID_HOURS);
-  const billableUtil = safeNum(values.billableUtilizationPercent, PRICING_DEFAULTS.BILLABLE_UTILIZATION_PCT) / 100;
-  const annualTruckCost = safeNum(values.annualTruckFieldCost, PRICING_DEFAULTS.ANNUAL_TRUCK_FIELD_COST);
-  const overheadPct = safeNum(values.targetOverheadPercent, PRICING_DEFAULTS.TARGET_OVERHEAD_PCT) / 100;
-  const opProfitPct = safeNum(values.targetOperatingProfitPercent, PRICING_DEFAULTS.TARGET_OPERATING_PROFIT_PCT) / 100;
-  const roundingIncrement = safeNum(values.laborRateRoundingIncrement, PRICING_DEFAULTS.ROUNDING_INCREMENT);
-  const burdenPct = safeNum(values.laborBurdenPercent, PRICING_DEFAULTS.LABOR_BURDEN_PCT) / 100;
-
-  const annualBillableHours = annualPaidHours * billableUtil;
-  const burdenedHourlyWage = highestTechRate * (1 + burdenPct);
-  const laborCostPerBillableHour = billableUtil > 0 ? burdenedHourlyWage / billableUtil : 0;
-  const truckCostPerBillableHour = annualBillableHours > 0 ? annualTruckCost / annualBillableHours : 0;
-  const directCostPerBillableHour = laborCostPerBillableHour + truckCostPerBillableHour;
-  const recoveryMargin = 1 - overheadPct - opProfitPct;
-  const rawLaborRate = recoveryMargin > 0 ? directCostPerBillableHour / recoveryMargin : 0;
-  const recommendedLaborRate = roundingIncrement > 0
-    ? Math.ceil(rawLaborRate / roundingIncrement) * roundingIncrement
-    : rawLaborRate;
-  const impliedWageMultiplier = highestTechRate > 0 ? recommendedLaborRate / highestTechRate : 0;
-
-  return { annualBillableHours, directCostPerBillableHour, recommendedLaborRate, impliedWageMultiplier };
+  return calculateLaborBillingRate({
+    highestTechRate: safeNum(values.highestTechRate, 0),
+    annualPaidHours: safeNum(values.annualPaidHours, PRICING_DEFAULTS.ANNUAL_PAID_HOURS),
+    billableUtilizationPercent: safeNum(values.billableUtilizationPercent, PRICING_DEFAULTS.BILLABLE_UTILIZATION_PCT),
+    annualTruckFieldCost: safeNum(values.annualTruckFieldCost, PRICING_DEFAULTS.ANNUAL_TRUCK_FIELD_COST),
+    laborBurdenPercent: safeNum(values.laborBurdenPercent, PRICING_DEFAULTS.LABOR_BURDEN_PCT),
+    targetOverheadPercent: safeNum(values.targetOverheadPercent, PRICING_DEFAULTS.TARGET_OVERHEAD_PCT),
+    targetOperatingProfitPercent: safeNum(values.targetOperatingProfitPercent, PRICING_DEFAULTS.TARGET_OPERATING_PROFIT_PCT),
+    laborRateRoundingIncrement: safeNum(values.laborRateRoundingIncrement, PRICING_DEFAULTS.ROUNDING_INCREMENT),
+  });
 }
 
 // Neutral starting defaults for new workspaces (editable per workspace)
@@ -821,6 +811,27 @@ export default function Settings() {
                         Optional prefix suggested when creating new ServiceTitan pricebook tasks.
                       </FormDescription>
                       <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
+                  name="requirePriceReveal"
+                  render={({ field }) => (
+                    <FormItem className="flex flex-row items-center justify-between rounded-lg border p-3.5">
+                      <div className="space-y-0.5 pr-4">
+                        <FormLabel>Require Job Reference Before Price Reveal</FormLabel>
+                        <FormDescription>
+                          When enabled, non-admin team members must log a job reference before viewing calculated selling prices.
+                        </FormDescription>
+                      </div>
+                      <FormControl>
+                        <Switch
+                          checked={Boolean(field.value)}
+                          onCheckedChange={field.onChange}
+                          data-testid="switch-require-price-reveal"
+                        />
+                      </FormControl>
                     </FormItem>
                   )}
                 />

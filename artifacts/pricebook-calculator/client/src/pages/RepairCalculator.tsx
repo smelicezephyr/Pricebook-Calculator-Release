@@ -17,7 +17,7 @@ import { toPng } from "html-to-image";
 import { useToast } from "@/hooks/use-toast";
 import type { Settings } from "@shared/schema";
 import { PRICING_DEFAULTS } from "@shared/schema";
-import { calculateRepairPrice } from "@shared/pricing";
+import { calculateRepairPrice, PRICING_FORMULA_VERSION } from "@shared/pricing";
 
 function safeNum(raw: string | null | undefined, fallback: number): number {
   const n = parseFloat(raw ?? "");
@@ -50,7 +50,7 @@ export default function RepairCalculator() {
   const { setRepairState } = useCalculatorState();
   const createQuote = useCreateQuote();
   const { toast } = useToast();
-  const { isPriceGated } = useAuth();
+  const { isPriceGated, isAdmin } = useAuth();
   const { tenants: tenantList } = useTenants();
   const [afterHours, setAfterHours] = useState(false);
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
@@ -245,7 +245,8 @@ export default function RepairCalculator() {
     new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(val);
 
   const priceKey = totalPrice.toFixed(2);
-  const locked = isPriceGated && revealedKey !== priceKey;
+  const effectivePriceGated = isPriceGated || Boolean(settings?.requirePriceReveal && !isAdmin);
+  const locked = effectivePriceGated && revealedKey !== priceKey;
 
   const handleReveal = async (jobNumber: string, customerName: string) => {
     await createQuote.mutateAsync({

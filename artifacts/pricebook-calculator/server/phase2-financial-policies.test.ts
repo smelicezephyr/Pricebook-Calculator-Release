@@ -5,10 +5,13 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   PRICING_FORMULA_VERSION,
+  LEGACY_PHASE1_FORMULA_VERSION,
   calculateSystemPrice,
   calculateRepairPrice,
   calculateReverseSystemPrice,
   calculateReverseRepairPrice,
+  calculateLaborBillingRate,
+  resolveJobFormulaVersionPolicies,
   validateSystemPricingConfig,
   validateRepairPricingConfig,
 } from "@shared/pricing";
@@ -297,3 +300,214 @@ test("P2-4. Real PostgreSQL Phase 2 migration idempotency, new vs existing works
     client.release();
   }
 });
+
+test("P2-5. Monetary precision, rounding boundaries, pass-through commission/financing interaction, discounts, rebates & invalid inputs", () => {
+  // 1) Pass-through additional costs WITH nonzero commission (10% x 1.2 = 12%) & financing (6%)
+  // M&E = $1,000, pass-through otherCogs = $500, Target GM = 50% -> denom = 1 - 0.50 - 0.12 - 0.06 = 0.32
+  // Base price = $1,000 / 0.32 = $3,125.00; + $500 pass-through = $3,625.00
+  // Commission on full $3,625 = $435.00; Financing on full $3,625 = $217.50; Total COGS = $1,000 + $435 + $217.50 + $500 = $2,152.50
+  // Achieved GM = ($3,625 - $2,152.50) / $3,625 = $1,472.50 / $3,625 = 40.62% (distinct from 50% target!)
+  const ptCommFin = calculateSystemPrice({
+    calculationMode: "gm",
+    materialsCost: 1000,
+    equipmentCost: 0,
+    targetGmPercent: 50,
+    salesTaxPercent: 0,
+    laborMode: "percent",
+    laborHours: 0,
+    laborHourlyRate: 0,
+    laborPercent: 0,
+    laborBurdenPercent: 0,
+    commissionPercent: 10,
+    commissionBurdenPercent: 20,
+    financingFeePercent: 6,
+    otherCogs: 500,
+    additionalCostPolicy: "pass_through",
+    financingRecoveryPolicy: "recover",
+    financingReportingPolicy: "include_in_cogs",
+    roundUp: false,
+  });
+  assert.equal(ptCommFin.roundedPrice, 3625);
+  assert.equal(Number(ptCommFin.grossMarginPercent.toFixed(2)), 40.62);
+  assert.equal(Number(ptCommFin.postFinancingMarginPercent.toFixed(2)), 40.62);
+
+  // 2) Same inputs under separate_expense reporting: reported GM excludes 6% financing (46.62%), post-financing = 40.62%
+  const ptSeparate = calculateSystemPrice({
+    calculationMode: "gm",
+    materialsCost: 1000,
+    equipmentCost: 0,
+    targetGmPercent: 50,
+    salesTaxPercent: 0,
+    laborMode: "percent",
+    laborHours: 0,
+    laborHourlyRate: 0,
+    laborPercent: 0,
+    laborBurdenPercent: 0,
+    commissionPercent: 10,
+    commissionBurdenPercent: 20,
+    financingFeePercent: 6,
+    otherCogs: 500,
+    additionalCostPolicy: "pass_through",
+    financingRecoveryPolicy: "recover",
+    financingReportingPolicy: "separate_expense",
+    roundUp: false,
+  });
+  assert.equal(ptSeparate.roundedPrice, 3625);
+  assert.equal(Number(ptSeparate.grossMarginPercent.toFixed(2)), 46.62);
+  assert.equal(Number(ptSeparate.postFinancingMarginPercent.toFixed(2)), 40.62);
+
+  // 3) Small price, large price, exact half-cent, below/above half-cent, whole-dollar rounding, % discount, rebates
+  const smallHalfCent = calculateSystemPrice({
+    calculationMode: "me",
+    materialsCost: 1.001,
+    equipmentCost: 0,
+    targetMePercent: 20, // 1.001 / 0.20 = 5.005 -> rounds to $5.01
+    salesTaxPercent: 0,
+    laborMode: "percent",
+    laborHours: 0,
+    laborHourlyRate: 0,
+    laborPercent: 0,
+    laborBurdenPercent: 0,
+    commissionPercent: 0,
+    commissionBurdenPercent: 0,
+    financingFeePercent: 0,
+    roundUp: false,
+  });
+  assert.equal(smallHalfCent.roundedPrice, 5.01);
+
+  const belowHalfCent = calculateSystemPrice({
+    calculationMode: "me",
+    materialsCost: 20.00098, // / 0.20 = 100.0049 -> $100.00
+    equipmentCost: 0,
+    targetMePercent: 20,
+    salesTaxPercent: 0,
+    laborMode: "percent",
+    laborHours: 0,
+    laborHourlyRate: 0,
+    laborPercent: 0,
+    laborBurdenPercent: 0,
+    commissionPercent: 0,
+    commissionBurdenPercent: 0,
+    financingFeePercent: 0,
+    roundUp: false,
+  });
+  assert.equal(belowHalfCent.roundedPrice, 100.00);
+
+  const largeWholeDollar = calculateSystemPrice({
+    calculationMode: "me",
+    materialsCost: 50000.01, // / 0.20 = 250000.05 -> ceil = 250001
+    equipmentCost: 0,
+    targetMePercent: 20,
+    salesTaxPercent: 0,
+    laborMode: "percent",
+    laborHours: 0,
+    laborHourlyRate: 0,
+    laborPercent: 0,
+    laborBurdenPercent: 0,
+    commissionPercent: 0,
+    commissionBurdenPercent: 0,
+    financingFeePercent: 0,
+    discount: 10,
+    discountMode: "percent", // 250000.05 * 0.90 = 225000.045 -> ceil = 225001
+    rebates: 1500,
+    roundUp: true,
+  });
+  assert.equal(largeWholeDollar.roundedPrice, 225001);
+  assert.equal(largeWholeDollar.effectiveRevenue, 226501);
+
+  // 4) Invalid / NaN / Infinity / negative monetary inputs do not produce NaN or Infinity
+  const invalidInputs = calculateSystemPrice({
+    calculationMode: "me",
+    materialsCost: Number.NaN,
+    equipmentCost: Number.POSITIVE_INFINITY,
+    targetMePercent: 25,
+    salesTaxPercent: 6.35,
+    laborMode: "percent",
+    laborHours: 0,
+    laborHourlyRate: 0,
+    laborPercent: 7,
+    laborBurdenPercent: 20,
+    commissionPercent: 10,
+    commissionBurdenPercent: 20,
+    financingFeePercent: 6,
+    roundUp: false,
+  });
+  assert.ok(Number.isFinite(invalidInputs.roundedPrice) && invalidInputs.roundedPrice === 0);
+});
+
+test("P2-6. Labor rate engine: independent expected values across all 8 configurable settings", () => {
+  // Tech pay = $45/hr, 2080 paid hrs, 65% util -> 1352 billable hrs
+  // Burdened hourly wage = $45 * 1.20 = $54.00
+  // Labor cost / billable hr = $54 / 0.65 = $83.076923...
+  // Truck cost / billable hr = $18,000 / 1352 = $13.313609...
+  // Direct cost / billable hr = $96.3905325...
+  // Recovery margin = 1 - 0.35 - 0.14 = 0.51
+  // Raw billing rate = $96.3905325 / 0.51 = $189.001044... -> ceil to $5 = $190
+  const rate = calculateLaborBillingRate({
+    highestTechRate: 45,
+    annualPaidHours: 2080,
+    billableUtilizationPercent: 65,
+    annualTruckFieldCost: 18000,
+    laborBurdenPercent: 20,
+    targetOverheadPercent: 35,
+    targetOperatingProfitPercent: 14,
+    laborRateRoundingIncrement: 5,
+  });
+  assert.equal(rate.annualBillableHours, 1352);
+  assert.equal(Number(rate.burdenedHourlyWage.toFixed(2)), 54.00);
+  assert.equal(Number(rate.directCostPerBillableHour.toFixed(2)), 96.39);
+  assert.equal(Number(rate.recoveryMargin.toFixed(2)), 0.51);
+  assert.equal(rate.recommendedLaborRate, 190);
+  assert.equal(Number(rate.impliedWageMultiplier.toFixed(2)), 4.22);
+});
+
+test("P2-7. Version-aware push job execution: Phase 1 legacy vs Phase 2 policies vs fail-closed unsupported version", () => {
+  // Absent version -> Phase 1 legacy
+  const vMissing = resolveJobFormulaVersionPolicies({});
+  assert.equal(vMissing.supported, true);
+  if (vMissing.supported) {
+    assert.equal(vMissing.effectiveVersion, LEGACY_PHASE1_FORMULA_VERSION);
+    assert.equal(vMissing.additionalCostPolicy, "pass_through");
+    assert.equal(vMissing.financingRecoveryPolicy, "legacy");
+    assert.equal(vMissing.financingReportingPolicy, "legacy");
+  }
+
+  // Explicit Phase 1 version -> enforces legacy semantics even if Phase 2 fields were attached
+  const vPhase1 = resolveJobFormulaVersionPolicies({
+    formulaVersion: LEGACY_PHASE1_FORMULA_VERSION,
+    additionalCostPolicy: "margin_inclusive",
+    financingRecoveryPolicy: "recover",
+  });
+  assert.equal(vPhase1.supported, true);
+  if (vPhase1.supported) {
+    assert.equal(vPhase1.additionalCostPolicy, "pass_through");
+    assert.equal(vPhase1.financingRecoveryPolicy, "legacy");
+  }
+
+  // Phase 2 version -> preserves locked job policies
+  const vPhase2 = resolveJobFormulaVersionPolicies({
+    formulaVersion: PRICING_FORMULA_VERSION,
+    additionalCostPolicy: "margin_inclusive",
+    financingRecoveryPolicy: "recover",
+    financingReportingPolicy: "separate_expense",
+  });
+  assert.equal(vPhase2.supported, true);
+  if (vPhase2.supported) {
+    assert.equal(vPhase2.additionalCostPolicy, "margin_inclusive");
+    assert.equal(vPhase2.financingRecoveryPolicy, "recover");
+    assert.equal(vPhase2.financingReportingPolicy, "separate_expense");
+  }
+
+  // Unsupported future/unknown version -> fails closed
+  const vUnknown = resolveJobFormulaVersionPolicies({ formulaVersion: "2099-01-unknown" });
+  assert.equal(vUnknown.supported, false);
+});
+
+test("P2-8. Deployment packaging excludes attached_assets reference archive", () => {
+  const replitIgnore = fs.readFileSync(path.resolve(import.meta.dirname, "../../../.replitignore"), "utf8");
+  assert.ok(
+    replitIgnore.split(/\r?\n/).some((line) => line.trim() === "attached_assets/" || line.trim() === "attached_assets"),
+    ".replitignore must exclude attached_assets/ from deployment packaging",
+  );
+});
+

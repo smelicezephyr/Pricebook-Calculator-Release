@@ -12,7 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { RefreshCw, Target, Save } from "lucide-react";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
-import { calculateSystemPrice } from "@shared/pricing";
+import { calculateSystemPrice, PRICING_FORMULA_VERSION } from "@shared/pricing";
 
 const formatCurrency = (val: number) =>
   new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(val);
@@ -20,7 +20,7 @@ const formatCurrency = (val: number) =>
 const formatPercent = (val: number) => `${val.toFixed(2)}%`;
 
 export default function AutoMECalculator() {
-  const { isPriceGated, isReporting } = useAuth();
+  const { isPriceGated, isReporting, isAdmin } = useAuth();
   const createQuote = useCreateQuote();
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
   const [isSaveOpen, setIsSaveOpen] = useState(false);
@@ -178,7 +178,8 @@ export default function AutoMECalculator() {
   if (settingsLoading || !settings) return null;
 
   const priceKey = results.price.toFixed(2);
-  const locked = isPriceGated && revealedKey !== priceKey;
+  const effectivePriceGated = isPriceGated || Boolean(settings?.requirePriceReveal && !isAdmin);
+  const locked = effectivePriceGated && revealedKey !== priceKey;
 
   const handleReveal = async (jobNumber: string, customerName: string) => {
     await createQuote.mutateAsync({

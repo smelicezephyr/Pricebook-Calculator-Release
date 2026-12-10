@@ -17,7 +17,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useTenants } from "@/hooks/use-tenants";
 import type { Settings } from "@shared/schema";
 import { PRICING_DEFAULTS } from "@shared/schema";
-import { calculateRepairPrice } from "@shared/pricing";
+import { calculateRepairPrice, PRICING_FORMULA_VERSION } from "@shared/pricing";
 
 function safeNum(raw: string | null | undefined, fallback: number): number {
   const n = parseFloat(raw ?? "");
@@ -48,7 +48,7 @@ function computeRecommendedLaborRate(s: Settings): number {
 
 export default function RepairGMCalculator() {
   const { toast } = useToast();
-  const { isPriceGated, isReporting } = useAuth();
+  const { isPriceGated, isReporting, isAdmin } = useAuth();
   const createQuote = useCreateQuote();
   const { tenants: tenantList } = useTenants();
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
@@ -262,7 +262,8 @@ export default function RepairGMCalculator() {
   }
 
   const priceKey = results.price.toFixed(2);
-  const locked = isPriceGated && revealedKey !== priceKey;
+  const effectivePriceGated = isPriceGated || Boolean(settings?.requirePriceReveal && !isAdmin);
+  const locked = effectivePriceGated && revealedKey !== priceKey;
 
   const handleReveal = async (jobNumber: string, customerName: string) => {
     await createQuote.mutateAsync({

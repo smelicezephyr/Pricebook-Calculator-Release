@@ -16,6 +16,7 @@ import {
   PRICING_FORMULA_VERSION,
   calculateSystemPrice,
   calculateRepairPrice,
+  resolveJobFormulaVersionPolicies,
   type SystemCalculationMode,
   type RepairCalculationMode,
   type AdditionalCostPolicy,
@@ -1325,6 +1326,19 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
   };
 
   try {
+    const versionResolution = resolveJobFormulaVersionPolicies(persistedParams);
+    if (!versionResolution.supported) {
+      await storage.updatePushHistory(historyId, {
+        status: "failed",
+        completedAt: new Date(),
+        workerId: null,
+        leaseExpiresAt: null,
+        errorCount: 1,
+        errorMessages: JSON.stringify([versionResolution.error]),
+      });
+      return;
+    }
+
     const isRepairPush = historyItem.pushType === "update_repair";
 
     const results = isRepairPush
@@ -1360,8 +1374,8 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
             afterHoursPricingMultiplier:
               persistedParams.afterHoursPricingMultiplier ??
               (persistedParams.afterHours ? tenant.afterHoursMultiplier ?? 1.5 : 1),
-            financingRecoveryPolicy: persistedParams.financingRecoveryPolicy ?? "legacy",
-            financingReportingPolicy: persistedParams.financingReportingPolicy ?? "legacy",
+            financingRecoveryPolicy: versionResolution.financingRecoveryPolicy,
+            financingReportingPolicy: versionResolution.financingReportingPolicy,
             concurrency: persistedParams.concurrency,
             adaptiveConcurrency: persistedParams.adaptiveConcurrency ?? true,
           },
@@ -1397,9 +1411,9 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
               persistedParams.financingFeePercent ?? parseFloat(historyItem.financingFeePercent),
             skipZeroEquipment: persistedParams.skipZeroEquipment ?? historyItem.skipZeroEquipment ?? false,
             zeroEquipmentSetZeroPrice: persistedParams.zeroEquipmentSetZeroPrice ?? false,
-            additionalCostPolicy: persistedParams.additionalCostPolicy ?? "pass_through",
-            financingRecoveryPolicy: persistedParams.financingRecoveryPolicy ?? "legacy",
-            financingReportingPolicy: persistedParams.financingReportingPolicy ?? "legacy",
+            additionalCostPolicy: versionResolution.additionalCostPolicy,
+            financingRecoveryPolicy: versionResolution.financingRecoveryPolicy,
+            financingReportingPolicy: versionResolution.financingReportingPolicy,
             concurrency: persistedParams.concurrency,
             adaptiveConcurrency: persistedParams.adaptiveConcurrency ?? true,
           },

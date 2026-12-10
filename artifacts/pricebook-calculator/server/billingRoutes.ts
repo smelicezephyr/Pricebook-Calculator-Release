@@ -247,7 +247,10 @@ export function registerCustomerBilling(app:Express){
       const {rows:[created]}=await client.query(`INSERT INTO workspaces(owner_user_id,name,onboarding_sequence_version)
         VALUES($1,$2,2) RETURNING id,name`,[req.user.id,name]);
       await client.query("INSERT INTO workspace_memberships(workspace_id,user_id,role,app_role,push_permission) VALUES($1,$2,'owner','admin','both')",[created.id,req.user.id]);
-      await client.query("INSERT INTO settings(workspace_id,user_id) VALUES($1,$2)",[created.id,req.user.id]);
+      await client.query(
+        "INSERT INTO settings(workspace_id,user_id,additional_cost_policy,financing_recovery_policy,financing_reporting_policy) VALUES($1,$2,'margin_inclusive','recover','include_in_cogs')",
+        [created.id,req.user.id],
+      );
       await client.query("INSERT INTO billing_workspace_subscriptions(workspace_id) VALUES($1)",[created.id]);
       await billingAudit(client,req.user.id,"workspace.created_independent_billing",created.id,"Authenticated user created a separately billed private workspace.",null,{name});
       return created;

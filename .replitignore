@@ -3,3 +3,6 @@
 
 # No need to store the pnpm store twice.
 .local
+
+# Exclude internal reference archives and development attachments from deployment packaging.
+attached_assets/

@@ -15,12 +15,12 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { toPng } from "html-to-image";
 import { useToast } from "@/hooks/use-toast";
-import { calculateSystemPrice } from "@shared/pricing";
+import { calculateSystemPrice, PRICING_FORMULA_VERSION } from "@shared/pricing";
 
 export default function Calculator() {
   const createQuote = useCreateQuote();
   const { toast } = useToast();
-  const { isPriceGated } = useAuth();
+  const { isPriceGated, isAdmin } = useAuth();
   const resultsRef = useRef<HTMLDivElement>(null);
   const { state: calcState, setState: setCalcState, resetState } = useCalculatorState();
   const [hasInitialized, setHasInitialized] = useState(false);
@@ -213,6 +213,17 @@ export default function Calculator() {
       subcontractorCost: subVal.toString(),
       craneCost: craneVal.toString(),
       permitCost: permitVal.toString(),
+      calculationMode: "system_me",
+      formulaVersion: PRICING_FORMULA_VERSION,
+      calculationSnapshot: JSON.stringify({
+        calculationMode: "system_me",
+        formulaVersion: PRICING_FORMULA_VERSION,
+        additionalCostPolicy: settings.additionalCostPolicy ?? "pass_through",
+        financingRecoveryPolicy: settings.financingRecoveryPolicy ?? "legacy",
+        financingReportingPolicy: settings.financingReportingPolicy ?? "legacy",
+        inputs: { matVal, equipVal, targetMe, salesTaxPercent, laborMode, hoursVal, laborPercent, numTechs, commissionPercent, financingFeePercent, subVal, craneVal, permitVal, discount, discountMode, oemRebate, utilityRebate, roundUp },
+        outputs: { price: results.price, grossMarginPercent: results.metrics.grossMarginPercent, estimatedLabor: results.estimatedLabor },
+      }),
     }, {
       onSuccess: async () => {
         await downloadImage();
@@ -246,7 +257,8 @@ export default function Calculator() {
   if (!settings) return null;
 
   const priceKey = results.price.toFixed(2);
-  const locked = isPriceGated && revealedKey !== priceKey;
+  const effectivePriceGated = isPriceGated || Boolean(settings?.requirePriceReveal && !isAdmin);
+  const locked = effectivePriceGated && revealedKey !== priceKey;
 
   const handleReveal = async (jobNumber: string, customerName: string) => {
     await createQuote.mutateAsync({
@@ -265,6 +277,17 @@ export default function Calculator() {
       subcontractorCost: subVal.toString(),
       craneCost: craneVal.toString(),
       permitCost: permitVal.toString(),
+      calculationMode: "system_me",
+      formulaVersion: PRICING_FORMULA_VERSION,
+      calculationSnapshot: JSON.stringify({
+        calculationMode: "system_me",
+        formulaVersion: PRICING_FORMULA_VERSION,
+        additionalCostPolicy: settings.additionalCostPolicy ?? "pass_through",
+        financingRecoveryPolicy: settings.financingRecoveryPolicy ?? "legacy",
+        financingReportingPolicy: settings.financingReportingPolicy ?? "legacy",
+        inputs: { matVal, equipVal, targetMe, salesTaxPercent, laborMode, hoursVal, laborPercent, numTechs, commissionPercent, financingFeePercent, subVal, craneVal, permitVal, discount, discountMode, oemRebate, utilityRebate, roundUp },
+        outputs: { price: results.price, grossMarginPercent: results.metrics.grossMarginPercent, estimatedLabor: results.estimatedLabor },
+      }),
     });
     setRevealedKey(priceKey);
   };
