@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { RefreshCw, Target, Save } from "lucide-react";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { calculateSystemPrice } from "@shared/pricing";
 
 const formatCurrency = (val: number) =>
   new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(val);
@@ -114,84 +115,56 @@ export default function AutoMECalculator() {
   useEffect(() => {
     if (!settings) return;
 
-    const salesTaxRate = parseFloat(salesTaxPercent) / 100;
-    const tax = (matVal + equipVal) * salesTaxRate;
-    const totalMe = matVal + equipVal + tax;
-
-    const commissionRate = parseFloat(commissionPercent) / 100;
-    const commissionBurdenRate = parseFloat(settings.commissionBurdenPercent) / 100;
-    const c = commissionRate * (1 + commissionBurdenRate);
-
-    const f = parseFloat(financingFeePercent) / 100;
-    const laborBurdenRate = parseFloat(settings.laborBurdenPercent) / 100;
-
     const otherCogs = subVal + craneVal + permitVal;
     const rebates = oemRebateVal + utilityRebateVal;
-    const g = targetGmVal / 100;
+    const res = calculateSystemPrice({
+      calculationMode: "gm",
+      materialsCost: matVal,
+      equipmentCost: equipVal,
+      targetGmPercent: targetGmVal,
+      salesTaxPercent: parseFloat(salesTaxPercent) || 0,
+      laborMode,
+      laborHours: hoursVal,
+      laborHourlyRate: parseFloat(settings.laborHourlyRate) || 0,
+      numTechs: numTechsVal,
+      laborPercent: parseFloat(laborPercent) || 0,
+      laborBurdenPercent: parseFloat(settings.laborBurdenPercent) || 0,
+      commissionPercent: parseFloat(commissionPercent) || 0,
+      commissionBurdenPercent: parseFloat(settings.commissionBurdenPercent) || 0,
+      financingFeePercent: parseFloat(financingFeePercent) || 0,
+      otherCogs,
+      rebates,
+      roundUp,
+    });
 
-    let price = 0;
-    let laborCost = 0;
-    let directLaborCost = 0;
-
-    // Other COGS (subcontractor/crane/permit) are pass-through costs added
-    // after the margin solve — they do not factor into the target GM% math.
-    if (laborMode === "hours") {
-      const hourlyRate = parseFloat(settings.laborHourlyRate) || 0;
-      directLaborCost = hoursVal * numTechsVal * hourlyRate;
-      laborCost = directLaborCost * (1 + laborBurdenRate);
-      // price × (1 - g - c - f) = M + L - R×(1-g)
-      const denom = 1 - g - c - f;
-      if (denom > 0) {
-        price = (totalMe + laborCost - rebates * (1 - g)) / denom;
-      }
-    } else {
-      const lp = ((parseFloat(laborPercent) || 0) / 100) * (1 + laborBurdenRate);
-      // price × (1 - g - c - f - lp) = M - R×(1-g)
-      const denom = 1 - g - c - f - lp;
-      if (denom > 0) {
-        price = (totalMe - rebates * (1 - g)) / denom;
-      }
-      laborCost = price * lp;
-      directLaborCost = price * ((parseFloat(laborPercent) || 0) / 100);
-    }
-
-    const commissionCost = price * c;
-    const financingCost = price * f;
-
-    price += otherCogs;
-
-    if (roundUp) price = Math.ceil(price);
-
-    const estimatedLabor = laborCost + commissionCost + tax + financingCost;
+    const displayPrice = roundUp ? res.roundedPrice : res.price;
     const totalHours = hoursVal * numTechsVal;
     const laborRate = laborMode === "hours" && totalHours > 0
-      ? (laborCost + commissionCost) / totalHours
+      ? (res.laborCost + res.commissionCost) / totalHours
       : 0;
 
-    const effectiveRevenue = price + rebates;
-    const totalAllCogs = totalMe + laborCost + commissionCost + financingCost + otherCogs;
-    const grossMarginAmount = effectiveRevenue - totalAllCogs;
-    const grossMarginPercent = effectiveRevenue > 0 ? (grossMarginAmount / effectiveRevenue) * 100 : 0;
-    const mePercent = price > 0 ? (totalMe / price) * 100 : 0;
-
     setResults({
-      price,
-      estimatedLabor,
-      directLaborCost,
+      price: displayPrice,
+      estimatedLabor: res.estimatedLabor,
+      directLaborCost: res.directLabor,
       laborRate,
-      computedMePercent: mePercent,
+      computedMePercent: res.mePercent,
       breakdown: {
         materials: matVal,
         equipment: equipVal,
-        tax,
-        commission: commissionCost,
-        financing: financingCost,
-        laborCost,
+        tax: res.tax,
+        commission: res.commissionCost,
+        financing: res.financingCost,
+        laborCost: res.laborCost,
         subcontractor: subVal,
         crane: craneVal,
         permit: permitVal,
       },
-      metrics: { grossMarginPercent, grossMarginAmount, mePercent },
+      metrics: {
+        grossMarginPercent: res.grossMarginPercent,
+        grossMarginAmount: res.grossMarginAmount,
+        mePercent: res.mePercent,
+      },
     });
   }, [
     matVal, equipVal, salesTaxPercent, laborMode, hoursVal, numTechsVal,

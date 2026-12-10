@@ -37,6 +37,8 @@ export interface SystemPricingInput {
   financingFeePercent: number;
   otherCogs?: number;
   rebates?: number;
+  discount?: number;
+  discountMode?: "dollar" | "percent";
   roundUp: boolean;
 }
 
@@ -340,7 +342,12 @@ export function calculateSystemPrice(input: SystemPricingInput): SystemPricingRe
   } else {
     const meRate = (input.targetMePercent ?? 0) / 100;
     denominator = meRate;
-    price = meRate > 0 ? totalMe / meRate : 0;
+    const basePrice = meRate > 0 ? totalMe / meRate : 0;
+    const priceBeforeDiscount = basePrice + otherCogs;
+    const discountInput = input.discount ?? 0;
+    const discountVal =
+      input.discountMode === "percent" ? (priceBeforeDiscount * discountInput) / 100 : discountInput;
+    price = Math.max(0, priceBeforeDiscount - discountVal);
     if (input.laborMode === "hours") {
       directLabor = (input.laborHours || 0) * numTechs * (input.laborHourlyRate || 0);
       laborCost = directLabor * (1 + laborBurdenRate);
@@ -348,7 +355,6 @@ export function calculateSystemPrice(input: SystemPricingInput): SystemPricingRe
       directLabor = price * laborPercentRate;
       laborCost = directLabor * (1 + laborBurdenRate);
     }
-    price += otherCogs;
   }
 
   const roundedPrice = input.roundUp ? Math.ceil(price) : Math.round(price * 100) / 100;
@@ -456,7 +462,9 @@ export function calculateRepairPrice(input: RepairPricingInput): RepairPricingRe
       directLaborCost = hours * numTechs * effectiveHourly;
       laborBurden = directLaborCost * burdenRate;
       burdenedLaborCost = directLaborCost + laborBurden;
-      techLaborBurdened = hours * numTechs * effectiveTechRate * (afterHours ? 1.5 : 1) * (1 + burdenRate);
+      const markupTechRate =
+        typeof input.highestTechRate === "number" && input.highestTechRate > 0 ? input.highestTechRate : 0;
+      techLaborBurdened = hours * numTechs * markupTechRate * (1 + burdenRate);
       subtotal3 = subtotal2 + burdenedLaborCost;
     } else {
       subtotal3 = subtotal2;

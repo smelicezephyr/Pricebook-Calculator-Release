@@ -15,6 +15,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { toPng } from "html-to-image";
 import { useToast } from "@/hooks/use-toast";
+import { calculateSystemPrice } from "@shared/pricing";
 
 export default function Calculator() {
   const createQuote = useCreateQuote();
@@ -108,98 +109,61 @@ export default function Calculator() {
     }
   });
 
-  // Effect to run calculations whenever inputs or settings change
+  // Effect to run calculations whenever inputs or settings change (via shared/pricing.ts)
   useEffect(() => {
     if (!settings) return;
 
-    // 1. Calculate Tax & M&E
-    const salesTaxRate = parseFloat(salesTaxPercent) / 100;
-    const tax = (matVal + equipVal) * salesTaxRate;
-    const totalMe = matVal + equipVal + tax;
-
-    // 2. Calculate Base Price
-    const targetMeRate = (parseFloat(targetMe) || 0) / 100;
-    const basePrice = targetMeRate > 0 ? totalMe / targetMeRate : 0;
-
-    // 3. Other COGS are added to final price like discount removal
     const totalOtherCogs = subVal + craneVal + permitVal;
-    const discountInput = parseFloat(discount) || 0;
-    
-    // Calculate discount based on mode: dollar or percent of total price
-    // For percent mode, we need to solve: finalPrice = basePrice + otherCogs - (finalPrice * discountPercent/100)
-    // Rearranging: finalPrice * (1 + discountPercent/100) = basePrice + otherCogs
-    // finalPrice = (basePrice + otherCogs) / (1 + discountPercent/100)
-    // discountVal = (basePrice + otherCogs) - finalPrice
-    const priceBeforeDiscount = basePrice + totalOtherCogs;
-    const discountVal = discountMode === 'percent' 
-      ? priceBeforeDiscount * discountInput / 100
-      : discountInput;
-    
-    // Price = basePrice + otherCogs - discount
-    const price = Math.max(0, basePrice + totalOtherCogs - discountVal);
-
-    // 4. Calculate Commission Cost
-    const commissionRate = parseFloat(commissionPercent) / 100;
-    const commissionBurdenRate = parseFloat(settings.commissionBurdenPercent) / 100;
-    const commissionCost = (price * commissionRate) * (1 + commissionBurdenRate);
-
-    // 5. Calculate Financing Cost
-    const financingRate = parseFloat(financingFeePercent) / 100;
-    const financingCost = price * financingRate;
-
-    // 6. Labor Cost (For Margin Calculation)
-    let laborCost = 0;
-    let directLaborCost = 0;
-    const laborBurdenRate = parseFloat(settings.laborBurdenPercent) / 100;
-
-    if (laborMode === 'hours') {
-      const hourlyRate = parseFloat(settings.laborHourlyRate);
-      directLaborCost = hoursVal * numTechsVal * hourlyRate;
-      laborCost = directLaborCost * (1 + laborBurdenRate);
-    } else {
-      const laborPercentRate = (parseFloat(laborPercent) || 0) / 100;
-      directLaborCost = price * laborPercentRate;
-      // Apply burden to the percentage-based labor as well
-      laborCost = directLaborCost * (1 + laborBurdenRate);
-    }
-
-    // 7. Estimated Labor (The Output)
-    const estimatedLabor = laborCost + commissionCost + tax + financingCost;
-    const totalHours = hoursVal * numTechsVal;
-    const laborRate = laborMode === 'hours' && totalHours > 0
-      ? (laborCost + commissionCost) / totalHours
-      : 0;
-
-    // 8. Gross Margin - use displayPrice (rounded or not) for final metrics
-    const displayPrice = roundUp ? Math.ceil(price) : price;
-    const totalAllCogs = totalMe + commissionCost + financingCost + laborCost + totalOtherCogs;
     const oemRebateVal = parseFloat(oemRebate) || 0;
     const utilityRebateVal = parseFloat(utilityRebate) || 0;
-    const effectiveRevenue = displayPrice + oemRebateVal + utilityRebateVal;
-    const grossMarginAmount = effectiveRevenue - totalAllCogs;
-    const grossMarginPercent = effectiveRevenue > 0 ? (grossMarginAmount / effectiveRevenue) * 100 : 0;
-    const mePercent = displayPrice > 0 ? (totalMe / displayPrice) * 100 : 0;
+    const res = calculateSystemPrice({
+      calculationMode: "me",
+      materialsCost: matVal,
+      equipmentCost: equipVal,
+      targetMePercent: parseFloat(targetMe) || 0,
+      salesTaxPercent: parseFloat(salesTaxPercent) || 0,
+      laborMode,
+      laborHours: hoursVal,
+      laborHourlyRate: parseFloat(settings.laborHourlyRate) || 0,
+      numTechs: numTechsVal,
+      laborPercent: parseFloat(laborPercent) || 0,
+      laborBurdenPercent: parseFloat(settings.laborBurdenPercent) || 0,
+      commissionPercent: parseFloat(commissionPercent) || 0,
+      commissionBurdenPercent: parseFloat(settings.commissionBurdenPercent) || 0,
+      financingFeePercent: parseFloat(financingFeePercent) || 0,
+      otherCogs: totalOtherCogs,
+      rebates: oemRebateVal + utilityRebateVal,
+      discount: parseFloat(discount) || 0,
+      discountMode,
+      roundUp,
+    });
+
+    const displayPrice = roundUp ? res.roundedPrice : res.price;
+    const totalHours = hoursVal * numTechsVal;
+    const laborRate = laborMode === "hours" && totalHours > 0
+      ? (res.laborCost + res.commissionCost) / totalHours
+      : 0;
 
     setResults({
       price: displayPrice,
-      estimatedLabor,
-      directLaborCost,
+      estimatedLabor: res.estimatedLabor,
+      directLaborCost: res.directLabor,
       laborRate,
       breakdown: {
         materials: matVal,
         equipment: equipVal,
-        tax,
-        commission: commissionCost,
-        financing: financingCost,
-        laborCost,
+        tax: res.tax,
+        commission: res.commissionCost,
+        financing: res.financingCost,
+        laborCost: res.laborCost,
         subcontractor: subVal,
         crane: craneVal,
         permit: permitVal,
       },
       metrics: {
-        grossMarginPercent,
-        grossMarginAmount,
-        mePercent,
+        grossMarginPercent: res.grossMarginPercent,
+        grossMarginAmount: res.grossMarginAmount,
+        mePercent: res.mePercent,
       }
     });
 

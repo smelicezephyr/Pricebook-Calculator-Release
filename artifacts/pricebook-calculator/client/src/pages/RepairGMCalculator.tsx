@@ -17,6 +17,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useTenants } from "@/hooks/use-tenants";
 import type { Settings } from "@shared/schema";
 import { ZEPHYR_STANDARDS } from "@shared/schema";
+import { calculateRepairPrice } from "@shared/pricing";
 
 function safeNum(raw: string | null | undefined, fallback: number): number {
   const n = parseFloat(raw ?? "");
@@ -157,101 +158,56 @@ export default function RepairGMCalculator() {
   });
 
   useEffect(() => {
-    const tax = partsVal * taxRate;
-    const totalPartsAtCost = partsVal + tax;
+    const res = calculateRepairPrice({
+      calculationMode: "gm",
+      partsCost: partsVal,
+      targetGmPercent: targetGmVal,
+      salesTaxPercent: parseFloat(salesTaxPercent) || 0,
+      laborMode,
+      laborHours: hoursVal,
+      laborHourlyRate: laborRateVal,
+      highestTechRate: highestTechRateVal > 0 ? highestTechRateVal : undefined,
+      numTechs: numTechsVal,
+      laborBurdenPercent: ZEPHYR_STANDARDS.LABOR_BURDEN_PCT,
+      commissionPercent: parseFloat(commissionPercent) || 0,
+      financingFeePercent: parseFloat(financingFeePercent) || 0,
+      afterHours,
+      afterHoursPricingMultiplier,
+      roundUp,
+    });
 
-    // c = burdened commission fraction of price; f = financing fraction of price
-    const c = commissionRate * (1 + burdenRate);
-    const f = financingRate;
-
-    // Solve denominator matching the Repair Calculator's COGS definition:
-    // COGS = partsAtCost + techLabor + commission  (financing is a pass-through, excluded from COGS)
-    // GM% = (price − COGS) / price = g  →  price × (1 − g − c) = partsAtCost + techLabor
-    const denomGM = 1 - g - c;
-
-    // Billing-rate denominator used only to back-compute the implied markup for display.
-    const denomBilling = 1 - c - f;
-
-    // Tech rate is the actual cost of labor; billing rate is the customer-facing hourly charge.
-    const actualTechRate = highestTechRateVal > 0 ? highestTechRateVal : laborRateVal;
-
-    let price = 0;
-    let directLaborCost = 0;
-    let laborCost = 0;        // burdened billing-rate labor (used in breakdown display)
-    let solvedMarkupPct = 0;
-
-    if (laborMode === "dollars" && denomGM > 0) {
-      const totalHours = hoursVal * numTechsVal;
-      const ahMultiplier = afterHours ? 1.5 : 1;
-
-      // True labor cost (tech rate, burdened) — used in the GM solve numerator
-      const techLaborBurdened = totalHours * actualTechRate * ahMultiplier * (1 + burdenRate);
-
-      // Billing-rate labor (burdened) — used only in the breakdown display
-      const billingLaborBurdened = totalHours * laborRateVal * ahMultiplier * (1 + burdenRate);
-
-      // Solve for the price that achieves exactly targetGM
-      price = (totalPartsAtCost + techLaborBurdened) / denomGM;
-
-      directLaborCost = totalHours * laborRateVal * ahMultiplier;
-      laborCost = billingLaborBurdened;
-
-      // Back-compute implied markup using the same formula as the forward solve:
-      // price = (partsAtCost × (1+m) + techLaborBurdened) / denomGM
-      // → partsAtCost × (1+m) = price × denomGM − techLaborBurdened
-      if (totalPartsAtCost > 0) {
-        const impliedMarkedUpParts = price * denomGM - techLaborBurdened;
-        solvedMarkupPct = (impliedMarkedUpParts / totalPartsAtCost - 1) * 100;
-      }
-    } else if (laborMode === "percent" && denomGM > 0) {
-      // Production-pay: no hourly labor, price driven by parts alone
-      price = totalPartsAtCost / denomGM;
-      directLaborCost = 0;
-      laborCost = 0;
-      // In percent mode markup is not applicable (no parts-vs-labor split)
-      solvedMarkupPct = 0;
-    }
-
-    if (roundUp) price = Math.ceil(price);
-
-    const commissionCost = price * c;
-    const financingCost = price * f;
-    const estimatedLabor = laborCost + commissionCost + tax + financingCost;
+    const displayPrice = roundUp ? res.roundedPrice : res.price;
+    const estimatedLabor = res.burdenedLaborCost + res.burdenedCommission + res.salesTax + res.financingFee;
     const totalHours = hoursVal * numTechsVal;
     const laborRateResult = laborMode === "dollars" && totalHours > 0
       ? laborRateVal * (afterHours ? 1.5 : 1)
       : 0;
-
-    // Achieved GM% — identical COGS definition as Repair Calculator:
-    // COGS = partsAtCost + techLabor + commission  (financing excluded, same as RepairCalculator.tsx line 186)
-    const actualTechLaborForGM = laborMode === "dollars"
-      ? hoursVal * numTechsVal * actualTechRate * (afterHours ? 1.5 : 1) * (1 + burdenRate)
-      : 0;
-    const totalAllCogs = totalPartsAtCost + actualTechLaborForGM + commissionCost;
-    const grossMarginAmount = price - totalAllCogs;
-    const grossMarginPercent = price > 0 ? (grossMarginAmount / price) * 100 : 0;
-    const mePercent = price > 0 ? (totalPartsAtCost / price) * 100 : 0;
+    const mePercent = displayPrice > 0 ? (res.subtotal1 / displayPrice) * 100 : 0;
 
     setResults({
-      price,
+      price: displayPrice,
       estimatedLabor,
-      directLaborCost,
+      directLaborCost: res.directLaborCost,
       laborRate: laborRateResult,
-      solvedMarkupPct,
+      solvedMarkupPct: res.impliedMarkupPercent,
       breakdown: {
         materials: partsVal,
         equipment: 0,
-        tax,
-        commission: commissionCost,
-        financing: financingCost,
-        laborCost,
+        tax: res.salesTax,
+        commission: res.burdenedCommission,
+        financing: res.financingFee,
+        laborCost: res.burdenedLaborCost,
       },
-      metrics: { grossMarginPercent, grossMarginAmount, mePercent },
+      metrics: {
+        grossMarginPercent: res.grossMarginPercent,
+        grossMarginAmount: res.grossMarginAmount,
+        mePercent,
+      },
     });
   }, [
-    partsVal, taxRate, laborMode, hoursVal, numTechsVal,
-    laborRateVal, highestTechRateVal, burdenRate, commissionRate, financingRate,
-    g, roundUp, afterHours, afterHoursPricingMultiplier,
+    partsVal, laborRateVal, highestTechRateVal, hoursVal, numTechsVal,
+    salesTaxPercent, commissionPercent, financingFeePercent, targetGmVal,
+    laborMode, afterHours, afterHoursPricingMultiplier, roundUp,
   ]);
 
   const downloadImage = async () => {

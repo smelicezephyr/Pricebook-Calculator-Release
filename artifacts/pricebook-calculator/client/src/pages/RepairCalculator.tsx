@@ -17,6 +17,7 @@ import { toPng } from "html-to-image";
 import { useToast } from "@/hooks/use-toast";
 import type { Settings } from "@shared/schema";
 import { ZEPHYR_STANDARDS } from "@shared/schema";
+import { calculateRepairPrice } from "@shared/pricing";
 
 function safeNum(raw: string | null | undefined, fallback: number): number {
   const n = parseFloat(raw ?? "");
@@ -109,67 +110,47 @@ export default function RepairCalculator() {
   const afterHoursPricingMultiplier = (selectedTenant as any)?.afterHoursMultiplier ?? 1.5;
 
   const partsTotal = parseFloat(partsCost) || 0;
-  const markupRate = (parseFloat(materialMarkup) || 200) / 100;
   const baseLaborRateVal = parseFloat(laborRate) || 0;
-  const laborRateVal = afterHours ? baseLaborRateVal * 1.5 : baseLaborRateVal;
   const laborHoursVal = parseFloat(laborHours) || 0;
   const numTechsVal = Math.max(1, parseFloat(numTechs) || 1);
+  const highestTechRateVal = parseFloat(highestTechRate) || 0;
+
+  const repairRes = calculateRepairPrice({
+    calculationMode: "markup",
+    partsCost: partsTotal,
+    materialMarkupPercent: parseFloat(materialMarkup) || 200,
+    salesTaxPercent: parseFloat(salesTaxPercent) || 0,
+    laborMode,
+    laborHours: laborHoursVal,
+    laborHourlyRate: baseLaborRateVal,
+    highestTechRate: highestTechRateVal > 0 ? highestTechRateVal : undefined,
+    numTechs: numTechsVal,
+    laborBurdenPercent: ZEPHYR_STANDARDS.LABOR_BURDEN_PCT,
+    commissionPercent: parseFloat(commissionPercent) || 0,
+    financingFeePercent: parseFloat(financingFeePercent) || 0,
+    afterHours,
+    afterHoursPricingMultiplier,
+    roundUp,
+  });
+
+  const salesTax = repairRes.salesTax;
+  const subtotal1 = repairRes.subtotal1;
+  const markupAmount = repairRes.markupAmount;
+  const subtotal2 = repairRes.subtotal2;
+  const directLaborCost = repairRes.directLaborCost;
+  const laborBurden = repairRes.laborBurden;
+  const burdenedLaborCost = repairRes.burdenedLaborCost;
+  const subtotal3 = repairRes.subtotal3;
+  const directCommission = repairRes.directCommission;
+  const commissionBurden = repairRes.commissionBurden;
+  const burdenedCommission = repairRes.burdenedCommission;
+  const subtotal4 = repairRes.subtotal4;
+  const financingFee = repairRes.financingFee;
   const burdenRate = ZEPHYR_STANDARDS.LABOR_BURDEN_PCT / 100;
-  const taxRate = (parseFloat(salesTaxPercent) || 0) / 100;
-  const commissionRate = (parseFloat(commissionPercent) || 0) / 100;
-  const financingRate = (parseFloat(financingFeePercent) || 0) / 100;
-
-  const salesTax = partsTotal * taxRate;
-  const subtotal1 = partsTotal + salesTax;
-
-  const markupAmount = subtotal1 * markupRate;
-  const subtotal2 = subtotal1 + markupAmount;
-
-  let directLaborCost: number;
-  let laborBurden: number;
-  let burdenedLaborCost: number;
-  let subtotal3: number;
-  let directCommission: number;
-  let commissionBurden: number;
-  let burdenedCommission: number;
-  let subtotal4: number;
-  let financingFee: number;
-  let totalBeforeRounding: number;
-
-  if (laborMode === "percent") {
-    directLaborCost = 0;
-    laborBurden = 0;
-    burdenedLaborCost = 0;
-    subtotal3 = subtotal2;
-
-    const denominator = 1 - commissionRate * (1 + burdenRate) - financingRate;
-    const totalPriceCalc = denominator > 0 ? subtotal3 / denominator : subtotal3;
-
-    directCommission = totalPriceCalc * commissionRate;
-    commissionBurden = directCommission * burdenRate;
-    burdenedCommission = directCommission + commissionBurden;
-    financingFee = totalPriceCalc * financingRate;
-    subtotal4 = subtotal3 + burdenedCommission;
-    totalBeforeRounding = subtotal4 + financingFee;
-  } else {
-    directLaborCost = laborRateVal * laborHoursVal * numTechsVal;
-    laborBurden = directLaborCost * burdenRate;
-    burdenedLaborCost = directLaborCost + laborBurden;
-    subtotal3 = subtotal2 + burdenedLaborCost;
-
-    const denominator = 1 - commissionRate * (1 + burdenRate) - financingRate;
-    const totalPriceCalc = denominator > 0 ? subtotal3 / denominator : subtotal3;
-
-    directCommission = totalPriceCalc * commissionRate;
-    commissionBurden = directCommission * burdenRate;
-    burdenedCommission = directCommission + commissionBurden;
-    financingFee = totalPriceCalc * financingRate;
-    subtotal4 = subtotal3 + burdenedCommission;
-    totalBeforeRounding = subtotal4 + financingFee;
-  }
-
-  const ahAdjusted = afterHours ? totalBeforeRounding * afterHoursPricingMultiplier : totalBeforeRounding;
-  const totalPrice = roundUp ? Math.ceil(ahAdjusted) : ahAdjusted;
+  const totalBeforeRounding = afterHours && afterHoursPricingMultiplier > 0
+    ? repairRes.price / afterHoursPricingMultiplier
+    : repairRes.price;
+  const totalPrice = roundUp ? repairRes.roundedPrice : repairRes.price;
   // Estimated Labor Field = everything except raw parts cost (tax, markup, labor, commission, financing)
   const estimatedLaborField = totalPrice - partsTotal;
 
@@ -178,14 +159,10 @@ export default function RepairCalculator() {
     ? (burdenedLaborCost + burdenedCommission) / totalLaborHours
     : 0;
 
-  const highestTechRateVal = parseFloat(highestTechRate) || 0;
-  const techLaborCost = laborMode === "percent"
-    ? 0
-    : highestTechRateVal * laborHoursVal * numTechsVal;
-  const burdenedTechLabor = techLaborCost * (1 + burdenRate);
-  const cogs = subtotal1 + burdenedTechLabor + burdenedCommission;
-  const grossMargin = totalPrice - cogs;
-  const grossMarginPercent = totalPrice > 0 ? (grossMargin / totalPrice) * 100 : 0;
+  const burdenedTechLabor = repairRes.techLaborBurdened;
+  const cogs = repairRes.cogs;
+  const grossMargin = repairRes.grossMarginAmount;
+  const grossMarginPercent = repairRes.grossMarginPercent;
 
   const formatPercent = (val: number) => `${val.toFixed(2)}%`;
 
