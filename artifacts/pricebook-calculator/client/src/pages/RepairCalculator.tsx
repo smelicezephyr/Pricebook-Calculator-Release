@@ -130,6 +130,8 @@ export default function RepairCalculator() {
     laborBurdenPercent: workspaceBurdenPct,
     commissionPercent: parseFloat(commissionPercent) || 0,
     financingFeePercent: parseFloat(financingFeePercent) || 0,
+    financingRecoveryPolicy: settings?.financingRecoveryPolicy ?? "legacy",
+    financingReportingPolicy: settings?.financingReportingPolicy ?? "legacy",
     afterHours,
     afterHoursPricingMultiplier,
     roundUp,

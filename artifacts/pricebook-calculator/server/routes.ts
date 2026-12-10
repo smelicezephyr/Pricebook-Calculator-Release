@@ -194,10 +194,10 @@ export async function registerRoutes(
     const id = Number(req.params.id);
     if (isNaN(id)) return res.status(400).json({ message: "Invalid user ID" });
     const { pushPermission } = req.body;
-    if (!["both", "reprice_only", "add_new_only"].includes(pushPermission)) {
+    if (!["both", "reprice_only", "add_new_only", "none"].includes(pushPermission)) {
       return res.status(400).json({ message: "Invalid push permission" });
     }
-    const validPermission = pushPermission as "both" | "reprice_only" | "add_new_only";
+    const validPermission = pushPermission as "both" | "reprice_only" | "add_new_only" | "none";
     const {rows:[membership]}=await pool.query("UPDATE workspace_memberships SET push_permission=$3 WHERE user_id=$1 AND workspace_id=$2 RETURNING role,app_role",
       [id,req.workspace!.id,validPermission]);
     if(!membership)return res.status(403).json({message:"User is not a member of the selected workspace."});
@@ -1342,7 +1342,7 @@ export async function registerRoutes(
     if (!(await canAccessTenant(req, tenantId))) {
       return res.status(403).json({ message: "You don't have access to this tenant" });
     }
-    if (req.user?.role !== "admin" && req.user?.pushPermission === "reprice_only") {
+    if (req.user?.role !== "admin" && (req.user?.pushPermission === "reprice_only" || req.user?.pushPermission === "none")) {
       return res.status(403).json({ message: "You don't have permission to add new tasks" });
     }
     try {
@@ -1837,6 +1837,11 @@ export async function registerRoutes(
     const commissionBurdenPercent = clientCommissionBurdenPercent ?? 20;
     const financingFeePercent = clientFinancingFeePercent ?? 6;
 
+    const wsSettings = await storage.getSettings(req.workspace!.id);
+    const additionalCostPolicy = wsSettings.additionalCostPolicy ?? "pass_through";
+    const financingRecoveryPolicy = wsSettings.financingRecoveryPolicy ?? "legacy";
+    const financingReportingPolicy = wsSettings.financingReportingPolicy ?? "legacy";
+
     const validation = validateSystemPricingConfig({
       calculationMode,
       targetMePercent,
@@ -1850,6 +1855,8 @@ export async function registerRoutes(
       commissionPercent,
       commissionBurdenPercent,
       financingFeePercent,
+      financingRecoveryPolicy,
+      financingReportingPolicy,
     });
     if (!validation.valid) {
       return res.status(400).json({ message: validation.errors[0], errors: validation.errors });
@@ -1862,7 +1869,7 @@ export async function registerRoutes(
     if (!(await canAccessTenant(req, tenantId))) {
       return res.status(403).json({ message: "You don't have access to this tenant" });
     }
-    if (req.user?.role !== "admin" && req.user?.pushPermission === "add_new_only") {
+    if (req.user?.role !== "admin" && (req.user?.pushPermission === "add_new_only" || req.user?.pushPermission === "none")) {
       return res.status(403).json({ message: "You don't have permission to reprice the pricebook" });
     }
 
@@ -1885,6 +1892,9 @@ export async function registerRoutes(
       roundUp: shouldRoundUp,
       skipZeroEquipment,
       zeroEquipmentSetZeroPrice,
+      additionalCostPolicy,
+      financingRecoveryPolicy,
+      financingReportingPolicy,
       concurrency: clientConcurrency !== undefined ? resolveUpdateConcurrency(Number(clientConcurrency)) : undefined,
       adaptiveConcurrency: clientAdaptiveConcurrency !== undefined ? Boolean(clientAdaptiveConcurrency) : true,
     };
@@ -1994,9 +2004,13 @@ export async function registerRoutes(
     if (!(await canAccessTenant(req, tenantId))) {
       return res.status(403).json({ message: "You don't have access to this tenant" });
     }
-    if (req.user?.role !== "admin" && req.user?.pushPermission === "add_new_only") {
+    if (req.user?.role !== "admin" && (req.user?.pushPermission === "add_new_only" || req.user?.pushPermission === "none")) {
       return res.status(403).json({ message: "You don't have permission to reprice the pricebook" });
     }
+
+    const wsSettings = await storage.getSettings(req.workspace!.id);
+    const financingRecoveryPolicy = wsSettings.financingRecoveryPolicy ?? "legacy";
+    const financingReportingPolicy = wsSettings.financingReportingPolicy ?? "legacy";
 
     const salesTaxPercent = clientSalesTaxPercent ?? 6.35;
     const laborMode = clientLaborMode || 'hours';
@@ -2038,6 +2052,8 @@ export async function registerRoutes(
       laborBurdenPercent,
       commissionPercent,
       financingFeePercent,
+      financingRecoveryPolicy,
+      financingReportingPolicy,
     });
     if (!validation.valid) {
       return res.status(400).json({ message: validation.errors[0], errors: validation.errors });
@@ -2066,6 +2082,8 @@ export async function registerRoutes(
       zeroEquipmentSetZeroPrice: false,
       afterHours,
       afterHoursPricingMultiplier: afterHours ? (tenant.afterHoursMultiplier ?? 1.5) : 1,
+      financingRecoveryPolicy,
+      financingReportingPolicy,
       concurrency: clientConcurrency !== undefined ? resolveUpdateConcurrency(Number(clientConcurrency)) : undefined,
       adaptiveConcurrency: clientAdaptiveConcurrency !== undefined ? Boolean(clientAdaptiveConcurrency) : true,
     };
@@ -2403,7 +2421,7 @@ export async function registerRoutes(
       if (!(await canAccessTenant(req, historyItem.tenantId))) {
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
-      if (req.user?.role !== "admin" && req.user?.pushPermission === "add_new_only") {
+      if (req.user?.role !== "admin" && (req.user?.pushPermission === "add_new_only" || req.user?.pushPermission === "none")) {
         return res.status(403).json({ message: "You don't have permission to reprice the pricebook" });
       }
 

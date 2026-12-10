@@ -18,6 +18,9 @@ import {
   calculateRepairPrice,
   type SystemCalculationMode,
   type RepairCalculationMode,
+  type AdditionalCostPolicy,
+  type FinancingRecoveryPolicy,
+  type FinancingReportingPolicy,
 } from "@shared/pricing";
 import { sendPushCompleteNotification } from "./email";
 
@@ -61,6 +64,9 @@ export interface PersistedJobParams {
   skipNoMaterials?: boolean;
   afterHours?: boolean;
   afterHoursPricingMultiplier?: number;
+  additionalCostPolicy?: AdditionalCostPolicy;
+  financingRecoveryPolicy?: FinancingRecoveryPolicy;
+  financingReportingPolicy?: FinancingReportingPolicy;
   concurrency?: number;
   adaptiveConcurrency?: boolean;
 }
@@ -136,6 +142,9 @@ export interface PushParams {
   financingFeePercent: number;
   skipZeroEquipment?: boolean;
   zeroEquipmentSetZeroPrice?: boolean;
+  additionalCostPolicy?: AdditionalCostPolicy;
+  financingRecoveryPolicy?: FinancingRecoveryPolicy;
+  financingReportingPolicy?: FinancingReportingPolicy;
   concurrency?: number;
   adaptiveConcurrency?: boolean;
 }
@@ -160,6 +169,9 @@ export interface RepairPushParams {
   skipNoMaterials?: boolean;
   afterHours?: boolean;
   afterHoursPricingMultiplier?: number;
+  additionalCostPolicy?: AdditionalCostPolicy;
+  financingRecoveryPolicy?: FinancingRecoveryPolicy;
+  financingReportingPolicy?: FinancingReportingPolicy;
   concurrency?: number;
   adaptiveConcurrency?: boolean;
 }
@@ -794,6 +806,9 @@ export async function processPush(
         commissionPercent,
         commissionBurdenPercent,
         financingFeePercent,
+        additionalCostPolicy: params.additionalCostPolicy,
+        financingRecoveryPolicy: params.financingRecoveryPolicy,
+        financingReportingPolicy: params.financingReportingPolicy,
         roundUp,
       });
 
@@ -1110,6 +1125,8 @@ export async function processRepairPush(
         financingFeePercent,
         afterHours,
         afterHoursPricingMultiplier,
+        financingRecoveryPolicy: params.financingRecoveryPolicy,
+        financingReportingPolicy: params.financingReportingPolicy,
         roundUp,
       });
 
@@ -1343,6 +1360,8 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
             afterHoursPricingMultiplier:
               persistedParams.afterHoursPricingMultiplier ??
               (persistedParams.afterHours ? tenant.afterHoursMultiplier ?? 1.5 : 1),
+            financingRecoveryPolicy: persistedParams.financingRecoveryPolicy ?? "legacy",
+            financingReportingPolicy: persistedParams.financingReportingPolicy ?? "legacy",
             concurrency: persistedParams.concurrency,
             adaptiveConcurrency: persistedParams.adaptiveConcurrency ?? true,
           },
@@ -1378,6 +1397,9 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
               persistedParams.financingFeePercent ?? parseFloat(historyItem.financingFeePercent),
             skipZeroEquipment: persistedParams.skipZeroEquipment ?? historyItem.skipZeroEquipment ?? false,
             zeroEquipmentSetZeroPrice: persistedParams.zeroEquipmentSetZeroPrice ?? false,
+            additionalCostPolicy: persistedParams.additionalCostPolicy ?? "pass_through",
+            financingRecoveryPolicy: persistedParams.financingRecoveryPolicy ?? "legacy",
+            financingReportingPolicy: persistedParams.financingReportingPolicy ?? "legacy",
             concurrency: persistedParams.concurrency,
             adaptiveConcurrency: persistedParams.adaptiveConcurrency ?? true,
           },

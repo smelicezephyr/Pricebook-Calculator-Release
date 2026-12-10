@@ -17,7 +17,7 @@ declare global {
       name: string;
       avatarUrl: string | null;
       role: "everyone" | "user" | "manager" | "admin";
-      pushPermission: "both" | "reprice_only" | "add_new_only";
+      pushPermission: "both" | "reprice_only" | "add_new_only" | "none";
       emailNotifications: boolean;
       createdAt: Date | null;
     }

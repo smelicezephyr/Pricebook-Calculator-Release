@@ -62,6 +62,11 @@ const INITIAL_PRICING_FORM_DEFAULTS = {
   laborBurdenPercent: String(PRICING_DEFAULTS.LABOR_BURDEN_PCT),
   commissionBurdenPercent: String(PRICING_DEFAULTS.LABOR_BURDEN_PCT),
   targetOperatingProfitPercent: String(PRICING_DEFAULTS.TARGET_OPERATING_PROFIT_PCT),
+  additionalCostPolicy: "pass_through" as const,
+  financingRecoveryPolicy: "legacy" as const,
+  financingReportingPolicy: "legacy" as const,
+  serviceCodePrefix: "",
+  requirePriceReveal: false,
 };
 
 export default function Settings() {
@@ -113,6 +118,11 @@ export default function Settings() {
         laborBurdenPercent: settings.laborBurdenPercent ?? INITIAL_PRICING_FORM_DEFAULTS.laborBurdenPercent,
         commissionBurdenPercent: settings.commissionBurdenPercent ?? INITIAL_PRICING_FORM_DEFAULTS.commissionBurdenPercent,
         targetOperatingProfitPercent: settings.targetOperatingProfitPercent ?? INITIAL_PRICING_FORM_DEFAULTS.targetOperatingProfitPercent,
+        additionalCostPolicy: settings.additionalCostPolicy ?? "pass_through",
+        financingRecoveryPolicy: settings.financingRecoveryPolicy ?? "legacy",
+        financingReportingPolicy: settings.financingReportingPolicy ?? "legacy",
+        serviceCodePrefix: settings.serviceCodePrefix ?? "",
+        requirePriceReveal: settings.requirePriceReveal ?? false,
       });
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -702,6 +712,114 @@ export default function Settings() {
                           <span className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground">%</span>
                         </div>
                       </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+              </div>
+            </div>
+
+            {/* Financial Policies & Workflow Preferences (Phase 2) */}
+            <div className="p-6 border-b border-border">
+              <h2 className="text-lg font-semibold mb-1 text-primary">Financial Policies &amp; Workflow Preferences</h2>
+              <p className="text-sm text-muted-foreground mb-5">
+                Configure how additional direct job costs and financing fees participate in pricing and gross margin reporting. Changes apply to new calculations and pushes without altering historical records.
+              </p>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-6">
+                <FormField
+                  control={form.control}
+                  name="additionalCostPolicy"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>Additional Direct Costs</FormLabel>
+                      <Select onValueChange={field.onChange} value={field.value ?? "pass_through"}>
+                        <FormControl>
+                          <SelectTrigger data-testid="select-additional-cost-policy">
+                            <SelectValue />
+                          </SelectTrigger>
+                        </FormControl>
+                        <SelectContent>
+                          <SelectItem value="margin_inclusive">Margin-Inclusive (apply Target GM)</SelectItem>
+                          <SelectItem value="pass_through">Pass-Through (recover at cost)</SelectItem>
+                        </SelectContent>
+                      </Select>
+                      <FormDescription>
+                        Controls whether subcontractor, crane, and permit costs participate in the System GM target margin solve.
+                      </FormDescription>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
+                  name="financingRecoveryPolicy"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>Financing Cost Recovery</FormLabel>
+                      <Select onValueChange={field.onChange} value={field.value ?? "legacy"}>
+                        <FormControl>
+                          <SelectTrigger data-testid="select-financing-recovery-policy">
+                            <SelectValue />
+                          </SelectTrigger>
+                        </FormControl>
+                        <SelectContent>
+                          <SelectItem value="recover">Recover in Selling Price</SelectItem>
+                          <SelectItem value="exclude">Exclude from Selling Price</SelectItem>
+                          <SelectItem value="legacy">Method-Specific (Legacy)</SelectItem>
+                        </SelectContent>
+                      </Select>
+                      <FormDescription>
+                        Controls whether financing fees are built into the selling-price denominator.
+                      </FormDescription>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
+                  name="financingReportingPolicy"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>Financing Margin Reporting</FormLabel>
+                      <Select onValueChange={field.onChange} value={field.value ?? "legacy"}>
+                        <FormControl>
+                          <SelectTrigger data-testid="select-financing-reporting-policy">
+                            <SelectValue />
+                          </SelectTrigger>
+                        </FormControl>
+                        <SelectContent>
+                          <SelectItem value="include_in_cogs">Include in Gross Margin (COGS)</SelectItem>
+                          <SelectItem value="separate_expense">Report Separately (Post-Financing Contribution)</SelectItem>
+                          <SelectItem value="legacy">Method-Specific (Legacy)</SelectItem>
+                        </SelectContent>
+                      </Select>
+                      <FormDescription>
+                        Controls whether financing reduces reported Gross Margin or is displayed separately.
+                      </FormDescription>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <FormField
+                  control={form.control}
+                  name="serviceCodePrefix"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>Service Code Prefix (Optional)</FormLabel>
+                      <FormControl>
+                        <Input
+                          {...field}
+                          value={field.value ?? ""}
+                          placeholder="e.g., HVAC- or REP-"
+                          maxLength={20}
+                          data-testid="input-service-code-prefix"
+                        />
+                      </FormControl>
+                      <FormDescription>
+                        Optional prefix suggested when creating new ServiceTitan pricebook tasks.
+                      </FormDescription>
                       <FormMessage />
                     </FormItem>
                   )}

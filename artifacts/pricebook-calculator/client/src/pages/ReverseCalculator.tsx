@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { PRICING_DEFAULTS } from "@shared/schema";
+import { calculateReverseSystemPrice, calculateReverseRepairPrice } from "@shared/pricing";
 import { useSettings } from "@/hooks/use-settings";
 import { useCalculatorState } from "@/contexts/CalculatorContext";
 import { InputMoney } from "@/components/InputMoney";
@@ -117,47 +118,52 @@ export default function ReverseCalculator() {
   useEffect(() => {
     if (!settings) return;
 
-    const salesTaxRate = parseFloat(salesTaxPercent) / 100;
-    const tax = (matVal + equipVal) * salesTaxRate;
-    const totalMe = matVal + equipVal + tax;
     const totalOtherCogs = subVal + craneVal + permitVal;
-
-    const discountInput = parseFloat(discount) || 0;
-    const discountVal = discountMode === 'percent' ? priceVal * discountInput / 100 : discountInput;
-    const price = Math.max(0, priceVal - discountVal);
-
-    const commissionRate = parseFloat(commissionPercent) / 100;
-    const commissionBurdenRate = parseFloat(settings.commissionBurdenPercent) / 100;
-    const commissionCost = (price * commissionRate) * (1 + commissionBurdenRate);
-
-    const financingRate = parseFloat(financingFeePercent) / 100;
-    const financingCost = price * financingRate;
-
-    let laborCost = 0;
-    const laborBurdenRate = parseFloat(settings.laborBurdenPercent) / 100;
-    const numTechsVal = Math.max(1, parseFloat(numTechs) || 1);
-
-    if (laborMode === 'hours') {
-      const hourlyRate = parseFloat(settings.laborHourlyRate);
-      laborCost = (hoursVal * numTechsVal * hourlyRate) * (1 + laborBurdenRate);
-    } else {
-      const laborPercentRate = (parseFloat(laborPercent) || 0) / 100;
-      laborCost = (price * laborPercentRate) * (1 + laborBurdenRate);
-    }
-
-    const estimatedLabor = laborCost + commissionCost + tax + financingCost;
-    const totalAllCogs = totalMe + commissionCost + financingCost + laborCost + totalOtherCogs;
     const oemRebateVal = parseFloat(oemRebate) || 0;
     const utilityRebateVal = parseFloat(utilityRebate) || 0;
-    const totalRebates = oemRebateVal + utilityRebateVal;
-    const effectiveRevenue = price + totalRebates;
-    const grossMarginAmount = effectiveRevenue - totalAllCogs;
-    const grossMarginPercent = effectiveRevenue > 0 ? (grossMarginAmount / effectiveRevenue) * 100 : 0;
-    const mePercent = effectiveRevenue > 0 ? (totalMe / effectiveRevenue) * 100 : 0;
+    const res = calculateReverseSystemPrice({
+      sellingPrice: priceVal,
+      materialsCost: matVal,
+      equipmentCost: equipVal,
+      salesTaxPercent: parseFloat(salesTaxPercent) || 0,
+      laborMode,
+      laborHours: hoursVal,
+      laborHourlyRate: parseFloat(settings.laborHourlyRate) || 0,
+      numTechs: Math.max(1, parseFloat(numTechs) || 1),
+      laborPercent: parseFloat(laborPercent) || 0,
+      laborBurdenPercent: parseFloat(settings.laborBurdenPercent) || 0,
+      commissionPercent: parseFloat(commissionPercent) || 0,
+      commissionBurdenPercent: parseFloat(settings.commissionBurdenPercent) || 0,
+      financingFeePercent: parseFloat(financingFeePercent) || 0,
+      otherCogs: totalOtherCogs,
+      rebates: oemRebateVal + utilityRebateVal,
+      discount: parseFloat(discount) || 0,
+      discountMode,
+      additionalCostPolicy: settings.additionalCostPolicy ?? "pass_through",
+      financingRecoveryPolicy: settings.financingRecoveryPolicy ?? "legacy",
+      financingReportingPolicy: settings.financingReportingPolicy ?? "legacy",
+    });
 
     setSystemResults({
-      breakdown: { materials: matVal, equipment: equipVal, tax, commission: commissionCost, financing: financingCost, laborCost, subcontractor: subVal, crane: craneVal, permit: permitVal, oemRebate: oemRebateVal, utilityRebate: utilityRebateVal },
-      metrics: { grossMarginPercent, grossMarginAmount, mePercent, estimatedLabor }
+      breakdown: {
+        materials: matVal,
+        equipment: equipVal,
+        tax: res.tax,
+        commission: res.commissionCost,
+        financing: res.financingCost,
+        laborCost: res.laborCost,
+        subcontractor: subVal,
+        crane: craneVal,
+        permit: permitVal,
+        oemRebate: oemRebateVal,
+        utilityRebate: utilityRebateVal,
+      },
+      metrics: {
+        grossMarginPercent: res.grossMarginPercent,
+        grossMarginAmount: res.grossMarginAmount,
+        mePercent: res.mePercent,
+        estimatedLabor: res.estimatedLabor,
+      },
     });
   }, [priceVal, matVal, equipVal, hoursVal, numTechs, laborPercent, laborMode, salesTaxPercent, discount, discountMode, subVal, craneVal, permitVal, oemRebate, utilityRebate, settings, commissionPercent, financingFeePercent]);
 
@@ -175,45 +181,40 @@ export default function ReverseCalculator() {
   const repairCommissionRate = (parseFloat(repairCommissionPercent) || 0) / 100;
   const repairFinancingRate = (parseFloat(repairFinancingFeePercent) || 0) / 100;
 
-  const repairSalesTax = repairPartsTotal * repairTaxRate;
-  const repairSubtotal1 = repairPartsTotal + repairSalesTax;
+  const revRepair = calculateReverseRepairPrice({
+    sellingPrice: repairPriceVal,
+    partsCost: repairPartsTotal,
+    salesTaxPercent: parseFloat(repairSalesTaxPercent) || 0,
+    laborMode: repairLaborMode,
+    laborHours: repairLaborHoursVal,
+    highestTechRate: repairHighestTechRateVal,
+    laborBurdenPercent: workspaceBurdenPct,
+    commissionPercent: parseFloat(repairCommissionPercent) || 0,
+    financingFeePercent: parseFloat(repairFinancingFeePercent) || 0,
+    financingRecoveryPolicy: settings?.financingRecoveryPolicy ?? "legacy",
+    financingReportingPolicy: settings?.financingReportingPolicy ?? "legacy",
+  });
+
+  const repairSalesTax = revRepair.salesTax;
+  const repairSubtotal1 = revRepair.subtotal1;
   const repairMarkupAmount = repairSubtotal1 * repairMarkupRate;
   const repairMaterialsCost = repairSubtotal1 + repairMarkupAmount;
+  const repairDirectLaborCost = revRepair.directLaborCost;
+  const repairLaborBurden = revRepair.laborBurden;
+  const repairBurdenedLaborCost = revRepair.burdenedLaborCost;
+  const repairDirectCommission = revRepair.directCommission;
+  const repairCommissionBurden = revRepair.commissionBurden;
+  const repairBurdenedCommission = revRepair.burdenedCommission;
+  const repairFinancingFee = revRepair.financingFee;
 
-  let repairDirectLaborCost: number;
-  let repairLaborBurden: number;
-  let repairBurdenedLaborCost: number;
-  let repairDirectCommission: number;
-  let repairCommissionBurden: number;
-  let repairBurdenedCommission: number;
-  let repairFinancingFee: number;
-
-  if (repairLaborMode === "percent") {
-    repairDirectLaborCost = 0;
-    repairLaborBurden = 0;
-    repairBurdenedLaborCost = 0;
-    repairDirectCommission = repairPriceVal * repairCommissionRate;
-    repairCommissionBurden = repairDirectCommission * repairBurdenRate;
-    repairBurdenedCommission = repairDirectCommission + repairCommissionBurden;
-    repairFinancingFee = repairPriceVal * repairFinancingRate;
-  } else {
-    repairDirectLaborCost = repairHighestTechRateVal * repairLaborHoursVal;
-    repairLaborBurden = repairDirectLaborCost * repairBurdenRate;
-    repairBurdenedLaborCost = repairDirectLaborCost + repairLaborBurden;
-    repairDirectCommission = repairPriceVal * repairCommissionRate;
-    repairCommissionBurden = repairDirectCommission * repairBurdenRate;
-    repairBurdenedCommission = repairDirectCommission + repairCommissionBurden;
-    repairFinancingFee = repairPriceVal * repairFinancingRate;
-  }
-
-  const repairCogs = repairSubtotal1 + repairBurdenedLaborCost;
-  const repairTotalCosts = repairCogs + repairFinancingFee;
-  const repairGrossMargin = repairPriceVal - repairCogs;
-  const repairGrossMarginPercent = repairPriceVal > 0 ? (repairGrossMargin / repairPriceVal) * 100 : 0;
+  const repairCogs = revRepair.totalCogs;
+  const repairTotalCosts = revRepair.effectiveFinancing.includeInCogs ? repairCogs : repairCogs + repairFinancingFee;
+  const repairGrossMargin = revRepair.grossMarginAmount;
+  const repairGrossMarginPercent = revRepair.grossMarginPercent;
   const repairMePercent = repairPriceVal > 0 ? (repairSubtotal1 / repairPriceVal) * 100 : 0;
 
   // Forward-calculated price: what the Repair Calculator would compute from these same inputs
-  const repairFwdDenominator = 1 - repairCommissionRate * (1 + repairBurdenRate) - repairFinancingRate;
+  const repairFwdDenominator = 1 - repairCommissionRate * (1 + repairBurdenRate) - (revRepair.effectiveFinancing.recoverInPrice ? repairFinancingRate : 0);
   const repairFwdSubtotal3 = repairMaterialsCost + repairBurdenedLaborCost;
   const repairCalculatedPrice = repairFwdDenominator > 0 ? repairFwdSubtotal3 / repairFwdDenominator : repairFwdSubtotal3;
 

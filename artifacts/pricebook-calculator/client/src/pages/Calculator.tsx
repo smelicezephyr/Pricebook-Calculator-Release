@@ -135,6 +135,9 @@ export default function Calculator() {
       rebates: oemRebateVal + utilityRebateVal,
       discount: parseFloat(discount) || 0,
       discountMode,
+      additionalCostPolicy: settings.additionalCostPolicy ?? "pass_through",
+      financingRecoveryPolicy: settings.financingRecoveryPolicy ?? "legacy",
+      financingReportingPolicy: settings.financingReportingPolicy ?? "legacy",
       roundUp,
     });
 

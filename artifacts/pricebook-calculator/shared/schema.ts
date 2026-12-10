@@ -65,7 +65,7 @@ export const users = pgTable("users", {
   name: text("name").notNull(),
   avatarUrl: text("avatar_url"),
   role: text("role", { enum: ["everyone", "user", "manager", "admin"] }).notNull().default("everyone"),
-  pushPermission: text("push_permission", { enum: ["both", "reprice_only", "add_new_only"] }).notNull().default("both"),
+  pushPermission: text("push_permission", { enum: ["both", "reprice_only", "add_new_only", "none"] }).notNull().default("both"),
   emailNotifications: boolean("email_notifications").notNull().default(false),
   createdAt: timestamp("created_at").defaultNow(),
 });
@@ -94,7 +94,7 @@ export const workspaceMemberships = pgTable("workspace_memberships", {
   userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
   role: text("role", { enum: ["owner", "admin", "member"] }).notNull().default("owner"),
   appRole: text("app_role", { enum: ["everyone", "user", "manager", "admin"] }),
-  pushPermission: text("push_permission", { enum: ["both", "reprice_only", "add_new_only"] }).notNull().default("reprice_only"),
+  pushPermission: text("push_permission", { enum: ["both", "reprice_only", "add_new_only", "none"] }).notNull().default("reprice_only"),
   createdAt: timestamp("created_at").defaultNow(),
 }, (table) => ({
   uniqueWorkspaceUser: uniqueIndex("unique_workspace_user").on(table.workspaceId, table.userId),
@@ -252,6 +252,16 @@ export const settings = pgTable("settings", {
   targetOverheadPercent: numeric("target_overhead_percent").notNull().default("35.00"),
   targetOperatingProfitPercent: numeric("target_operating_profit_percent").notNull().default("14.00"),
   laborRateRoundingIncrement: numeric("labor_rate_rounding_increment").notNull().default("5"),
+
+  // Phase 2 Configurable Financial Policies (DB defaults preserve existing workspaces' historical behavior;
+  // newly created workspaces explicitly receive margin_inclusive / recover / include_in_cogs)
+  additionalCostPolicy: text("additional_cost_policy", { enum: ["margin_inclusive", "pass_through"] }).notNull().default("pass_through"),
+  financingRecoveryPolicy: text("financing_recovery_policy", { enum: ["legacy", "recover", "exclude"] }).notNull().default("legacy"),
+  financingReportingPolicy: text("financing_reporting_policy", { enum: ["legacy", "include_in_cogs", "separate_expense"] }).notNull().default("legacy"),
+
+  // Optional workspace workflow preferences
+  serviceCodePrefix: text("service_code_prefix").notNull().default(""),
+  requirePriceReveal: boolean("require_price_reveal").notNull().default(false),
 }, (table) => ({
   uniqueWorkspaceSettings: uniqueIndex("unique_workspace_settings").on(table.workspaceId),
 }));
@@ -350,6 +360,11 @@ export const quotes = pgTable("quotes", {
   // After Hours flag — set when the repair was priced with After Hours mode on
   afterHours: boolean("after_hours").notNull().default(false),
 
+  // Immutable Phase 2 calculation snapshot & versioning (prevents silent recalculation of historical quotes)
+  calculationMode: text("calculation_mode"),
+  formulaVersion: text("formula_version"),
+  calculationSnapshot: text("calculation_snapshot"),
+
   createdAt: timestamp("created_at").defaultNow(),
 });
 
@@ -369,6 +384,14 @@ export const PRICING_DEFAULTS = {
   TARGET_OPERATING_PROFIT_PCT: 14, // initial default percentage (14 = 14%)
   LABOR_BURDEN_PCT: 20,            // initial default percentage (20 = 20%)
 } as const;
+
+// Initial financial policy defaults applied explicitly when creating new commercial workspaces.
+// Existing workspaces retain their DB defaults (pass_through / legacy) until an administrator updates them.
+export const NEW_WORKSPACE_FINANCIAL_POLICY_DEFAULTS = {
+  additionalCostPolicy: "margin_inclusive" as const,
+  financingRecoveryPolicy: "recover" as const,
+  financingReportingPolicy: "include_in_cogs" as const,
+};
 
 export const insertSettingsSchema = createInsertSchema(settings).omit({
   id: true,

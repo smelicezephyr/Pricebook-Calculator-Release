@@ -13,6 +13,7 @@ import {
   tenantLaborRates,
   platformConnectionHealth,
   loginEvents,
+  NEW_WORKSPACE_FINANCIAL_POLICY_DEFAULTS,
   type Settings,
   type InsertSettings,
   type Quote,
@@ -99,7 +100,7 @@ export interface IStorage {
   }): Promise<User>;
   listUsers(): Promise<User[]>;
   updateUserRole(id: number, role: "everyone" | "user" | "manager" | "admin"): Promise<User>;
-  updateUserPushPermission(id: number, pushPermission: "both" | "reprice_only" | "add_new_only"): Promise<User>;
+  updateUserPushPermission(id: number, pushPermission: "both" | "reprice_only" | "add_new_only" | "none"): Promise<User>;
   deleteUser(id: number): Promise<void>;
   getUserTenantIds(userId: number): Promise<number[]>;
   setUserTenantAccess(userId: number, tenantIds: number[]): Promise<void>;
@@ -172,7 +173,7 @@ export class DatabaseStorage implements IStorage {
         .set({ workspaceId })
         .where(eq(settings.id, userSettings.id));
     } else {
-      await tx.insert(settings).values({ workspaceId, userId });
+      await tx.insert(settings).values({ workspaceId, userId, ...NEW_WORKSPACE_FINANCIAL_POLICY_DEFAULTS });
     }
   }
 
@@ -398,7 +399,7 @@ export class DatabaseStorage implements IStorage {
       .limit(1);
     if (!workspace) throw new Error("Workspace not found.");
     const [created] = await db.insert(settings)
-      .values({ workspaceId, userId: workspace.ownerUserId })
+      .values({ workspaceId, userId: workspace.ownerUserId, ...NEW_WORKSPACE_FINANCIAL_POLICY_DEFAULTS })
       .returning();
     return created;
   }
@@ -782,7 +783,7 @@ export class DatabaseStorage implements IStorage {
     return updated;
   }
 
-  async updateUserPushPermission(id: number, pushPermission: "both" | "reprice_only" | "add_new_only"): Promise<User> {
+  async updateUserPushPermission(id: number, pushPermission: "both" | "reprice_only" | "add_new_only" | "none"): Promise<User> {
     const [updated] = await db.update(users)
       .set({ pushPermission })
       .where(eq(users.id, id))

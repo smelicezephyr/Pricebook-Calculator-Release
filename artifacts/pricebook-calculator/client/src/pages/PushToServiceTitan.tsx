@@ -396,6 +396,9 @@ export default function PushToServiceTitan() {
       commissionPercent: parseFloat(commissionPercent) || 0,
       commissionBurdenPercent: parseFloat(commissionBurdenPercent) || 0,
       financingFeePercent: parseFloat(financingFeePercent) || 0,
+      additionalCostPolicy: settings?.additionalCostPolicy ?? "pass_through",
+      financingRecoveryPolicy: settings?.financingRecoveryPolicy ?? "legacy",
+      financingReportingPolicy: settings?.financingReportingPolicy ?? "legacy",
       roundUp,
     });
     const commissionRate = (parseFloat(commissionPercent) || 0) / 100;
@@ -472,6 +475,8 @@ export default function PushToServiceTitan() {
       laborBurdenPercent: safeNum(settings?.laborBurdenPercent, PRICING_DEFAULTS.LABOR_BURDEN_PCT),
       commissionPercent: parseFloat(repairCommissionPercent) || 0,
       financingFeePercent: parseFloat(repairFinancingFeePercent) || 0,
+      financingRecoveryPolicy: settings?.financingRecoveryPolicy ?? "legacy",
+      financingReportingPolicy: settings?.financingReportingPolicy ?? "legacy",
       roundUp,
     });
     return {

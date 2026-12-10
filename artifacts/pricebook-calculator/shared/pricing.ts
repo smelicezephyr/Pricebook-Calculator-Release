@@ -1,25 +1,80 @@
 /**
- * Shared pure financial pricing and validation engine for all four Pricebook Calculator workflows:
+ * Shared pure financial pricing, reverse-pricing, and validation engine for all four Pricebook Calculator workflows:
  * 1. System Target M&E
  * 2. System Target GM
  * 3. Repair Material Markup
  * 4. Repair Target GM
  *
- * Used identically by bulk pushes, new task previews/creation, retries, and regression tests.
+ * Phase 2 supports customer-configurable financial policies:
+ * - additionalCostPolicy: "margin_inclusive" | "pass_through"
+ * - financingRecoveryPolicy: "legacy" | "recover" | "exclude"
+ * - financingReportingPolicy: "legacy" | "include_in_cogs" | "separate_expense"
+ *
+ * Used identically by standalone calculators, Reverse Calculator, bulk pushes, new task previews/creation,
+ * retries, and regression tests.
  */
 
-export const PRICING_FORMULA_VERSION = "2026-12-phase1-v1" as const;
+export const PRICING_FORMULA_VERSION = "2026-12-phase2-v1" as const;
+export const LEGACY_PHASE1_FORMULA_VERSION = "2026-12-phase1-v1" as const;
 
 export type SystemCalculationMode = "me" | "gm";
 export type RepairCalculationMode = "markup" | "gm";
 export type AnyCalculationMode = SystemCalculationMode | RepairCalculationMode;
+
+export type AdditionalCostPolicy = "margin_inclusive" | "pass_through";
+export type FinancingRecoveryPolicy = "legacy" | "recover" | "exclude";
+export type FinancingReportingPolicy = "legacy" | "include_in_cogs" | "separate_expense";
+
+export interface FinancialPolicyConfig {
+  additionalCostPolicy?: AdditionalCostPolicy;
+  financingRecoveryPolicy?: FinancingRecoveryPolicy;
+  financingReportingPolicy?: FinancingReportingPolicy;
+}
+
+export interface EffectiveFinancingPolicy {
+  recoverInPrice: boolean;
+  includeInCogs: boolean;
+}
+
+/**
+ * Resolves the effective financing behavior for a given workflow while preserving
+ * exact historical method-specific semantics when policy is "legacy".
+ */
+export function resolveEffectiveFinancingPolicy(
+  workflow: "system_me" | "system_gm" | "repair_markup" | "repair_gm",
+  recoveryPolicy: FinancingRecoveryPolicy = "legacy",
+  reportingPolicy: FinancingReportingPolicy = "legacy",
+): EffectiveFinancingPolicy {
+  let recoverInPrice: boolean;
+  if (recoveryPolicy === "recover") {
+    // In System M&E, selling price is defined by totalMe / targetMeRate; financing does not alter the M&E target definition.
+    recoverInPrice = workflow !== "system_me";
+  } else if (recoveryPolicy === "exclude") {
+    recoverInPrice = false;
+  } else {
+    // "legacy": System GM and Repair Markup recover financing in denominator; System M&E and Repair GM do not.
+    recoverInPrice = workflow === "system_gm" || workflow === "repair_markup";
+  }
+
+  let includeInCogs: boolean;
+  if (reportingPolicy === "include_in_cogs") {
+    includeInCogs = true;
+  } else if (reportingPolicy === "separate_expense") {
+    includeInCogs = false;
+  } else {
+    // "legacy": System workflows include financing in COGS; Repair workflows report financing separately.
+    includeInCogs = workflow === "system_me" || workflow === "system_gm";
+  }
+
+  return { recoverInPrice, includeInCogs };
+}
 
 export interface ValidationResult {
   valid: boolean;
   errors: string[];
 }
 
-export interface SystemPricingInput {
+export interface SystemPricingInput extends FinancialPolicyConfig {
   calculationMode: SystemCalculationMode;
   materialsCost: number;
   equipmentCost: number;
@@ -55,13 +110,18 @@ export interface SystemPricingResult {
   estimatedLabor: number;
   roundedEstimatedLabor: number;
   totalCogs: number;
+  effectiveRevenue: number;
   grossMarginAmount: number;
   grossMarginPercent: number;
+  postFinancingContribution: number;
+  postFinancingMarginPercent: number;
   mePercent: number;
   denominator: number;
+  effectiveFinancing: EffectiveFinancingPolicy;
+  effectiveAdditionalCostPolicy: AdditionalCostPolicy;
 }
 
-export interface RepairPricingInput {
+export interface RepairPricingInput extends FinancialPolicyConfig {
   calculationMode: RepairCalculationMode;
   partsCost: number;
   materialMarkupPercent?: number;
@@ -103,8 +163,11 @@ export interface RepairPricingResult {
   cogs: number;
   grossMarginAmount: number;
   grossMarginPercent: number;
+  postFinancingContribution: number;
+  postFinancingMarginPercent: number;
   impliedMarkupPercent: number | null;
   denominator: number;
+  effectiveFinancing: EffectiveFinancingPolicy;
 }
 
 function isFiniteNonNegative(val: unknown): val is number {
@@ -132,6 +195,8 @@ export function validateSystemPricingConfig(input: {
   commissionPercent: unknown;
   commissionBurdenPercent: unknown;
   financingFeePercent: unknown;
+  financingRecoveryPolicy?: FinancingRecoveryPolicy;
+  financingReportingPolicy?: FinancingReportingPolicy;
 }): ValidationResult {
   const errors: string[] = [];
 
@@ -186,9 +251,14 @@ export function validateSystemPricingConfig(input: {
     ) {
       errors.push("Target GM percent must be a finite number greater than 0 and less than 100.");
     } else if (errors.length === 0) {
+      const effFin = resolveEffectiveFinancingPolicy(
+        "system_gm",
+        input.financingRecoveryPolicy ?? "legacy",
+        input.financingReportingPolicy ?? "legacy",
+      );
       const g = input.targetGmPercent / 100;
       const c = ((input.commissionPercent as number) / 100) * (1 + (input.commissionBurdenPercent as number) / 100);
-      const f = (input.financingFeePercent as number) / 100;
+      const f = effFin.recoverInPrice ? (input.financingFeePercent as number) / 100 : 0;
       const lp =
         input.laborMode === "hours"
           ? 0
@@ -217,6 +287,8 @@ export function validateRepairPricingConfig(input: {
   laborBurdenPercent: unknown;
   commissionPercent: unknown;
   financingFeePercent: unknown;
+  financingRecoveryPolicy?: FinancingRecoveryPolicy;
+  financingReportingPolicy?: FinancingReportingPolicy;
 }): ValidationResult {
   const errors: string[] = [];
 
@@ -255,8 +327,13 @@ export function validateRepairPricingConfig(input: {
     if (!isFiniteNonNegative(input.materialMarkupPercent)) {
       errors.push("Material markup percent must be a finite non-negative number.");
     } else if (errors.length === 0) {
+      const effFin = resolveEffectiveFinancingPolicy(
+        "repair_markup",
+        input.financingRecoveryPolicy ?? "legacy",
+        input.financingReportingPolicy ?? "legacy",
+      );
       const c = ((input.commissionPercent as number) / 100) * (1 + (input.laborBurdenPercent as number) / 100);
-      const f = (input.financingFeePercent as number) / 100;
+      const f = effFin.recoverInPrice ? (input.financingFeePercent as number) / 100 : 0;
       const denom = 1 - c - f;
       if (!Number.isFinite(denom) || denom <= 0) {
         errors.push(
@@ -273,12 +350,18 @@ export function validateRepairPricingConfig(input: {
     ) {
       errors.push("Target GM percent must be a finite number greater than 0 and less than 100.");
     } else if (errors.length === 0) {
+      const effFin = resolveEffectiveFinancingPolicy(
+        "repair_gm",
+        input.financingRecoveryPolicy ?? "legacy",
+        input.financingReportingPolicy ?? "legacy",
+      );
       const g = input.targetGmPercent / 100;
       const c = ((input.commissionPercent as number) / 100) * (1 + (input.laborBurdenPercent as number) / 100);
-      const denomGM = 1 - g - c;
+      const f = effFin.recoverInPrice ? (input.financingFeePercent as number) / 100 : 0;
+      const denomGM = 1 - g - c - f;
       if (!Number.isFinite(denomGM) || denomGM <= 0) {
         errors.push(
-          `Mathematically impossible Target GM %: remaining price denominator is ${(denomGM * 100).toFixed(2)}% (must be > 0%). Reduce Target GM % or commission %.`,
+          `Mathematically impossible Target GM %: remaining price denominator is ${(denomGM * 100).toFixed(2)}% (must be > 0%). Reduce Target GM %, commission %, or financing %.`,
         );
       }
       // Never silently substitute a $0 labor rate in Repair GM hourly mode
@@ -313,11 +396,19 @@ export function calculateSystemPrice(input: SystemPricingInput): SystemPricingRe
   const commissionBurdenRate = (input.commissionBurdenPercent || 0) / 100;
   const financingRate = (input.financingFeePercent || 0) / 100;
   const laborPercentRate = (input.laborPercent || 0) / 100;
-  const otherCogs = input.otherCogs ?? 0;
-  const rebates = input.rebates ?? 0;
+  const otherCogs = Math.max(0, input.otherCogs ?? 0);
+  const rebates = Math.max(0, input.rebates ?? 0);
+
+  const effectiveAdditionalCostPolicy: AdditionalCostPolicy = input.additionalCostPolicy ?? "pass_through";
+  const effectiveFinancing = resolveEffectiveFinancingPolicy(
+    input.calculationMode === "gm" ? "system_gm" : "system_me",
+    input.financingRecoveryPolicy ?? "legacy",
+    input.financingReportingPolicy ?? "legacy",
+  );
 
   const c = commissionRate * (1 + commissionBurdenRate);
   const f = financingRate;
+  const fInDenom = effectiveFinancing.recoverInPrice ? f : 0;
 
   let price = 0;
   let directLabor = 0;
@@ -326,19 +417,22 @@ export function calculateSystemPrice(input: SystemPricingInput): SystemPricingRe
 
   if (input.calculationMode === "gm") {
     const g = (input.targetGmPercent ?? 0) / 100;
+    const directFixedCosts = effectiveAdditionalCostPolicy === "margin_inclusive" ? totalMe + otherCogs : totalMe;
+    const passThroughAddon = effectiveAdditionalCostPolicy === "margin_inclusive" ? 0 : otherCogs;
+
     if (input.laborMode === "hours") {
       directLabor = (input.laborHours || 0) * numTechs * (input.laborHourlyRate || 0);
       laborCost = directLabor * (1 + laborBurdenRate);
-      denominator = 1 - g - c - f;
-      price = denominator > 0 ? (totalMe + laborCost - rebates * (1 - g)) / denominator : 0;
+      denominator = 1 - g - c - fInDenom;
+      price = denominator > 0 ? (directFixedCosts + laborCost - rebates * (1 - g)) / denominator : 0;
     } else {
       const lp = laborPercentRate * (1 + laborBurdenRate);
-      denominator = 1 - g - c - f - lp;
-      price = denominator > 0 ? (totalMe - rebates * (1 - g)) / denominator : 0;
+      denominator = 1 - g - c - fInDenom - lp;
+      price = denominator > 0 ? (directFixedCosts - rebates * (1 - g)) / denominator : 0;
       laborCost = price * lp;
       directLabor = price * laborPercentRate;
     }
-    price += otherCogs;
+    price += passThroughAddon;
   } else {
     const meRate = (input.targetMePercent ?? 0) / 100;
     denominator = meRate;
@@ -357,16 +451,24 @@ export function calculateSystemPrice(input: SystemPricingInput): SystemPricingRe
     }
   }
 
-  const roundedPrice = input.roundUp ? Math.ceil(price) : Math.round(price * 100) / 100;
+  const roundedPrice = input.roundUp ? Math.ceil(price) : Math.round(price * 100 + 1e-9) / 100;
   const commissionCost = price * c;
   const financingCost = price * f;
   const estimatedLabor = laborCost + commissionCost + tax + financingCost;
   const roundedEstimatedLabor = Math.round(estimatedLabor * 100) / 100;
 
   const effectiveRevenue = roundedPrice + rebates;
-  const totalCogs = totalMe + laborCost + roundedPrice * c + roundedPrice * f + otherCogs;
+  const financingOnRounded = roundedPrice * f;
+  const financingInCogs = effectiveFinancing.includeInCogs ? financingOnRounded : 0;
+  const totalCogs = totalMe + laborCost + roundedPrice * c + financingInCogs + otherCogs;
   const grossMarginAmount = effectiveRevenue - totalCogs;
   const grossMarginPercent = effectiveRevenue > 0 ? (grossMarginAmount / effectiveRevenue) * 100 : 0;
+
+  // Post-financing contribution avoids double-counting financing when already in COGS
+  const postFinancingContribution = effectiveFinancing.includeInCogs
+    ? grossMarginAmount
+    : grossMarginAmount - financingOnRounded;
+  const postFinancingMarginPercent = effectiveRevenue > 0 ? (postFinancingContribution / effectiveRevenue) * 100 : 0;
   const mePercent = roundedPrice > 0 ? (totalMe / roundedPrice) * 100 : 0;
 
   return {
@@ -382,10 +484,15 @@ export function calculateSystemPrice(input: SystemPricingInput): SystemPricingRe
     estimatedLabor,
     roundedEstimatedLabor,
     totalCogs,
+    effectiveRevenue,
     grossMarginAmount,
     grossMarginPercent,
+    postFinancingContribution,
+    postFinancingMarginPercent,
     mePercent,
     denominator,
+    effectiveFinancing,
+    effectiveAdditionalCostPolicy,
   };
 }
 
@@ -401,9 +508,16 @@ export function calculateRepairPrice(input: RepairPricingInput): RepairPricingRe
   const afterHours = Boolean(input.afterHours);
   const afterHoursPricingMultiplier = afterHours ? (input.afterHoursPricingMultiplier ?? 1.5) : 1;
 
+  const effectiveFinancing = resolveEffectiveFinancingPolicy(
+    input.calculationMode === "gm" ? "repair_gm" : "repair_markup",
+    input.financingRecoveryPolicy ?? "legacy",
+    input.financingReportingPolicy ?? "legacy",
+  );
+
   const salesTax = rawParts * taxRate;
   const subtotal1 = rawParts + salesTax;
   const c = commissionRate * (1 + burdenRate);
+  const fInDenom = effectiveFinancing.recoverInPrice ? financingRate : 0;
 
   const effectiveTechRate =
     typeof input.highestTechRate === "number" && input.highestTechRate > 0
@@ -428,7 +542,7 @@ export function calculateRepairPrice(input: RepairPricingInput): RepairPricingRe
 
   if (input.calculationMode === "gm") {
     const g = (input.targetGmPercent ?? 0) / 100;
-    denominator = 1 - g - c;
+    denominator = 1 - g - c - fInDenom;
     const ahMult = afterHours ? 1.5 : 1;
 
     if (isHourly) {
@@ -437,7 +551,6 @@ export function calculateRepairPrice(input: RepairPricingInput): RepairPricingRe
       laborBurden = directLaborCost * burdenRate;
       burdenedLaborCost = directLaborCost + laborBurden;
       price = denominator > 0 ? (subtotal1 + techLaborBurdened) / denominator : 0;
-      // Margin-solved repair pricing does not define a separate material markup percentage.
       impliedMarkupPercent = null;
     } else {
       price = denominator > 0 ? subtotal1 / denominator : 0;
@@ -469,7 +582,7 @@ export function calculateRepairPrice(input: RepairPricingInput): RepairPricingRe
       subtotal3 = subtotal2;
     }
 
-    denominator = 1 - c - financingRate;
+    denominator = 1 - c - fInDenom;
     const basePrice = denominator > 0 ? subtotal3 / denominator : subtotal3;
     price = afterHours ? basePrice * afterHoursPricingMultiplier : basePrice;
 
@@ -480,12 +593,16 @@ export function calculateRepairPrice(input: RepairPricingInput): RepairPricingRe
     subtotal4 = subtotal3 + burdenedCommission;
   }
 
-  const roundedPrice = input.roundUp ? Math.ceil(price) : Math.round(price * 100) / 100;
-  // COGS matches RepairGMCalculator.tsx / RepairCalculator.tsx:
-  // COGS = partsAtCost (subtotal1) + techLaborBurdened + burdenedCommission (financing excluded from COGS)
-  const cogs = subtotal1 + (isHourly ? techLaborBurdened : 0) + roundedPrice * c;
+  const roundedPrice = input.roundUp ? Math.ceil(price) : Math.round(price * 100 + 1e-9) / 100;
+  const financingOnRounded = roundedPrice * financingRate;
+  const financingInCogs = effectiveFinancing.includeInCogs ? financingOnRounded : 0;
+  const cogs = subtotal1 + (isHourly ? techLaborBurdened : 0) + roundedPrice * c + financingInCogs;
   const grossMarginAmount = roundedPrice - cogs;
   const grossMarginPercent = roundedPrice > 0 ? (grossMarginAmount / roundedPrice) * 100 : 0;
+  const postFinancingContribution = effectiveFinancing.includeInCogs
+    ? grossMarginAmount
+    : grossMarginAmount - financingOnRounded;
+  const postFinancingMarginPercent = roundedPrice > 0 ? (postFinancingContribution / roundedPrice) * 100 : 0;
 
   return {
     price,
@@ -509,7 +626,201 @@ export function calculateRepairPrice(input: RepairPricingInput): RepairPricingRe
     cogs,
     grossMarginAmount,
     grossMarginPercent,
+    postFinancingContribution,
+    postFinancingMarginPercent,
     impliedMarkupPercent,
     denominator,
+    effectiveFinancing,
+  };
+}
+
+export interface ReverseSystemInput extends FinancialPolicyConfig {
+  sellingPrice: number;
+  materialsCost: number;
+  equipmentCost: number;
+  salesTaxPercent: number;
+  laborMode: "hours" | "percent" | string;
+  laborHours: number;
+  laborHourlyRate: number;
+  numTechs?: number;
+  laborPercent: number;
+  laborBurdenPercent: number;
+  commissionPercent: number;
+  commissionBurdenPercent: number;
+  financingFeePercent: number;
+  otherCogs?: number;
+  rebates?: number;
+  discount?: number;
+  discountMode?: "dollar" | "percent";
+}
+
+export interface ReverseSystemResult {
+  customerPaidPrice: number;
+  discountAmount: number;
+  tax: number;
+  totalMe: number;
+  laborCost: number;
+  commissionCost: number;
+  financingCost: number;
+  estimatedLabor: number;
+  totalCogs: number;
+  effectiveRevenue: number;
+  grossMarginAmount: number;
+  grossMarginPercent: number;
+  postFinancingContribution: number;
+  postFinancingMarginPercent: number;
+  mePercent: number;
+  effectiveFinancing: EffectiveFinancingPolicy;
+}
+
+export function calculateReverseSystemPrice(input: ReverseSystemInput): ReverseSystemResult {
+  const priceVal = Math.max(0, Number.isFinite(input.sellingPrice) ? input.sellingPrice : 0);
+  const matVal = Math.max(0, Number.isFinite(input.materialsCost) ? input.materialsCost : 0);
+  const equipVal = Math.max(0, Number.isFinite(input.equipmentCost) ? input.equipmentCost : 0);
+  const salesTaxRate = (input.salesTaxPercent || 0) / 100;
+  const tax = (matVal + equipVal) * salesTaxRate;
+  const totalMe = matVal + equipVal + tax;
+  const otherCogs = Math.max(0, input.otherCogs ?? 0);
+  const rebates = Math.max(0, input.rebates ?? 0);
+
+  const discountInput = Math.max(0, input.discount ?? 0);
+  const discountAmount = input.discountMode === "percent" ? (priceVal * discountInput) / 100 : discountInput;
+  const customerPaidPrice = Math.max(0, priceVal - discountAmount);
+
+  const commissionRate = (input.commissionPercent || 0) / 100;
+  const commissionBurdenRate = (input.commissionBurdenPercent || 0) / 100;
+  const commissionCost = customerPaidPrice * commissionRate * (1 + commissionBurdenRate);
+
+  const financingRate = (input.financingFeePercent || 0) / 100;
+  const financingCost = customerPaidPrice * financingRate;
+
+  const laborBurdenRate = (input.laborBurdenPercent || 0) / 100;
+  const numTechs = Math.max(1, input.numTechs ?? 1);
+  const laborCost =
+    input.laborMode === "hours"
+      ? (input.laborHours || 0) * numTechs * (input.laborHourlyRate || 0) * (1 + laborBurdenRate)
+      : customerPaidPrice * ((input.laborPercent || 0) / 100) * (1 + laborBurdenRate);
+
+  const effectiveFinancing = resolveEffectiveFinancingPolicy(
+    "system_gm",
+    input.financingRecoveryPolicy ?? "legacy",
+    input.financingReportingPolicy ?? "legacy",
+  );
+
+  const estimatedLabor = laborCost + commissionCost + tax + financingCost;
+  const financingInCogs = effectiveFinancing.includeInCogs ? financingCost : 0;
+  const totalCogs = totalMe + laborCost + commissionCost + financingInCogs + otherCogs;
+  const effectiveRevenue = customerPaidPrice + rebates;
+  const grossMarginAmount = effectiveRevenue - totalCogs;
+  const grossMarginPercent = effectiveRevenue > 0 ? (grossMarginAmount / effectiveRevenue) * 100 : 0;
+  const postFinancingContribution = effectiveFinancing.includeInCogs
+    ? grossMarginAmount
+    : grossMarginAmount - financingCost;
+  const postFinancingMarginPercent = effectiveRevenue > 0 ? (postFinancingContribution / effectiveRevenue) * 100 : 0;
+  const mePercent = effectiveRevenue > 0 ? (totalMe / effectiveRevenue) * 100 : 0;
+
+  return {
+    customerPaidPrice,
+    discountAmount,
+    tax,
+    totalMe,
+    laborCost,
+    commissionCost,
+    financingCost,
+    estimatedLabor,
+    totalCogs,
+    effectiveRevenue,
+    grossMarginAmount,
+    grossMarginPercent,
+    postFinancingContribution,
+    postFinancingMarginPercent,
+    mePercent,
+    effectiveFinancing,
+  };
+}
+
+export interface ReverseRepairInput extends FinancialPolicyConfig {
+  sellingPrice: number;
+  partsCost: number;
+  salesTaxPercent: number;
+  laborMode: "hours" | "dollars" | "percent" | string;
+  laborHours: number;
+  highestTechRate: number;
+  numTechs?: number;
+  laborBurdenPercent: number;
+  commissionPercent: number;
+  financingFeePercent: number;
+}
+
+export interface ReverseRepairResult {
+  salesTax: number;
+  subtotal1: number;
+  directLaborCost: number;
+  laborBurden: number;
+  burdenedLaborCost: number;
+  directCommission: number;
+  commissionBurden: number;
+  burdenedCommission: number;
+  financingFee: number;
+  totalCogs: number;
+  grossMarginAmount: number;
+  grossMarginPercent: number;
+  postFinancingContribution: number;
+  postFinancingMarginPercent: number;
+  effectiveFinancing: EffectiveFinancingPolicy;
+}
+
+export function calculateReverseRepairPrice(input: ReverseRepairInput): ReverseRepairResult {
+  const priceVal = Math.max(0, Number.isFinite(input.sellingPrice) ? input.sellingPrice : 0);
+  const partsVal = Math.max(0, Number.isFinite(input.partsCost) ? input.partsCost : 0);
+  const taxRate = (input.salesTaxPercent || 0) / 100;
+  const burdenRate = (input.laborBurdenPercent || 0) / 100;
+  const commissionRate = (input.commissionPercent || 0) / 100;
+  const financingRate = (input.financingFeePercent || 0) / 100;
+  const numTechs = Math.max(1, input.numTechs ?? 1);
+  const isHourly = input.laborMode === "hours" || input.laborMode === "dollars";
+
+  const salesTax = partsVal * taxRate;
+  const subtotal1 = partsVal + salesTax;
+
+  const directLaborCost = isHourly ? Math.max(0, input.highestTechRate || 0) * Math.max(0, input.laborHours || 0) * numTechs : 0;
+  const laborBurden = directLaborCost * burdenRate;
+  const burdenedLaborCost = directLaborCost + laborBurden;
+
+  const directCommission = priceVal * commissionRate;
+  const commissionBurden = directCommission * burdenRate;
+  const burdenedCommission = directCommission + commissionBurden;
+  const financingFee = priceVal * financingRate;
+
+  const effectiveFinancing = resolveEffectiveFinancingPolicy(
+    "repair_gm",
+    input.financingRecoveryPolicy ?? "legacy",
+    input.financingReportingPolicy ?? "legacy",
+  );
+  const financingInCogs = effectiveFinancing.includeInCogs ? financingFee : 0;
+  const totalCogs = subtotal1 + burdenedLaborCost + burdenedCommission + financingInCogs;
+  const grossMarginAmount = priceVal - totalCogs;
+  const grossMarginPercent = priceVal > 0 ? (grossMarginAmount / priceVal) * 100 : 0;
+  const postFinancingContribution = effectiveFinancing.includeInCogs
+    ? grossMarginAmount
+    : grossMarginAmount - financingFee;
+  const postFinancingMarginPercent = priceVal > 0 ? (postFinancingContribution / priceVal) * 100 : 0;
+
+  return {
+    salesTax,
+    subtotal1,
+    directLaborCost,
+    laborBurden,
+    burdenedLaborCost,
+    directCommission,
+    commissionBurden,
+    burdenedCommission,
+    financingFee,
+    totalCogs,
+    grossMarginAmount,
+    grossMarginPercent,
+    postFinancingContribution,
+    postFinancingMarginPercent,
+    effectiveFinancing,
   };
 }

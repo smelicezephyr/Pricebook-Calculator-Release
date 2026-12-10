@@ -134,6 +134,9 @@ export default function AutoMECalculator() {
       financingFeePercent: parseFloat(financingFeePercent) || 0,
       otherCogs,
       rebates,
+      additionalCostPolicy: settings.additionalCostPolicy ?? "pass_through",
+      financingRecoveryPolicy: settings.financingRecoveryPolicy ?? "legacy",
+      financingReportingPolicy: settings.financingReportingPolicy ?? "legacy",
       roundUp,
     });
 

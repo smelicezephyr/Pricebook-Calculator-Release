@@ -386,6 +386,7 @@ export default function AdminUsers() {
                               <SelectItem value="both">Both</SelectItem>
                               <SelectItem value="reprice_only">Reprice only</SelectItem>
                               <SelectItem value="add_new_only">Add new only</SelectItem>
+                              <SelectItem value="none">No push access</SelectItem>
                             </SelectContent>
                           </Select>
                         </div>
