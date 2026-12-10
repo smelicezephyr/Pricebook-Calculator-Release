@@ -15,7 +15,16 @@ import {
   PRICING_FORMULA_VERSION,
   validateSystemPricingConfig,
   validateRepairPricingConfig,
+  isPushPermissionAllowed,
+  recalculateHistoricalQuote,
 } from "@shared/pricing";
+import {
+  acquireExternalTenantReservation,
+  verifyExternalTenantReservation,
+  markExternalTenantReservationAmbiguous,
+  releaseExternalTenantReservation,
+} from "./externalTenantLock";
+import { classifyError } from "./pushQueue";
 import { getCachedTechRate, setCachedTechRate, clearCachedTechRate, TECH_RATE_CACHE_TTL_MS } from "./techRateCache";
 import { registerWorkspaceRoutes } from "./workspaceRoutes";
 import { encryptCredential } from "./credentialEncryption";
@@ -756,6 +765,154 @@ export async function registerRoutes(
     res.status(204).send();
   });
 
+  // Duplicate a saved historical quote without silent recalculation
+  app.post("/api/quotes/:id/duplicate", requireAuth, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      return res.status(400).json({ message: "Invalid quote ID" });
+    }
+    const workspaceQuotes = await storage.getQuotes(req.workspace!.id);
+    const original = workspaceQuotes.find((q) => q.id === id);
+    if (!original) {
+      return res.status(404).json({ message: "Quote not found in this workspace." });
+    }
+    if (original.tenantId != null && !(await canAccessTenant(req, original.tenantId))) {
+      return res.status(403).json({ message: "You don't have access to this quote's tenant." });
+    }
+    const copyTitle = original.title.endsWith(" (Copy)") ? original.title : `${original.title} (Copy)`;
+    const duplicated = await storage.createQuote(
+      {
+        tenantId: original.tenantId,
+        title: copyTitle,
+        customerName: original.customerName,
+        materialsCost: original.materialsCost,
+        equipmentCost: original.equipmentCost,
+        laborHoursInput: original.laborHoursInput,
+        calculatedPrice: original.calculatedPrice,
+        calculatedGrossMargin: original.calculatedGrossMargin,
+        calculatedEstimatedLabor: original.calculatedEstimatedLabor,
+        calculatedMePercent: original.calculatedMePercent,
+        calculatedLaborRate: original.calculatedLaborRate,
+        taxRateUsedPercent: original.taxRateUsedPercent,
+        subcontractorCost: original.subcontractorCost,
+        craneCost: original.craneCost,
+        permitCost: original.permitCost,
+        afterHours: original.afterHours,
+        calculationMode: original.calculationMode,
+        formulaVersion: original.formulaVersion,
+        calculationSnapshot: original.calculationSnapshot,
+        sourceQuoteId: original.id,
+        lineageAction: "duplicated",
+      },
+      req.user!.id,
+      req.workspace!.id,
+    );
+    res.status(201).json(duplicated);
+  });
+
+  // Preview explicit recalculation of a historical quote using current workspace settings (zero ServiceTitan writes)
+  app.post("/api/quotes/:id/recalculate-preview", requireAuth, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      return res.status(400).json({ message: "Invalid quote ID" });
+    }
+    const workspaceQuotes = await storage.getQuotes(req.workspace!.id);
+    const original = workspaceQuotes.find((q) => q.id === id);
+    if (!original) {
+      return res.status(404).json({ message: "Quote not found in this workspace." });
+    }
+    if (original.tenantId != null && !(await canAccessTenant(req, original.tenantId))) {
+      return res.status(403).json({ message: "You don't have access to this quote's tenant." });
+    }
+    const currentSettings = await storage.getSettings(req.workspace!.id);
+    const comparison = recalculateHistoricalQuote(original, {
+      targetMePercent: parseFloat(currentSettings.targetMePercent) || 23,
+      salesTaxPercent: parseFloat(currentSettings.salesTaxPercent) || 0,
+      laborMode: currentSettings.laborMode || "percent",
+      laborHourlyRate: parseFloat(currentSettings.laborHourlyRate) || 0,
+      laborPercent: parseFloat(currentSettings.laborPercent) || 0,
+      laborBurdenPercent: parseFloat(currentSettings.laborBurdenPercent) || 0,
+      commissionPercent: parseFloat(currentSettings.commissionPercent) || 0,
+      commissionBurdenPercent: parseFloat(currentSettings.commissionBurdenPercent) || 0,
+      financingFeePercent: parseFloat(currentSettings.financingFeePercent) || 0,
+      additionalCostPolicy: currentSettings.additionalCostPolicy ?? "pass_through",
+      financingRecoveryPolicy: currentSettings.financingRecoveryPolicy ?? "legacy",
+      financingReportingPolicy: currentSettings.financingReportingPolicy ?? "legacy",
+    });
+    if (!comparison.supported) {
+      return res.status(422).json({
+        message: comparison.reason,
+        missingFields: comparison.missingFields,
+      });
+    }
+    res.json({ sourceQuoteId: original.id, ...comparison });
+  });
+
+  // Save explicit recalculation as a new quote while keeping the original historical quote immutable
+  app.post("/api/quotes/:id/recalculate-save", requireAuth, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      return res.status(400).json({ message: "Invalid quote ID" });
+    }
+    const workspaceQuotes = await storage.getQuotes(req.workspace!.id);
+    const original = workspaceQuotes.find((q) => q.id === id);
+    if (!original) {
+      return res.status(404).json({ message: "Quote not found in this workspace." });
+    }
+    if (original.tenantId != null && !(await canAccessTenant(req, original.tenantId))) {
+      return res.status(403).json({ message: "You don't have access to this quote's tenant." });
+    }
+    const currentSettings = await storage.getSettings(req.workspace!.id);
+    const comparison = recalculateHistoricalQuote(original, {
+      targetMePercent: parseFloat(currentSettings.targetMePercent) || 23,
+      salesTaxPercent: parseFloat(currentSettings.salesTaxPercent) || 0,
+      laborMode: currentSettings.laborMode || "percent",
+      laborHourlyRate: parseFloat(currentSettings.laborHourlyRate) || 0,
+      laborPercent: parseFloat(currentSettings.laborPercent) || 0,
+      laborBurdenPercent: parseFloat(currentSettings.laborBurdenPercent) || 0,
+      commissionPercent: parseFloat(currentSettings.commissionPercent) || 0,
+      commissionBurdenPercent: parseFloat(currentSettings.commissionBurdenPercent) || 0,
+      financingFeePercent: parseFloat(currentSettings.financingFeePercent) || 0,
+      additionalCostPolicy: currentSettings.additionalCostPolicy ?? "pass_through",
+      financingRecoveryPolicy: currentSettings.financingRecoveryPolicy ?? "legacy",
+      financingReportingPolicy: currentSettings.financingReportingPolicy ?? "legacy",
+    });
+    if (!comparison.supported) {
+      return res.status(422).json({
+        message: comparison.reason,
+        missingFields: comparison.missingFields,
+      });
+    }
+    const saved = await storage.createQuote(
+      {
+        tenantId: original.tenantId,
+        title: `${original.title} (Recalculated)`,
+        customerName: original.customerName,
+        materialsCost: original.materialsCost,
+        equipmentCost: original.equipmentCost,
+        laborHoursInput: original.laborHoursInput,
+        calculatedPrice: comparison.recalculatedPrice.toFixed(2),
+        calculatedGrossMargin: comparison.recalculatedGrossMarginPercent.toFixed(2),
+        calculatedEstimatedLabor: comparison.recalculatedEstimatedLabor.toFixed(2),
+        calculatedMePercent: comparison.recalculatedMePercent.toFixed(2),
+        calculatedLaborRate: original.calculatedLaborRate,
+        taxRateUsedPercent: currentSettings.salesTaxPercent,
+        subcontractorCost: original.subcontractorCost,
+        craneCost: original.craneCost,
+        permitCost: original.permitCost,
+        afterHours: original.afterHours,
+        calculationMode: comparison.calculationMode,
+        formulaVersion: comparison.currentFormulaVersion,
+        calculationSnapshot: comparison.snapshotJson,
+        sourceQuoteId: original.id,
+        lineageAction: "recalculated",
+      },
+      req.user!.id,
+      req.workspace!.id,
+    );
+    res.status(201).json(saved);
+  });
+
   // Tenant API responses only expose whether credentials are saved, never their values.
   const sanitizeTenant = (tenant: any) => ({
     id: tenant.id,
@@ -1348,28 +1505,62 @@ export async function registerRoutes(
     if (!(await canAccessTenant(req, tenantId))) {
       return res.status(403).json({ message: "You don't have access to this tenant" });
     }
-    if (req.user?.role !== "admin" && (req.user?.pushPermission === "reprice_only" || req.user?.pushPermission === "none")) {
+    if (!isPushPermissionAllowed(req.user?.role, req.user?.pushPermission, "add_new")) {
       return res.status(403).json({ message: "You don't have permission to add new tasks" });
     }
-    if (await pushQueue.hasActivePushForExternalTenant(tenant.tenantId)) {
-      return res.status(409).json({
-        message: "A bulk pricebook push is currently active for this ServiceTitan tenant. Wait for it to finish before creating a new task.",
-      });
-    }
+    let validatedBody;
     try {
-      const validatedBody = createServiceSchema.parse(req.body);
+      validatedBody = createServiceSchema.parse(req.body);
       if (validatedBody.price !== undefined && (!Number.isFinite(validatedBody.price) || validatedBody.price < 0)) {
         return res.status(400).json({ message: "Calculated task price must be a finite non-negative amount." });
       }
-      const api = new ServiceTitanAPI(tenant);
-      const service = await api.createService(validatedBody);
-      res.status(201).json(service);
     } catch (err: any) {
       if (err instanceof z.ZodError) {
         return res.status(400).json({
           message: err.errors[0].message,
           field: err.errors[0].path.join('.'),
         });
+      }
+      return res.status(400).json({ message: err.message });
+    }
+
+    const reservationAttempt = await acquireExternalTenantReservation({
+      externalTenantId: tenant.tenantId,
+      environment: (tenant as any).isIntegration ? "integration" : "production",
+      operationType: "create_service",
+      operationId: `create-${tenantId}-${Date.now()}`,
+      workspaceId: req.workspace!.id,
+      tenantDbId: tenantId,
+      initiatedByUserId: req.user?.id ?? null,
+    });
+    if (!reservationAttempt.acquired) {
+      return res.status(409).json({
+        message:
+          reservationAttempt.conflict.status === "ambiguous_reconciliation_required"
+            ? "A prior ServiceTitan mutation for this tenant ended in an ambiguous state and requires reconciliation before creating new tasks."
+            : `Another ServiceTitan operation (${reservationAttempt.conflict.operationType}) is currently active for this tenant. Wait for it to finish before creating a new task.`,
+        conflict: reservationAttempt.conflict,
+      });
+    }
+    const { externalTenantKey, ownerToken } = reservationAttempt.reservation;
+    try {
+      if (!(await verifyExternalTenantReservation(externalTenantKey, ownerToken))) {
+        return res.status(409).json({ message: "External tenant reservation ownership was lost before dispatch." });
+      }
+      const api = new ServiceTitanAPI(tenant);
+      const service = await api.createService(validatedBody);
+      await releaseExternalTenantReservation(externalTenantKey, ownerToken);
+      res.status(201).json(service);
+    } catch (err: any) {
+      const classified = classifyError(err);
+      if (classified.isAmbiguous) {
+        await markExternalTenantReservationAmbiguous(
+          externalTenantKey,
+          ownerToken,
+          `Ambiguous createService outcome: ${err.message}`,
+        );
+      } else {
+        await releaseExternalTenantReservation(externalTenantKey, ownerToken);
       }
       console.error(`[CreateService] Error creating service:`, err.message);
       res.status(500).json({ message: err.message });
@@ -2328,15 +2519,19 @@ export async function registerRoutes(
   });
 
   // Revert a completed/cancelled push using stored original values (conflict-aware, price-only)
-  app.post("/api/push-history/:id/revert", requireAdmin, async (req, res) => {
+  // Enforces approved revert permission matrix: allowed for both & reprice_only (and admins); denied for add_new_only & none.
+  app.post("/api/push-history/:id/revert", requireUserOrAdmin, async (req, res) => {
     try {
       const id = Number(req.params.id);
       if (isNaN(id)) {
         return res.status(400).json({ message: "Invalid ID" });
       }
+      if (!isPushPermissionAllowed(req.user?.role, req.user?.pushPermission, "revert")) {
+        return res.status(403).json({ message: "You don't have permission to revert pricebook pushes" });
+      }
       
       const historyItem = await storage.getPushHistoryItem(id);
-      if (!historyItem) {
+      if (!historyItem || historyItem.workspaceId !== req.workspace!.id) {
         return res.status(404).json({ message: "Push history item not found" });
       }
       
@@ -2357,12 +2552,6 @@ export async function registerRoutes(
         return res.status(404).json({ message: "Tenant not found" });
       }
 
-      if (await pushQueue.hasActivePushForExternalTenant(tenant.tenantId)) {
-        return res.status(409).json({
-          message: "A bulk pricebook push is currently active for this ServiceTitan tenant. Wait for it to finish before reverting.",
-        });
-      }
-
       const originalValues = JSON.parse(historyItem.originalValues);
       if (!Array.isArray(originalValues) || originalValues.length === 0) {
         return res.status(400).json({ message: "No services to revert." });
@@ -2378,14 +2567,53 @@ export async function registerRoutes(
         });
       }
 
-      const result = await executePushRevert({
-        historyItem,
-        tenant,
-        actorUserId: req.user?.id ?? null,
-        actorName: req.user?.name ?? null,
-        forceOverwrite,
-        authorizationReason,
+      const reservationAttempt = await acquireExternalTenantReservation({
+        externalTenantId: tenant.tenantId,
+        environment: (tenant as any).isIntegration ? "integration" : "production",
+        operationType: "revert_push",
+        operationId: `revert-${id}`,
+        workspaceId: req.workspace!.id,
+        tenantDbId: historyItem.tenantId,
+        initiatedByUserId: req.user?.id ?? null,
       });
+      if (!reservationAttempt.acquired) {
+        return res.status(409).json({
+          message:
+            reservationAttempt.conflict.status === "ambiguous_reconciliation_required"
+              ? "A prior ServiceTitan mutation for this tenant ended in an ambiguous state and requires reconciliation before reverting."
+              : `Another ServiceTitan operation (${reservationAttempt.conflict.operationType}) is currently active for this tenant. Wait for it to finish before reverting.`,
+          conflict: reservationAttempt.conflict,
+        });
+      }
+      const { externalTenantKey, ownerToken } = reservationAttempt.reservation;
+
+      let result;
+      try {
+        if (!(await verifyExternalTenantReservation(externalTenantKey, ownerToken))) {
+          return res.status(409).json({ message: "External tenant reservation ownership was lost before revert dispatch." });
+        }
+        result = await executePushRevert({
+          historyItem,
+          tenant,
+          actorUserId: req.user?.id ?? null,
+          actorName: req.user?.name ?? null,
+          forceOverwrite,
+          authorizationReason,
+        });
+        await releaseExternalTenantReservation(externalTenantKey, ownerToken);
+      } catch (revertErr: any) {
+        const classified = classifyError(revertErr);
+        if (classified.isAmbiguous) {
+          await markExternalTenantReservationAmbiguous(
+            externalTenantKey,
+            ownerToken,
+            `Ambiguous revert outcome for push ${id}: ${revertErr.message}`,
+          );
+        } else {
+          await releaseExternalTenantReservation(externalTenantKey, ownerToken);
+        }
+        throw revertErr;
+      }
 
       const priorAudits: any[] = (() => {
         try {

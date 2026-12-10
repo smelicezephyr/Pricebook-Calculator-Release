@@ -1,13 +1,42 @@
 import { useQuotes, useDeleteQuote, useClearQuotes } from "@/hooks/use-quotes";
 import { useTenants } from "@/hooks/use-tenants";
 import { format } from "date-fns";
-import { Loader2, Trash2, Search, Calendar, DollarSign, Users, User, Wrench, Flame, ArrowUpDown, Building2, Moon } from "lucide-react";
+import { Loader2, Trash2, Search, Calendar, DollarSign, Users, User, Wrench, Flame, ArrowUpDown, Building2, Moon, Copy, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useState, useMemo } from "react";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { useQueryClient } from "@tanstack/react-query";
+import { apiRequest } from "@/lib/queryClient";
+import { useToast } from "@/hooks/use-toast";
 import clsx from "clsx";
+
+interface RecalculatePreviewResponse {
+  sourceQuoteId: number;
+  calculationMode: string;
+  originalPrice: number;
+  recalculatedPrice: number;
+  dollarDiff: number;
+  percentDiff: number;
+  originalGrossMarginPercent: number;
+  recalculatedGrossMarginPercent: number;
+  recalculatedPostFinancingMarginPercent: number;
+  originalFormulaVersion: string;
+  currentFormulaVersion: string;
+  originalPolicies: {
+    additionalCostPolicy: string;
+    financingRecoveryPolicy: string;
+    financingReportingPolicy: string;
+  };
+  currentPolicies: {
+    additionalCostPolicy: string;
+    financingRecoveryPolicy: string;
+    financingReportingPolicy: string;
+  };
+  changedAssumptions: string[];
+}
 
 type SortOption = "date" | "type";
 
@@ -19,6 +48,73 @@ export default function History() {
   const [search, setSearch] = useState("");
   const [sortBy, setSortBy] = useState<SortOption>("date");
   const [tenantFilter, setTenantFilter] = useState<string>("all");
+  const [duplicatingId, setDuplicatingId] = useState<number | null>(null);
+  const [recalcPreview, setRecalcPreview] = useState<RecalculatePreviewResponse | null>(null);
+  const [recalcLoadingId, setRecalcLoadingId] = useState<number | null>(null);
+  const [isSavingRecalc, setIsSavingRecalc] = useState(false);
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
+
+  async function handleDuplicateQuote(quoteId: number) {
+    setDuplicatingId(quoteId);
+    try {
+      const res = await apiRequest("POST", `/api/quotes/${quoteId}/duplicate`);
+      const copy = await res.json();
+      await queryClient.invalidateQueries({ queryKey: ["/api/quotes"] });
+      toast({
+        title: "Quote duplicated",
+        description: `Created "${copy.title}" (#${copy.id}) preserving the original calculation snapshot.`,
+      });
+    } catch (err: any) {
+      toast({
+        variant: "destructive",
+        title: "Could not duplicate quote",
+        description: err.message || "Duplication failed.",
+      });
+    } finally {
+      setDuplicatingId(null);
+    }
+  }
+
+  async function handleOpenRecalculate(quoteId: number) {
+    setRecalcLoadingId(quoteId);
+    try {
+      const res = await apiRequest("POST", `/api/quotes/${quoteId}/recalculate-preview`);
+      const data: RecalculatePreviewResponse = await res.json();
+      setRecalcPreview(data);
+    } catch (err: any) {
+      toast({
+        variant: "destructive",
+        title: "Recalculation unavailable",
+        description: err.message || "This historical quote lacks inputs required for recalculation.",
+      });
+    } finally {
+      setRecalcLoadingId(null);
+    }
+  }
+
+  async function handleSaveRecalculated() {
+    if (!recalcPreview) return;
+    setIsSavingRecalc(true);
+    try {
+      const res = await apiRequest("POST", `/api/quotes/${recalcPreview.sourceQuoteId}/recalculate-save`);
+      const created = await res.json();
+      await queryClient.invalidateQueries({ queryKey: ["/api/quotes"] });
+      setRecalcPreview(null);
+      toast({
+        title: "Recalculated quote saved",
+        description: `Saved "${created.title}" (#${created.id}). The original quote #${recalcPreview.sourceQuoteId} remains unchanged.`,
+      });
+    } catch (err: any) {
+      toast({
+        variant: "destructive",
+        title: "Could not save recalculation",
+        description: err.message || "Save failed.",
+      });
+    } finally {
+      setIsSavingRecalc(false);
+    }
+  }
 
   const tenantNameById = useMemo(
     () => new Map(tenants.map(t => [t.id, t.name])),
@@ -282,40 +378,118 @@ export default function History() {
                 </div>
               </div>
 
-              <div className="px-4 py-2 bg-muted/30 border-t border-border flex justify-between items-center">
+              <div className="px-4 py-2 bg-muted/30 border-t border-border flex justify-between items-center gap-2">
                 <span className="text-xs text-muted-foreground font-medium">
                   ID: #{quote.id}
+                  {quote.lineageAction === "duplicated" && quote.sourceQuoteId ? ` · Copy of #${quote.sourceQuoteId}` : ""}
+                  {quote.lineageAction === "recalculated" && quote.sourceQuoteId ? ` · Recalc of #${quote.sourceQuoteId}` : ""}
                 </span>
-                <AlertDialog>
-                  <AlertDialogTrigger asChild>
-                    <Button variant="ghost" size="sm" className="text-muted-foreground hover:text-destructive hover:bg-destructive/10 -mr-2">
-                      <Trash2 className="w-4 h-4" />
-                    </Button>
-                  </AlertDialogTrigger>
-                  <AlertDialogContent>
-                    <AlertDialogHeader>
-                      <AlertDialogTitle>Delete Quote?</AlertDialogTitle>
-                      <AlertDialogDescription>
-                        This action cannot be undone. This will permanently delete the quote 
-                        <span className="font-semibold text-foreground"> "{quote.title}"</span>.
-                      </AlertDialogDescription>
-                    </AlertDialogHeader>
-                    <AlertDialogFooter>
-                      <AlertDialogCancel>Cancel</AlertDialogCancel>
-                      <AlertDialogAction 
-                        onClick={() => deleteQuote.mutate(quote.id)}
-                        className="bg-destructive hover:bg-destructive/90 text-destructive-foreground"
-                      >
-                        Delete
-                      </AlertDialogAction>
-                    </AlertDialogFooter>
-                  </AlertDialogContent>
-                </AlertDialog>
+                <div className="flex items-center gap-1">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => handleDuplicateQuote(quote.id)}
+                    disabled={duplicatingId === quote.id}
+                    title="Duplicate quote (preserves original results)"
+                    data-testid={`button-duplicate-quote-${quote.id}`}
+                  >
+                    {duplicatingId === quote.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span className="ml-1 text-xs">Duplicate</span>
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => handleOpenRecalculate(quote.id)}
+                    disabled={recalcLoadingId === quote.id}
+                    title="Recalculate using current workspace settings"
+                    data-testid={`button-recalculate-quote-${quote.id}`}
+                  >
+                    {recalcLoadingId === quote.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                    <span className="ml-1 text-xs">Recalculate</span>
+                  </Button>
+                  <AlertDialog>
+                    <AlertDialogTrigger asChild>
+                      <Button variant="ghost" size="sm" className="text-muted-foreground hover:text-destructive hover:bg-destructive/10 -mr-2">
+                        <Trash2 className="w-4 h-4" />
+                      </Button>
+                    </AlertDialogTrigger>
+                    <AlertDialogContent>
+                      <AlertDialogHeader>
+                        <AlertDialogTitle>Delete Quote?</AlertDialogTitle>
+                        <AlertDialogDescription>
+                          This action cannot be undone. This will permanently delete the quote 
+                          <span className="font-semibold text-foreground"> "{quote.title}"</span>.
+                        </AlertDialogDescription>
+                      </AlertDialogHeader>
+                      <AlertDialogFooter>
+                        <AlertDialogCancel>Cancel</AlertDialogCancel>
+                        <AlertDialogAction 
+                          onClick={() => deleteQuote.mutate(quote.id)}
+                          className="bg-destructive hover:bg-destructive/90 text-destructive-foreground"
+                        >
+                          Delete
+                        </AlertDialogAction>
+                      </AlertDialogFooter>
+                    </AlertDialogContent>
+                  </AlertDialog>
+                </div>
               </div>
             </div>
           ))}
         </div>
       )}
+
+      <Dialog open={recalcPreview !== null} onOpenChange={(open) => { if (!open) setRecalcPreview(null); }}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Recalculate Using Current Settings</DialogTitle>
+            <DialogDescription>
+              Compares historical quote #{recalcPreview?.sourceQuoteId} against your workspace&apos;s current financial settings. Saving creates a new quote and leaves the original record unchanged.
+            </DialogDescription>
+          </DialogHeader>
+          {recalcPreview && (
+            <div className="space-y-4 text-sm">
+              <div className="grid grid-cols-2 gap-3">
+                <div className="rounded-lg border p-3">
+                  <p className="text-xs text-muted-foreground uppercase font-semibold">Original Price</p>
+                  <p className="text-lg font-mono font-bold">{formatCurrency(recalcPreview.originalPrice)}</p>
+                  <p className="text-xs text-muted-foreground">GM: {recalcPreview.originalGrossMarginPercent.toFixed(2)}%</p>
+                </div>
+                <div className="rounded-lg border p-3 bg-primary/5">
+                  <p className="text-xs text-muted-foreground uppercase font-semibold">Recalculated Price</p>
+                  <p className="text-lg font-mono font-bold text-primary">{formatCurrency(recalcPreview.recalculatedPrice)}</p>
+                  <p className="text-xs text-muted-foreground">GM: {recalcPreview.recalculatedGrossMarginPercent.toFixed(2)}%</p>
+                </div>
+              </div>
+              <div className="flex items-center justify-between rounded-lg bg-muted/40 px-3 py-2">
+                <span className="text-muted-foreground">Difference</span>
+                <span className="font-mono font-semibold">
+                  {recalcPreview.dollarDiff >= 0 ? "+" : ""}{formatCurrency(recalcPreview.dollarDiff)} ({recalcPreview.percentDiff >= 0 ? "+" : ""}{recalcPreview.percentDiff.toFixed(2)}%)
+                </span>
+              </div>
+              <div className="space-y-1 text-xs text-muted-foreground">
+                <p><span className="font-semibold text-foreground">Original Policy:</span> {recalcPreview.originalPolicies.additionalCostPolicy} / {recalcPreview.originalPolicies.financingRecoveryPolicy} / {recalcPreview.originalPolicies.financingReportingPolicy} ({recalcPreview.originalFormulaVersion})</p>
+                <p><span className="font-semibold text-foreground">Current Policy:</span> {recalcPreview.currentPolicies.additionalCostPolicy} / {recalcPreview.currentPolicies.financingRecoveryPolicy} / {recalcPreview.currentPolicies.financingReportingPolicy} ({recalcPreview.currentFormulaVersion})</p>
+              </div>
+              {recalcPreview.changedAssumptions.length > 0 && (
+                <div className="rounded-lg border p-3 space-y-1">
+                  <p className="text-xs font-semibold uppercase text-muted-foreground">Changed Assumptions</p>
+                  <ul className="list-disc pl-4 text-xs space-y-0.5">
+                    {recalcPreview.changedAssumptions.map((c, idx) => <li key={idx}>{c}</li>)}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRecalcPreview(null)}>Cancel</Button>
+            <Button onClick={handleSaveRecalculated} disabled={isSavingRecalc} data-testid="button-save-recalculated-quote">
+              {isSavingRecalc ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : null}
+              Save as New Quote
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

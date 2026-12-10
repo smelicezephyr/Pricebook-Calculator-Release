@@ -25,6 +25,13 @@ import {
   type FinancingReportingPolicy,
 } from "@shared/pricing";
 import { sendPushCompleteNotification } from "./email";
+import {
+  acquireExternalTenantReservation,
+  renewExternalTenantReservation,
+  verifyExternalTenantReservation,
+  markExternalTenantReservationAmbiguous,
+  releaseExternalTenantReservation,
+} from "./externalTenantLock";
 
 export const MIN_UPDATE_CONCURRENCY = 1;
 export const MAX_UPDATE_CONCURRENCY = 50;
@@ -1370,6 +1377,57 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
 
     const isRepairPush = historyItem.pushType === "update_repair";
 
+    const reservationAttempt = await acquireExternalTenantReservation({
+      externalTenantId: tenant.tenantId,
+      environment: (tenant as any).isIntegration ? "integration" : "production",
+      operationType: isRepairPush ? "bulk_repair_push" : "bulk_system_push",
+      operationId: `push-${historyId}`,
+      workspaceId: historyItem.workspaceId ?? tenant.workspaceId ?? null,
+      tenantDbId: historyItem.tenantId,
+      initiatedByUserId: historyItem.pushedByUserId ?? null,
+      leaseDurationMs: DEFAULT_LEASE_DURATION_MS,
+      ownerToken: job.workerId,
+    });
+    if (!reservationAttempt.acquired) {
+      // Another operation holds the external tenant reservation; re-queue if active or fail if ambiguous
+      if (reservationAttempt.conflict.status === "ambiguous_reconciliation_required") {
+        await storage.updatePushHistory(historyId, {
+          status: "failed",
+          completedAt: new Date(),
+          workerId: null,
+          leaseExpiresAt: null,
+          errorCount: 1,
+          errorMessages: JSON.stringify([
+            `External ServiceTitan tenant requires ambiguous-write reconciliation (${reservationAttempt.conflict.ambiguityReason ?? "unknown"}) before running new pushes.`,
+          ]),
+        });
+      } else {
+        await storage.updatePushHistory(historyId, {
+          status: "pending",
+          workerId: null,
+          leaseExpiresAt: null,
+        });
+      }
+      return;
+    }
+    const { externalTenantKey, ownerToken } = reservationAttempt.reservation;
+    let externalWritesDispatched = false;
+    const origOnExternalWritesStart = hooks.onExternalWritesStart;
+    hooks.onExternalWritesStart = async () => {
+      if (!(await verifyExternalTenantReservation(externalTenantKey, ownerToken))) {
+        leaseLost = true;
+        throw new Error("External tenant reservation ownership lost before dispatching external writes.");
+      }
+      externalWritesDispatched = true;
+      if (origOnExternalWritesStart) await origOnExternalWritesStart();
+    };
+    const origOnBatchPersist = hooks.onBatchPersist;
+    hooks.onBatchPersist = async (snapshot) => {
+      await renewExternalTenantReservation(externalTenantKey, ownerToken, DEFAULT_LEASE_DURATION_MS);
+      if (origOnBatchPersist) await origOnBatchPersist(snapshot);
+    };
+
+    try {
     const results = isRepairPush
       ? await processRepairPush(
           {
@@ -1477,6 +1535,14 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
       metrics: JSON.stringify(results.metrics),
     });
 
+    if (results.ambiguous > 0) {
+      await markExternalTenantReservationAmbiguous(
+        externalTenantKey,
+        ownerToken,
+        `Push ${historyId} finished with ${results.ambiguous} ambiguous external update(s).`,
+      );
+    }
+
     // Email opted-in admins (fire-and-forget)
     storage
       .getAdminEmailSubscribers()
@@ -1497,6 +1563,17 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
         }
       })
       .catch(() => {});
+    } finally {
+      if (externalWritesDispatched && leaseLost) {
+        await markExternalTenantReservationAmbiguous(
+          externalTenantKey,
+          ownerToken,
+          `Worker lost reservation ownership after external writes began for push ${historyId}.`,
+        ).catch(() => {});
+      } else {
+        await releaseExternalTenantReservation(externalTenantKey, ownerToken).catch(() => {});
+      }
+    }
   } catch (err: any) {
     console.error(`[PushQueue] Push failed for history ${historyId}:`, err);
     await storage.updatePushHistory(historyId, {

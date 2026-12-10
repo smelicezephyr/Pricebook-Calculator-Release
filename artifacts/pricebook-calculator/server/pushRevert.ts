@@ -63,6 +63,19 @@ export async function executePushRevert(params: {
   } = params;
 
   const originalValues: RevertOriginalEntry[] = JSON.parse(historyItem.originalValues || "[]");
+  for (const entry of originalValues) {
+    if (
+      typeof entry.serviceId !== "number" ||
+      !Number.isInteger(entry.serviceId) ||
+      typeof entry.originalPrice !== "number" ||
+      !Number.isFinite(entry.originalPrice) ||
+      entry.originalPrice < 0
+    ) {
+      throw new Error(
+        `Invalid stored original price snapshot for service ${String(entry?.serviceId)}; refusing to dispatch revert PATCH.`,
+      );
+    }
+  }
   const stApi = new ServiceTitanAPI(tenant, apiOptions);
   const effectiveConcurrency = Math.min(resolveUpdateConcurrency(concurrency), 20);
 

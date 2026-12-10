@@ -365,6 +365,10 @@ export const quotes = pgTable("quotes", {
   formulaVersion: text("formula_version"),
   calculationSnapshot: text("calculation_snapshot"),
 
+  // Quote duplication & recalculation lineage (non-destructive)
+  sourceQuoteId: integer("source_quote_id"),
+  lineageAction: text("lineage_action"),
+
   createdAt: timestamp("created_at").defaultNow(),
 });
 

@@ -980,7 +980,7 @@ export function assertSafeExternalWritePrice(params: {
   return { safe: true };
 }
 
-export type PushOperation = "reprice" | "add_new" | "retry" | "cancel";
+export type PushOperation = "reprice" | "add_new" | "revert" | "retry" | "cancel";
 export type PushPermissionLevel = "both" | "reprice_only" | "add_new_only" | "none";
 
 export function isPushPermissionAllowed(
@@ -992,9 +992,323 @@ export function isPushPermissionAllowed(
   if (role === "everyone" || !role) return false;
   if (!pushPermission || pushPermission === "none") return false;
   if (operation === "add_new") return pushPermission === "both" || pushPermission === "add_new_only";
-  if (operation === "reprice" || operation === "retry") return pushPermission === "both" || pushPermission === "reprice_only";
+  if (operation === "reprice" || operation === "revert" || operation === "retry") {
+    return pushPermission === "both" || pushPermission === "reprice_only";
+  }
   if (operation === "cancel") return true;
   return false;
 }
+
+export interface QuoteRecalculationSettings {
+  targetMePercent: number;
+  salesTaxPercent: number;
+  laborMode: string;
+  laborHourlyRate: number;
+  laborPercent: number;
+  laborBurdenPercent: number;
+  commissionPercent: number;
+  commissionBurdenPercent: number;
+  financingFeePercent: number;
+  additionalCostPolicy: AdditionalCostPolicy;
+  financingRecoveryPolicy: FinancingRecoveryPolicy;
+  financingReportingPolicy: FinancingReportingPolicy;
+}
+
+export interface HistoricalQuoteRecord {
+  id: number;
+  title: string;
+  customerName?: string | null;
+  tenantId?: number | null;
+  materialsCost: string | number;
+  equipmentCost: string | number;
+  laborHoursInput?: string | number | null;
+  calculatedPrice: string | number;
+  calculatedGrossMargin: string | number;
+  calculatedEstimatedLabor: string | number;
+  calculatedMePercent: string | number;
+  calculatedLaborRate?: string | number | null;
+  subcontractorCost?: string | number | null;
+  craneCost?: string | number | null;
+  permitCost?: string | number | null;
+  afterHours?: boolean;
+  calculationMode?: string | null;
+  formulaVersion?: string | null;
+  calculationSnapshot?: string | null;
+}
+
+export type QuoteRecalculationResult =
+  | {
+      supported: false;
+      missingFields: string[];
+      reason: string;
+    }
+  | {
+      supported: true;
+      calculationMode: "system_me" | "system_gm" | "repair_markup" | "repair_gm";
+      originalPrice: number;
+      recalculatedPrice: number;
+      dollarDiff: number;
+      percentDiff: number;
+      originalGrossMarginPercent: number;
+      recalculatedGrossMarginPercent: number;
+      recalculatedPostFinancingMarginPercent: number;
+      recalculatedEstimatedLabor: number;
+      recalculatedMePercent: number;
+      originalFormulaVersion: string;
+      currentFormulaVersion: typeof PRICING_FORMULA_VERSION;
+      originalPolicies: {
+        additionalCostPolicy: AdditionalCostPolicy;
+        financingRecoveryPolicy: FinancingRecoveryPolicy;
+        financingReportingPolicy: FinancingReportingPolicy;
+      };
+      currentPolicies: {
+        additionalCostPolicy: AdditionalCostPolicy;
+        financingRecoveryPolicy: FinancingRecoveryPolicy;
+        financingReportingPolicy: FinancingReportingPolicy;
+      };
+      changedAssumptions: string[];
+      snapshotJson: string;
+    };
+
+/**
+ * Pure explicit recalculation engine for historical quotes using current workspace settings.
+ * Preserves quote-specific costs, quantities, discounts, rebates, and overrides while applying
+ * current workspace financial policies and the current pricing formula version.
+ * Fails safely if a historical quote lacks required inputs (never fabricates missing data).
+ */
+export function recalculateHistoricalQuote(
+  quote: HistoricalQuoteRecord,
+  currentSettings: QuoteRecalculationSettings,
+): QuoteRecalculationResult {
+  let parsedSnapshot: any = null;
+  if (quote.calculationSnapshot) {
+    try {
+      parsedSnapshot = JSON.parse(quote.calculationSnapshot);
+    } catch {
+      return {
+        supported: false,
+        missingFields: ["calculationSnapshot"],
+        reason: "Historical quote snapshot is corrupted and cannot be safely recalculated.",
+      };
+    }
+  }
+
+  const mode = quote.calculationMode ?? parsedSnapshot?.calculationMode ?? null;
+  if (!mode || !["system_me", "system_gm", "repair_markup", "repair_gm"].includes(mode)) {
+    return {
+      supported: false,
+      missingFields: ["calculationMode"],
+      reason: "This historical quote predates calculation-mode snapshots and lacks the inputs required for safe recalculation.",
+    };
+  }
+
+  const matVal = Number(quote.materialsCost);
+  const equipVal = Number(quote.equipmentCost);
+  if (!Number.isFinite(matVal) || !Number.isFinite(equipVal) || matVal < 0 || equipVal < 0) {
+    return {
+      supported: false,
+      missingFields: ["materialsCost", "equipmentCost"],
+      reason: "Historical material or equipment cost is missing or invalid.",
+    };
+  }
+
+  const originalPrice = Number(quote.calculatedPrice) || 0;
+  const originalGrossMarginPercent = Number(quote.calculatedGrossMargin) || 0;
+  const originalFormulaVersion = quote.formulaVersion ?? parsedSnapshot?.formulaVersion ?? LEGACY_PHASE1_FORMULA_VERSION;
+  const originalPolicies = {
+    additionalCostPolicy: (parsedSnapshot?.additionalCostPolicy ?? "pass_through") as AdditionalCostPolicy,
+    financingRecoveryPolicy: (parsedSnapshot?.financingRecoveryPolicy ?? "legacy") as FinancingRecoveryPolicy,
+    financingReportingPolicy: (parsedSnapshot?.financingReportingPolicy ?? "legacy") as FinancingReportingPolicy,
+  };
+  const currentPolicies = {
+    additionalCostPolicy: currentSettings.additionalCostPolicy,
+    financingRecoveryPolicy: currentSettings.financingRecoveryPolicy,
+    financingReportingPolicy: currentSettings.financingReportingPolicy,
+  };
+
+  const inputs = parsedSnapshot?.inputs ?? {};
+  const subVal = Number(quote.subcontractorCost ?? inputs.subVal ?? 0) || 0;
+  const craneVal = Number(quote.craneCost ?? inputs.craneVal ?? 0) || 0;
+  const permitVal = Number(quote.permitCost ?? inputs.permitVal ?? 0) || 0;
+  const otherCogs = subVal + craneVal + permitVal;
+  const rebates = (Number(inputs.oemRebate) || 0) + (Number(inputs.utilityRebate) || 0);
+  const discount = Number(inputs.discount) || 0;
+  const discountMode: "dollar" | "percent" = inputs.discountMode === "percent" ? "percent" : "dollar";
+  const roundUp = Boolean(inputs.roundUp);
+
+  const changedAssumptions: string[] = [];
+  if (originalFormulaVersion !== PRICING_FORMULA_VERSION) {
+    changedAssumptions.push(`Formula version: ${originalFormulaVersion} -> ${PRICING_FORMULA_VERSION}`);
+  }
+  if (originalPolicies.additionalCostPolicy !== currentPolicies.additionalCostPolicy) {
+    changedAssumptions.push(`Additional costs: ${originalPolicies.additionalCostPolicy} -> ${currentPolicies.additionalCostPolicy}`);
+  }
+  if (originalPolicies.financingRecoveryPolicy !== currentPolicies.financingRecoveryPolicy) {
+    changedAssumptions.push(`Financing recovery: ${originalPolicies.financingRecoveryPolicy} -> ${currentPolicies.financingRecoveryPolicy}`);
+  }
+  if (originalPolicies.financingReportingPolicy !== currentPolicies.financingReportingPolicy) {
+    changedAssumptions.push(`Financing reporting: ${originalPolicies.financingReportingPolicy} -> ${currentPolicies.financingReportingPolicy}`);
+  }
+
+  if (mode === "system_me" || mode === "system_gm") {
+    const laborMode = inputs.laborMode ?? currentSettings.laborMode;
+    const laborHours = Number(inputs.hoursVal ?? quote.laborHoursInput ?? 0) || 0;
+    const laborPercent = Number(inputs.laborPercent ?? currentSettings.laborPercent) || 0;
+    const numTechs = Math.max(1, Number(inputs.numTechs) || 1);
+    const targetMe = Number(inputs.targetMe ?? quote.calculatedMePercent ?? currentSettings.targetMePercent);
+    const targetGm = Number(inputs.targetGm ?? quote.calculatedGrossMargin);
+
+    const calc = calculateSystemPrice({
+      formulaVersion: PRICING_FORMULA_VERSION,
+      calculationMode: mode === "system_gm" ? "gm" : "me",
+      materialsCost: matVal,
+      equipmentCost: equipVal,
+      targetMePercent: mode === "system_me" ? targetMe : undefined,
+      targetGmPercent: mode === "system_gm" ? targetGm : undefined,
+      salesTaxPercent: currentSettings.salesTaxPercent,
+      laborMode,
+      laborHours,
+      laborHourlyRate: currentSettings.laborHourlyRate,
+      numTechs,
+      laborPercent,
+      laborBurdenPercent: currentSettings.laborBurdenPercent,
+      commissionPercent: currentSettings.commissionPercent,
+      commissionBurdenPercent: currentSettings.commissionBurdenPercent,
+      financingFeePercent: currentSettings.financingFeePercent,
+      otherCogs,
+      rebates,
+      discount,
+      discountMode,
+      additionalCostPolicy: currentPolicies.additionalCostPolicy,
+      financingRecoveryPolicy: currentPolicies.financingRecoveryPolicy,
+      financingReportingPolicy: currentPolicies.financingReportingPolicy,
+      roundUp,
+    });
+
+    const safety = assertSafeExternalWritePrice({
+      price: calc.price,
+      roundedPrice: calc.roundedPrice,
+      denominator: calc.denominator,
+      rawCost: matVal + equipVal,
+    });
+    if (!safety.safe) {
+      return { supported: false, missingFields: [], reason: safety.reason };
+    }
+
+    const dollarDiff = Math.round((calc.roundedPrice - originalPrice) * 100) / 100;
+    const percentDiff = originalPrice > 0 ? (dollarDiff / originalPrice) * 100 : 0;
+    const snapshotJson = JSON.stringify({
+      calculationMode: mode,
+      formulaVersion: PRICING_FORMULA_VERSION,
+      additionalCostPolicy: currentPolicies.additionalCostPolicy,
+      financingRecoveryPolicy: currentPolicies.financingRecoveryPolicy,
+      financingReportingPolicy: currentPolicies.financingReportingPolicy,
+      inputs: { ...inputs, matVal, equipVal, subVal, craneVal, permitVal },
+      outputs: {
+        price: calc.roundedPrice,
+        grossMarginPercent: calc.grossMarginPercent,
+        postFinancingMarginPercent: calc.postFinancingMarginPercent,
+        estimatedLabor: calc.roundedEstimatedLabor,
+      },
+      recalculatedFromQuoteId: quote.id,
+    });
+
+    return {
+      supported: true,
+      calculationMode: mode,
+      originalPrice,
+      recalculatedPrice: calc.roundedPrice,
+      dollarDiff,
+      percentDiff,
+      originalGrossMarginPercent,
+      recalculatedGrossMarginPercent: calc.grossMarginPercent,
+      recalculatedPostFinancingMarginPercent: calc.postFinancingMarginPercent,
+      recalculatedEstimatedLabor: calc.roundedEstimatedLabor,
+      recalculatedMePercent: calc.mePercent,
+      originalFormulaVersion,
+      currentFormulaVersion: PRICING_FORMULA_VERSION,
+      originalPolicies,
+      currentPolicies,
+      changedAssumptions,
+      snapshotJson,
+    };
+  } else {
+    const partsCost = matVal + equipVal;
+    const laborMode = inputs.laborMode ?? currentSettings.laborMode;
+    const laborHours = Number(inputs.laborHours ?? quote.laborHoursInput ?? 0) || 0;
+    const highestTechRate = Number(inputs.highestTechRate ?? quote.calculatedLaborRate ?? currentSettings.laborHourlyRate) || 0;
+    const targetGm = Number(inputs.targetGm ?? quote.calculatedGrossMargin);
+    const materialMarkup = Number(inputs.materialMarkup ?? 200);
+
+    const calc = calculateRepairPrice({
+      formulaVersion: PRICING_FORMULA_VERSION,
+      calculationMode: mode === "repair_gm" ? "gm" : "markup",
+      partsCost,
+      materialMarkupPercent: mode === "repair_markup" ? materialMarkup : undefined,
+      targetGmPercent: mode === "repair_gm" ? targetGm : undefined,
+      salesTaxPercent: currentSettings.salesTaxPercent,
+      laborMode,
+      laborHours,
+      laborHourlyRate: currentSettings.laborHourlyRate,
+      highestTechRate,
+      numTechs: Math.max(1, Number(inputs.numTechs) || 1),
+      laborBurdenPercent: currentSettings.laborBurdenPercent,
+      commissionPercent: currentSettings.commissionPercent,
+      financingFeePercent: currentSettings.financingFeePercent,
+      afterHours: Boolean(quote.afterHours ?? inputs.afterHours),
+      financingRecoveryPolicy: currentPolicies.financingRecoveryPolicy,
+      financingReportingPolicy: currentPolicies.financingReportingPolicy,
+      roundUp,
+    });
+
+    const safety = assertSafeExternalWritePrice({
+      price: calc.price,
+      roundedPrice: calc.roundedPrice,
+      denominator: calc.denominator,
+      rawCost: partsCost,
+    });
+    if (!safety.safe) {
+      return { supported: false, missingFields: [], reason: safety.reason };
+    }
+
+    const dollarDiff = Math.round((calc.roundedPrice - originalPrice) * 100) / 100;
+    const percentDiff = originalPrice > 0 ? (dollarDiff / originalPrice) * 100 : 0;
+    const snapshotJson = JSON.stringify({
+      calculationMode: mode,
+      formulaVersion: PRICING_FORMULA_VERSION,
+      additionalCostPolicy: currentPolicies.additionalCostPolicy,
+      financingRecoveryPolicy: currentPolicies.financingRecoveryPolicy,
+      financingReportingPolicy: currentPolicies.financingReportingPolicy,
+      inputs: { ...inputs, partsCost, laborHours, highestTechRate },
+      outputs: {
+        price: calc.roundedPrice,
+        grossMarginPercent: calc.grossMarginPercent,
+        postFinancingMarginPercent: calc.postFinancingMarginPercent,
+      },
+      recalculatedFromQuoteId: quote.id,
+    });
+
+    return {
+      supported: true,
+      calculationMode: mode,
+      originalPrice,
+      recalculatedPrice: calc.roundedPrice,
+      dollarDiff,
+      percentDiff,
+      originalGrossMarginPercent,
+      recalculatedGrossMarginPercent: calc.grossMarginPercent,
+      recalculatedPostFinancingMarginPercent: calc.postFinancingMarginPercent,
+      recalculatedEstimatedLabor: calc.burdenedLaborCost,
+      recalculatedMePercent: calc.roundedPrice > 0 ? (calc.subtotal1 / calc.roundedPrice) * 100 : 0,
+      originalFormulaVersion,
+      currentFormulaVersion: PRICING_FORMULA_VERSION,
+      originalPolicies,
+      currentPolicies,
+      changedAssumptions,
+      snapshotJson,
+    };
+  }
+}
+
 
 
