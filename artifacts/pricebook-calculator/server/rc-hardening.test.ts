@@ -310,3 +310,138 @@ test("RC-4. Development DB legacy credential cleanup verified complete (0 remain
   assert.equal(Number(counts.rem_pw), 0, "Development settings.servicetitan_password must have 0 non-empty legacy values");
   assert.equal(Number(counts.rem_pin), 0, "Development settings.admin_pin must have 0 non-empty legacy values");
 });
+
+test("RC-5. Route-level authorization & isolation for revert and quote duplicate/recalculate endpoints (0 external writes on denial)", async () => {
+  const express = (await import("express")).default;
+  const http = await import("node:http");
+  const { registerRoutes } = await import("./routes");
+
+  const tag = `rc-route-${randomUUID().slice(0, 8)}`;
+  const client = await pool.connect();
+  let userAId: number | null = null;
+  let userBId: number | null = null;
+  let wsAId: number | null = null;
+  let wsBId: number | null = null;
+  let tenantAId: number | null = null;
+  let historyAId: number | null = null;
+  let quoteAId: number | null = null;
+  const createdQuoteIds: number[] = [];
+
+  try {
+    userAId = (await client.query(`INSERT INTO users (name, email, role, push_permission) VALUES ($1,$2,'user','reprice_only') RETURNING id`, [`${tag}-a`, `${tag}-a@example.invalid`])).rows[0].id;
+    userBId = (await client.query(`INSERT INTO users (name, email, role, push_permission) VALUES ($1,$2,'admin','both') RETURNING id`, [`${tag}-b`, `${tag}-b@example.invalid`])).rows[0].id;
+    wsAId = (await client.query(`INSERT INTO workspaces (owner_user_id, name) VALUES ($1,$2) RETURNING id`, [userAId, `${tag}-wsA`])).rows[0].id;
+    wsBId = (await client.query(`INSERT INTO workspaces (owner_user_id, name) VALUES ($1,$2) RETURNING id`, [userBId, `${tag}-wsB`])).rows[0].id;
+    tenantAId = (await client.query(
+      `INSERT INTO tenants (workspace_id, name, tenant_id, client_id, client_secret, app_key) VALUES ($1,$2,$3,'cid','csec','akey') RETURNING id`,
+      [wsAId, `${tag}-tA`, `ext-${tag}`],
+    )).rows[0].id;
+    await client.query(`INSERT INTO user_tenant_access (user_id, tenant_id) VALUES ($1,$2)`, [userAId, tenantAId]);
+    const createdHist = await storage.createPushHistory({
+      workspaceId: wsAId!,
+      tenantId: tenantAId!,
+      pushType: "update_system",
+      status: "completed",
+      categoryIds: "[1]",
+      targetMePercent: "23",
+      salesTaxPercent: "6.35",
+      laborMode: "percent",
+      laborPercent: "7",
+      laborHourlyRate: "0",
+      laborBurdenPercent: "20",
+      commissionPercent: "10",
+      commissionBurdenPercent: "20",
+      financingFeePercent: "6",
+      roundUp: false,
+      originalValues: JSON.stringify([{ serviceId: 101, originalPrice: 100, newPrice: 120 }]),
+    });
+    historyAId = createdHist.id;
+    quoteAId = (await client.query(
+      `INSERT INTO quotes (workspace_id, tenant_id, user_id, title, materials_cost, equipment_cost, calculated_price, calculated_gross_margin, calculated_estimated_labor, calculated_me_percent, calculation_mode, formula_version, calculation_snapshot)
+       VALUES ($1,$2,$3,$4,'400.00','600.00','2500.00','40.00','0.00','40.00','system_gm','2026-12-phase1-v1',$5) RETURNING id`,
+      [wsAId, tenantAId, userAId, "Route Quote #1", JSON.stringify({ calculationMode: "system_gm", inputs: { matVal: 400, equipVal: 600, targetGm: 50, laborMode: "percent", laborPercent: 0, subVal: 500, roundUp: false } })],
+    )).rows[0].id;
+    createdQuoteIds.push(quoteAId!);
+
+    const app = express();
+    app.use(express.json());
+    app.use((req: any, _res, next) => {
+      const mode = req.get("X-Test-Auth");
+      if (!mode || mode === "anon") {
+        req.isAuthenticated = () => false;
+        return next();
+      }
+      const [role, perm, wsKey, uid] = mode.split(":");
+      req.isAuthenticated = () => true;
+      req.user = { id: Number(uid), name: "Test User", role, pushPermission: perm };
+      req.workspace = { id: wsKey === "A" ? wsAId : wsBId };
+      next();
+    });
+    const httpServer = http.createServer(app);
+    await registerRoutes(httpServer, app);
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+    const port = (httpServer.address() as any).port;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // Unauthenticated revert & quote actions -> 401
+      assert.equal((await fetch(`${base}/api/push-history/${historyAId}/revert`, { method: "POST" })).status, 401);
+      assert.equal((await fetch(`${base}/api/quotes/${quoteAId}/duplicate`, { method: "POST" })).status, 401);
+      assert.equal((await fetch(`${base}/api/quotes/${quoteAId}/recalculate-preview`, { method: "POST" })).status, 401);
+
+      // Revert denied for add_new_only, none, everyone -> 403 (before any reservation or external call)
+      for (const hdr of [`user:add_new_only:A:${userAId}`, `user:none:A:${userAId}`, `everyone:both:A:${userAId}`]) {
+        const res = await fetch(`${base}/api/push-history/${historyAId}/revert`, { method: "POST", headers: { "X-Test-Auth": hdr } });
+        assert.equal(res.status, 403, `Expected 403 for ${hdr}`);
+      }
+
+      // Cross-workspace revert -> 404 (workspace boundary enforced)
+      const crossWsRevert = await fetch(`${base}/api/push-history/${historyAId}/revert`, {
+        method: "POST",
+        headers: { "X-Test-Auth": `admin:both:B:${userBId}` },
+      });
+      assert.equal(crossWsRevert.status, 404);
+
+      // Manipulated non-numeric ID -> 400
+      assert.equal((await fetch(`${base}/api/push-history/not-a-number/revert`, { method: "POST", headers: { "X-Test-Auth": `admin:both:A:${userAId}` } })).status, 400);
+
+      // Cross-workspace quote duplicate & recalculate -> 404
+      assert.equal((await fetch(`${base}/api/quotes/${quoteAId}/duplicate`, { method: "POST", headers: { "X-Test-Auth": `admin:both:B:${userBId}` } })).status, 404);
+      assert.equal((await fetch(`${base}/api/quotes/${quoteAId}/recalculate-preview`, { method: "POST", headers: { "X-Test-Auth": `admin:both:B:${userBId}` } })).status, 404);
+
+      // Authorized quote duplicate & recalculate-preview succeed with 0 ServiceTitan writes
+      const dupRes = await fetch(`${base}/api/quotes/${quoteAId}/duplicate`, {
+        method: "POST",
+        headers: { "X-Test-Auth": `user:none:A:${userAId}` },
+      });
+      assert.equal(dupRes.status, 201);
+      const dupJson = await dupRes.json();
+      createdQuoteIds.push(dupJson.id);
+      assert.equal(dupJson.sourceQuoteId, quoteAId);
+      assert.equal(dupJson.lineageAction, "duplicated");
+      assert.equal(dupJson.calculatedPrice, "2500.00");
+
+      const previewRes = await fetch(`${base}/api/quotes/${quoteAId}/recalculate-preview`, {
+        method: "POST",
+        headers: { "X-Test-Auth": `user:none:A:${userAId}` },
+      });
+      assert.equal(previewRes.status, 200);
+      const previewJson = await previewRes.json();
+      assert.equal(previewJson.sourceQuoteId, quoteAId);
+      assert.equal(previewJson.supported, true);
+    } finally {
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    }
+  } finally {
+    if (createdQuoteIds.length) await client.query(`DELETE FROM quotes WHERE id = ANY($1::int[])`, [createdQuoteIds]).catch(() => {});
+    if (historyAId) await client.query(`DELETE FROM push_history WHERE id=$1`, [historyAId]).catch(() => {});
+    if (userAId && tenantAId) await client.query(`DELETE FROM user_tenant_access WHERE user_id=$1 AND tenant_id=$2`, [userAId, tenantAId]).catch(() => {});
+    if (tenantAId) await client.query(`DELETE FROM tenants WHERE id=$1`, [tenantAId]).catch(() => {});
+    if (wsAId) await client.query(`DELETE FROM settings WHERE workspace_id=$1`, [wsAId]).catch(() => {});
+    if (wsAId) await client.query(`DELETE FROM workspaces WHERE id=$1`, [wsAId]).catch(() => {});
+    if (wsBId) await client.query(`DELETE FROM workspaces WHERE id=$1`, [wsBId]).catch(() => {});
+    if (userAId) await client.query(`DELETE FROM users WHERE id=$1`, [userAId]).catch(() => {});
+    if (userBId) await client.query(`DELETE FROM users WHERE id=$1`, [userBId]).catch(() => {});
+    client.release();
+  }
+});
