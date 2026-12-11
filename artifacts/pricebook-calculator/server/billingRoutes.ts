@@ -226,10 +226,16 @@ export function registerCustomerBilling(app:Express){
       !!preview&&preview.workspaceId===req.workspace.id&&preview.expiresAt>Date.now());
     const owner=req.workspace.ownerUserId===req.user.id;
     const {rows:[subscription]}=await pool.query("SELECT contracted_pricing FROM billing_workspace_subscriptions WHERE workspace_id=$1",[req.workspace.id]);
+    const isComplimentaryOrProvisioned = entitlements.hasAccess && ["complimentary", "enterprise_provisioned"].includes(entitlements.status);
+    const customerMessage = isComplimentaryOrProvisioned
+      ? "This workspace is covered by an explicitly authorized complimentary Enterprise agreement. No Stripe subscription is required."
+      : stripeRuntime.syncReady
+        ? "Stripe test billing is connected. Owners can use Billing & Subscription below with explicitly approved pricing. No trials, automatic free access or live charges."
+        : "Stripe billing synchronization is temporarily unavailable. Contact support if you need assistance with workspace billing.";
     res.json({workspace:{id:req.workspace.id,name:req.workspace.name,owner},workspaces:workspaces.map(camel),entitlements,
       pricing:owner?subscription?.contracted_pricing??null:null,
       availablePlans:[],checkoutEnabled:stripeRuntime.syncReady&&stripeRuntime.webhookReady,
-      message:stripeRuntime.syncReady?"Stripe test billing is connected. Owners can use Billing & Subscription below with explicitly approved pricing. No trials, automatic free access or live charges.":stripeRuntime.message});
+      message:customerMessage});
   }));
   router.post("/workspaces/switch",asyncRoute(async(req,res)=>{
     const {workspaceId}=z.object({workspaceId:id}).parse(req.body);

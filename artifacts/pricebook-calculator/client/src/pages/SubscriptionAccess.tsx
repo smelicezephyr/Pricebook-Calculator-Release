@@ -52,6 +52,10 @@ export default function SubscriptionAccess() {
           <div className="space-y-3"><Skeleton className="h-40 w-full rounded-2xl" /><Skeleton className="h-32 w-full rounded-2xl" /></div>
         ) : (() => {
           const d = q.data; const e = d.entitlements;
+          const isAuthorizedAgreement = e.hasAccess && (e.status === "complimentary" || e.status === "enterprise_provisioned");
+          const statusLabel = e.status === "complimentary" && e.planId === "enterprise"
+            ? "Complimentary Enterprise"
+            : cap(e.status);
           return (
             <>
               <section className="rounded-2xl border border-border bg-card shadow-sm p-5 space-y-4" data-testid="card-current-workspace">
@@ -61,14 +65,14 @@ export default function SubscriptionAccess() {
                     <p className="text-lg font-semibold flex items-center gap-2"><Building2 size={16} />{d.workspace.name}</p>
                   </div>
                   <span className={clsx("rounded-full border px-2.5 py-0.5 text-xs font-medium capitalize",
-                    e.hasAccess ? "bg-emerald-50 text-emerald-800 border-emerald-200" : "bg-amber-50 text-amber-900 border-amber-200")}>{cap(e.status)}</span>
+                    e.hasAccess ? "bg-emerald-50 text-emerald-800 border-emerald-200" : "bg-amber-50 text-amber-900 border-amber-200")}>{statusLabel}</span>
                 </div>
                 <p className="text-sm">{e.reason}</p>
                 <dl className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
                   <div><dt className="text-xs text-muted-foreground">Plan</dt><dd className="capitalize">{e.planId ?? "None"}</dd></div>
                   <div><dt className="text-xs text-muted-foreground">Seats</dt><dd className="tabular-nums">{e.seatsUsed} / {e.seatLimit ?? "unset"}</dd></div>
                   <div><dt className="text-xs text-muted-foreground">Tenants</dt><dd className="tabular-nums">{e.tenantsUsed} / {e.tenantLimit ?? "unset"}</dd></div>
-                  <div><dt className="text-xs text-muted-foreground">Expires</dt><dd>{e.expiresAt ? new Date(e.expiresAt).toLocaleDateString() : "—"}</dd></div>
+                  <div><dt className="text-xs text-muted-foreground">Duration / Expires</dt><dd>{e.expiresAt ? new Date(e.expiresAt).toLocaleDateString() : isAuthorizedAgreement ? "Authorized (indefinite)" : "—"}</dd></div>
                 </dl>
                 {(e.overSeatLimit || e.overTenantLimit) && <p className="text-xs text-amber-800">This workspace is over its {e.overSeatLimit ? "seat" : "tenant"} limit.</p>}
                 {e.hasAccess ? (
@@ -87,10 +91,20 @@ export default function SubscriptionAccess() {
                 )}
               </section>
 
-              <div id="billing" className="space-y-2">
-                <h2 className="text-sm font-semibold">Billing & subscription</h2>
-                <WorkspaceStripeBilling key={d.workspace.id} workspaceId={d.workspace.id} owner={d.workspace.owner} />
-              </div>
+              {isAuthorizedAgreement ? (
+                <section className="rounded-2xl border border-border bg-card shadow-sm p-5 space-y-2" data-testid="card-complimentary-agreement">
+                  <h2 className="text-sm font-semibold">Authorized workspace agreement</h2>
+                  <p className="text-sm text-muted-foreground">{d.message}</p>
+                  <p className="text-xs text-muted-foreground">
+                    Entitlement type: <span className="font-medium text-foreground">{statusLabel}</span> · Allowances: <span className="font-medium text-foreground">{e.seatLimit ?? "unset"} seats</span>, <span className="font-medium text-foreground">{e.tenantLimit ?? "unset"} tenants</span>.
+                  </p>
+                </section>
+              ) : (
+                <div id="billing" className="space-y-2">
+                  <h2 className="text-sm font-semibold">Billing & subscription</h2>
+                  <WorkspaceStripeBilling key={d.workspace.id} workspaceId={d.workspace.id} owner={d.workspace.owner} />
+                </div>
+              )}
 
               <section className="rounded-2xl border border-border bg-card shadow-sm p-5 space-y-3">
                 <h2 className="text-sm font-semibold">Your workspaces</h2>
