@@ -22,6 +22,50 @@ function toRequestUser(user: User): Express.User {
   };
 }
 
+const SUPPORTED_GOOGLE_PROVIDERS = new Set(["oauth_google", "google"]);
+
+export class AmbiguousExternalIdentityError extends Error {
+  constructor() {
+    super("Multiple conflicting verified Google identities were returned for this account. Contact an administrator.");
+    this.name = "AmbiguousExternalIdentityError";
+  }
+}
+
+export interface ClerkExternalAccountLike {
+  provider?: string | null;
+  providerUserId?: string | null;
+  verification?: { status?: string | null } | null;
+}
+
+/**
+ * Extracts a single verified Google provider user identifier from Clerk's
+ * trusted server-side externalAccounts list.
+ * - Accepts recognized Google providers ("oauth_google", plus legacy "google").
+ * - Requires verification.status === "verified".
+ * - Requires a non-empty providerUserId (preserved verbatim without normalization).
+ * - Fails closed if multiple distinct verified Google providerUserIds exist.
+ */
+export function extractVerifiedGoogleProviderId(
+  externalAccounts: readonly ClerkExternalAccountLike[] | null | undefined,
+): string | null {
+  if (!Array.isArray(externalAccounts) || externalAccounts.length === 0) {
+    return null;
+  }
+  const verifiedIds = new Set<string>();
+  for (const account of externalAccounts) {
+    const provider = typeof account?.provider === "string" ? account.provider : "";
+    if (!SUPPORTED_GOOGLE_PROVIDERS.has(provider)) continue;
+    if (account?.verification?.status !== "verified") continue;
+    const rawId = typeof account?.providerUserId === "string" ? account.providerUserId : "";
+    if (rawId.trim().length === 0) continue;
+    verifiedIds.add(rawId);
+  }
+  if (verifiedIds.size > 1) {
+    throw new AmbiguousExternalIdentityError();
+  }
+  return verifiedIds.size === 1 ? Array.from(verifiedIds)[0] : null;
+}
+
 export const bridgeClerkUser: RequestHandler = async (req, res, next) => {
   const { userId: clerkUserId } = getAuth(req);
   if (!clerkUserId) return next();
@@ -42,9 +86,7 @@ export const bridgeClerkUser: RequestHandler = async (req, res, next) => {
       });
     }
 
-    const googleAccount = clerkUser.externalAccounts.find(
-      (account) => account.provider === "google",
-    );
+    const verifiedGoogleId = extractVerifiedGoogleProviderId(clerkUser.externalAccounts);
     if(req.session.pendingWorkspaceInvite) {
       const accepted=await acceptInvitation(req.session.pendingWorkspaceInvite,{
         clerkUserId,email:primaryEmail.emailAddress,name:clerkUser.fullName||primaryEmail.emailAddress,
@@ -66,7 +108,7 @@ export const bridgeClerkUser: RequestHandler = async (req, res, next) => {
     }
     const localUser = await storage.upsertClerkUser({
       clerkUserId,
-      googleId: googleAccount?.providerUserId ?? null,
+      googleId: verifiedGoogleId,
       email: primaryEmail.emailAddress,
       name: clerkUser.fullName || primaryEmail.emailAddress,
       avatarUrl: clerkUser.imageUrl || undefined,
@@ -77,7 +119,7 @@ export const bridgeClerkUser: RequestHandler = async (req, res, next) => {
   } catch (error) {
     if(error instanceof InvitationError)
       return res.status(error.status).json({code:error.code,message:error.message});
-    if (error instanceof AccountLinkRequiredError) {
+    if (error instanceof AccountLinkRequiredError || error instanceof AmbiguousExternalIdentityError) {
       return res.status(409).json({
         code: "account_link_required",
         message: error.message,
