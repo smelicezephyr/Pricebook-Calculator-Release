@@ -1,6 +1,7 @@
 import type { Tenant } from "@shared/schema";
 import { createHash } from "node:crypto";
 import { parseRetryAfterMs, withRetry } from "./pushQueue";
+import { resolveDevSyntheticServiceTitanUrls } from "./devSyntheticServiceTitan";
 
 interface TokenResponse {
   access_token: string;
@@ -342,8 +343,11 @@ export class ServiceTitanAPI {
   constructor(tenant: Tenant, options: ServiceTitanAPIOptions = {}) {
     this.tenant = tenant;
     this.environment = options.environment ?? (process.env.NODE_ENV || "development");
-    this.baseUrl = options.baseUrl ?? "https://api.servicetitan.io";
-    this.authUrl = options.authUrl ?? "https://auth.servicetitan.io/connect/token";
+    const devSynthetic = (!options.baseUrl && !options.authUrl)
+      ? resolveDevSyntheticServiceTitanUrls(tenant.tenantId, tenant.clientId)
+      : null;
+    this.baseUrl = options.baseUrl ?? devSynthetic?.baseUrl ?? "https://api.servicetitan.io";
+    this.authUrl = options.authUrl ?? devSynthetic?.authUrl ?? "https://auth.servicetitan.io/connect/token";
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
     this.authTimeoutMs = options.authTimeoutMs ?? 15_000;
     this.maxRetries = options.maxRetries ?? 3;

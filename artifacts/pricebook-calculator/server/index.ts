@@ -223,6 +223,10 @@ app.use((req, res, next) => {
   if (process.env.NODE_ENV === "production") {
     serveStatic(app);
   } else {
+    if (process.env.NODE_ENV === "development" && process.env.REPLIT_DEPLOYMENT !== "1") {
+      const { ensureDevSyntheticServiceTitanServer } = await import("./devSyntheticServiceTitan");
+      await ensureDevSyntheticServiceTitanServer();
+    }
     const { setupVite } = await import("./vite");
     await setupVite(httpServer, app);
   }
