@@ -143,8 +143,8 @@ interface Category {
 
 export default function PushToServiceTitan() {
   const { tenants, isLoading: isTenantsLoading } = useTenants();
-  const { user, isAdmin } = useAuth();
-  const pushPermission = isAdmin ? "both" : (user?.pushPermission ?? "both");
+  const { isAdmin, resolvedPushPermission } = useAuth();
+  const pushPermission = resolvedPushPermission;
   const [, setLocation] = useLocation();
   const { toast } = useToast();
   const { data: locationsList = [] } = useQuery<Location[]>({ queryKey: ['/api/locations'] });
@@ -291,7 +291,6 @@ export default function PushToServiceTitan() {
       setTargetGmPercent(baseGm.toFixed(1));
       setRepairUpdateTargetGm((baseGm + 20).toFixed(1));
       setNewRepairTargetGm((baseGm + 20).toFixed(1));
-      setSalesTaxPercent(settings.salesTaxPercent);
       setLaborMode(settings.laborMode as "hours" | "percent");
       setLaborHourlyRate(computeRecommendedLaborRate(settings).toFixed(2));
       setLaborPercent(settings.laborPercent);
@@ -300,6 +299,7 @@ export default function PushToServiceTitan() {
       setCommissionBurdenPercent(settings.commissionBurdenPercent);
       setFinancingFeePercent(settings.financingFeePercent);
       if (!selectedTenantId) {
+        setSalesTaxPercent(settings.salesTaxPercent);
         setRepairSalesTaxPercent(settings.salesTaxPercent);
         setRepairUpdateSalesTaxPercent(settings.salesTaxPercent);
       }
@@ -518,6 +518,20 @@ export default function PushToServiceTitan() {
       .catch(() => {}); // Silent fail — doesn't block the push flow
   }, [selectedTenantId]);
 
+  // Propagate active tenant's assigned location tax rate consistently across all four push tabs
+  // (falling back to workspace default only when no tenant location rate exists).
+  useEffect(() => {
+    const fallbackTax = settings?.salesTaxPercent || "6.35";
+    const selectedTenant = tenants.find((t) => t.id === selectedTenantId);
+    const loc = selectedTenant?.locationId != null
+      ? locationsList.find((l) => l.id === selectedTenant.locationId)
+      : undefined;
+    const resolvedTax = loc ? loc.salesTaxPercent.toString() : fallbackTax;
+    setSalesTaxPercent(resolvedTax);
+    setRepairSalesTaxPercent(resolvedTax);
+    setRepairUpdateSalesTaxPercent(resolvedTax);
+  }, [selectedTenantId, tenants, locationsList, settings?.salesTaxPercent]);
+
   const handleTenantSelect = async (value: string) => {
     const id = Number(value);
     setSelectedTenantId(id);
@@ -545,13 +559,18 @@ export default function PushToServiceTitan() {
     }
 
     try {
-      const response = await testConnection(id);
-      const result = await response.json();
-      if (result.success) {
-        setConnectionStatus('connected');
-        await loadCategories(id);
+      if (isAdmin) {
+        const response = await testConnection(id);
+        const result = await response.json();
+        if (result.success) {
+          setConnectionStatus('connected');
+          await loadCategories(id);
+        } else {
+          setConnectionStatus('failed');
+        }
       } else {
-        setConnectionStatus('failed');
+        await loadCategories(id);
+        setConnectionStatus('connected');
       }
     } catch (err) {
       setConnectionStatus('failed');
@@ -1499,9 +1518,17 @@ export default function PushToServiceTitan() {
                 <div className="flex items-start gap-2 mt-3 px-3 py-2 rounded-md bg-blue-50 dark:bg-blue-950 border border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-200 text-sm" data-testid="banner-push-permission-notice">
                   <Info className="h-4 w-4 mt-0.5 shrink-0" />
                   <span>
-                    Your account is limited to{" "}
-                    <strong>{pushPermission === "reprice_only" ? "Reprice only" : "Add new only"}</strong>.
-                    {" "}Contact an admin to change this.
+                    {pushPermission === "none" ? (
+                      <>
+                        Your account has <strong>No push access</strong>. Contact an admin to enable ServiceTitan push workflows.
+                      </>
+                    ) : (
+                      <>
+                        Your account is limited to{" "}
+                        <strong>{pushPermission === "reprice_only" ? "Reprice only" : "Add new only"}</strong>.
+                        {" "}Contact an admin to change this.
+                      </>
+                    )}
                   </span>
                 </div>
               )}
@@ -1760,7 +1787,7 @@ export default function PushToServiceTitan() {
                         <span className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground">%</span>
                       </div>
                       <p className="text-xs text-muted-foreground">
-                        Tax rate applied to the total price
+                        Tax rate applied to material and equipment acquisition costs
                       </p>
                     </div>
                   </div>
@@ -1989,7 +2016,7 @@ export default function PushToServiceTitan() {
                   {/* Summary Badge */}
                   <div className="flex flex-wrap gap-2 pt-4 border-t">
                     <Badge variant="secondary" className="text-xs">
-                      Target M&E: {targetMePercent}%
+                      {systemCalcMode === "gm" ? `Target GM: ${targetGmPercent}%` : `Target M&E: ${targetMePercent}%`}
                     </Badge>
                     <Badge variant="secondary" className="text-xs">
                       Sales Tax: {salesTaxPercent}%
@@ -2509,7 +2536,9 @@ export default function PushToServiceTitan() {
 
                     {/* Summary Badges */}
                     <div className="flex flex-wrap gap-2 pt-4 border-t">
-                      <Badge variant="secondary" className="text-xs">Markup: {repairUpdateMaterialMarkup}%</Badge>
+                      <Badge variant="secondary" className="text-xs">
+                        {repairUpdateCalcMode === "gm" ? `Target GM: ${repairUpdateTargetGm}%` : `Markup: ${repairUpdateMaterialMarkup}%`}
+                      </Badge>
                       <Badge variant="secondary" className="text-xs">Tax: {repairUpdateSalesTaxPercent}%</Badge>
                       <Badge variant="secondary" className="text-xs">
                         {repairUpdateLaborMode === "percent"
@@ -2630,7 +2659,7 @@ export default function PushToServiceTitan() {
                           Create New System Task
                         </CardTitle>
                         <CardDescription>
-                          Create a new system installation service with M&E calculated pricing
+                          Create a new system installation service with {systemCalcMode === "gm" ? "Target GM" : "Target M&E"} calculated pricing
                         </CardDescription>
                       </div>
                     </div>
@@ -3446,10 +3475,12 @@ export default function PushToServiceTitan() {
                           <span className="text-muted-foreground">Sales Tax ({repairSalesTaxPercent}%)</span>
                           <span className="font-medium">${repairCalculations.salesTax.toFixed(2)}</span>
                         </div>
-                        <div className="flex justify-between text-sm">
-                          <span className="text-muted-foreground">{repairMaterialMarkup}% Markup</span>
-                          <span className="font-medium">${repairCalculations.markupAmount.toFixed(2)}</span>
-                        </div>
+                        {newRepairCalcMode !== "gm" && (
+                          <div className="flex justify-between text-sm">
+                            <span className="text-muted-foreground">{repairMaterialMarkup}% Markup</span>
+                            <span className="font-medium">${repairCalculations.markupAmount.toFixed(2)}</span>
+                          </div>
+                        )}
                         {repairLaborMode !== "percent" && (
                           <div className="flex justify-between text-sm">
                             <span className="text-muted-foreground">

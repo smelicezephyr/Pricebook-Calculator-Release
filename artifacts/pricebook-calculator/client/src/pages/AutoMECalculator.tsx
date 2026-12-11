@@ -178,8 +178,55 @@ export default function AutoMECalculator() {
   if (settingsLoading || !settings) return null;
 
   const priceKey = results.price.toFixed(2);
-  const effectivePriceGated = isPriceGated || Boolean(settings?.requirePriceReveal && !isAdmin);
+  const effectivePriceGated = Boolean(settings?.requirePriceReveal && !isAdmin);
   const locked = effectivePriceGated && revealedKey !== priceKey;
+
+  const buildSystemGmSnapshot = () =>
+    JSON.stringify({
+      calculationMode: "system_gm",
+      formulaVersion: PRICING_FORMULA_VERSION,
+      additionalCostPolicy: settings.additionalCostPolicy ?? "pass_through",
+      financingRecoveryPolicy: settings.financingRecoveryPolicy ?? "legacy",
+      financingReportingPolicy: settings.financingReportingPolicy ?? "legacy",
+      inputs: {
+        matVal,
+        equipVal,
+        targetGm: targetGmVal,
+        salesTaxPercent,
+        laborMode,
+        hoursVal,
+        laborPercent,
+        numTechs: numTechsVal,
+        commissionPercent,
+        financingFeePercent,
+        subVal,
+        craneVal,
+        permitVal,
+        oemRebate: oemRebateVal,
+        utilityRebate: utilityRebateVal,
+        roundUp,
+      },
+      breakdown: {
+        materials: results.breakdown.materials,
+        equipment: results.breakdown.equipment,
+        tax: results.breakdown.tax,
+        taxedMeCost: results.breakdown.materials + results.breakdown.equipment + results.breakdown.tax,
+        laborCost: results.breakdown.laborCost,
+        commission: results.breakdown.commission,
+        financing: results.breakdown.financing,
+        subcontractor: results.breakdown.subcontractor,
+        crane: results.breakdown.crane,
+        permit: results.breakdown.permit,
+      },
+      outputs: {
+        price: results.price,
+        grossMarginPercent: results.metrics.grossMarginPercent,
+        grossMarginAmount: results.metrics.grossMarginAmount,
+        estimatedLabor: results.estimatedLabor,
+        directLaborCost: results.directLaborCost,
+        mePercent: results.computedMePercent,
+      },
+    });
 
   const handleReveal = async (jobNumber: string, customerName: string) => {
     await createQuote.mutateAsync({
@@ -198,6 +245,9 @@ export default function AutoMECalculator() {
       subcontractorCost: subVal.toString(),
       craneCost: craneVal.toString(),
       permitCost: permitVal.toString(),
+      calculationMode: "system_gm",
+      formulaVersion: PRICING_FORMULA_VERSION,
+      calculationSnapshot: buildSystemGmSnapshot(),
     });
     setRevealedKey(priceKey);
   };
@@ -218,6 +268,9 @@ export default function AutoMECalculator() {
       subcontractorCost: subVal.toString(),
       craneCost: craneVal.toString(),
       permitCost: permitVal.toString(),
+      calculationMode: "system_gm",
+      formulaVersion: PRICING_FORMULA_VERSION,
+      calculationSnapshot: buildSystemGmSnapshot(),
     }, {
       onSuccess: () => {
         setIsSaveOpen(false);
@@ -242,7 +295,7 @@ export default function AutoMECalculator() {
             Reset
           </Button>
           <Dialog open={isSaveOpen} onOpenChange={setIsSaveOpen}>
-            {!isPriceGated && (
+            {!effectivePriceGated && (
               <DialogTrigger asChild>
                 <Button className="gap-2 shadow-lg shadow-primary/20 hover:shadow-primary/30" data-testid="button-save-system-gm">
                   <Save size={16} />
@@ -495,7 +548,7 @@ export default function AutoMECalculator() {
                 <p className="text-3xl font-bold text-primary" data-testid="text-computed-me-percent">
                   {results.price > 0 ? formatPercent(results.computedMePercent) : "—"}
                 </p>
-                <p className="text-xs text-muted-foreground mt-1">Required to hit {targetGm || "—"}% GM</p>
+                <p className="text-xs text-muted-foreground mt-1">Target: {targetGm || "—"}% GM</p>
               </div>
               <div className="bg-card border border-border rounded-xl p-4 flex flex-col justify-center">
                 <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider mb-1">Selling Price</p>

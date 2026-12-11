@@ -215,6 +215,34 @@ export default function RepairCalculator() {
     }
   };
 
+  const buildRepairMarkupSnapshot = () =>
+    JSON.stringify({
+      calculationMode: "repair_markup",
+      formulaVersion: PRICING_FORMULA_VERSION,
+      additionalCostPolicy: settings?.additionalCostPolicy ?? "pass_through",
+      financingRecoveryPolicy: settings?.financingRecoveryPolicy ?? "legacy",
+      financingReportingPolicy: settings?.financingReportingPolicy ?? "legacy",
+      inputs: {
+        partsVal: partsTotal,
+        materialMarkup: parseFloat(materialMarkup) || 200,
+        salesTaxPercent,
+        laborMode,
+        laborHours: laborHoursVal,
+        numTechs: parseFloat(numTechs) || 1,
+        highestTechRate: parseFloat(highestTechRate) || 0,
+        laborRate: parseFloat(laborRate) || 0,
+        commissionPercent,
+        financingFeePercent,
+        afterHours,
+        roundUp,
+      },
+      outputs: {
+        price: totalPrice,
+        grossMarginPercent,
+        estimatedLabor: estimatedLaborField,
+      },
+    });
+
   const handleSave = () => {
     createQuote.mutate({
       taxRateUsedPercent: salesTaxPercent,
@@ -232,6 +260,9 @@ export default function RepairCalculator() {
       craneCost: "0",
       permitCost: "0",
       afterHours,
+      calculationMode: "repair_markup",
+      formulaVersion: PRICING_FORMULA_VERSION,
+      calculationSnapshot: buildRepairMarkupSnapshot(),
     } as any, {
       onSuccess: async () => {
         await downloadImage();
@@ -245,7 +276,7 @@ export default function RepairCalculator() {
     new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(val);
 
   const priceKey = totalPrice.toFixed(2);
-  const effectivePriceGated = isPriceGated || Boolean(settings?.requirePriceReveal && !isAdmin);
+  const effectivePriceGated = Boolean(settings?.requirePriceReveal && !isAdmin);
   const locked = effectivePriceGated && revealedKey !== priceKey;
 
   const handleReveal = async (jobNumber: string, customerName: string) => {
@@ -266,6 +297,9 @@ export default function RepairCalculator() {
       craneCost: "0",
       permitCost: "0",
       afterHours,
+      calculationMode: "repair_markup",
+      formulaVersion: PRICING_FORMULA_VERSION,
+      calculationSnapshot: buildRepairMarkupSnapshot(),
     } as any);
     setRevealedKey(priceKey);
   };
@@ -303,7 +337,7 @@ export default function RepairCalculator() {
           </Button>
 
           <Dialog open={isSaveOpen} onOpenChange={setIsSaveOpen}>
-            {!isPriceGated && (
+            {!effectivePriceGated && (
               <DialogTrigger asChild>
                 <Button className="gap-2 shadow-lg shadow-primary/20 hover:shadow-primary/30" data-testid="button-save-repair">
                   <Save size={16} />

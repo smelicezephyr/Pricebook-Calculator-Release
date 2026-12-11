@@ -101,11 +101,44 @@ export async function registerRoutes(
   }
 
   async function canAccessTenant(req: Request, tenantId: number): Promise<boolean> {
-    const role = req.user!.role;
-    if (role !== "admin" && role !== "user" && role !== "manager") return false;
-    if (!req.workspace) return false;
+    const role = req.user?.role;
+    if (role !== "admin" && role !== "user" && role !== "manager" && role !== "everyone") return false;
+    if (!req.workspace || !req.user) return false;
     const tenant = await storage.getTenant(tenantId);
-    return tenant?.workspaceId === req.workspace.id;
+    if (!tenant || tenant.workspaceId !== req.workspace.id) return false;
+    if (role === "admin") return true;
+    const assigned = await storage.getUserTenantIds(req.user.id);
+    return assigned.includes(tenantId);
+  }
+
+  function hasAnyPushAccess(req: Request): boolean {
+    const role = req.user?.role;
+    if (role === "admin") return true;
+    if (role !== "user" && role !== "manager") return false;
+    const perm = req.user?.pushPermission;
+    return perm === "both" || perm === "reprice_only" || perm === "add_new_only";
+  }
+
+  function requirePushAccess(req: Request, res: Response, next: NextFunction) {
+    if (!req.isAuthenticated()) return res.status(401).json({ message: "Not authenticated" });
+    if (!hasAnyPushAccess(req)) {
+      return res.status(403).json({ message: "You do not have ServiceTitan push permissions." });
+    }
+    next();
+  }
+
+  async function resolveTenantEffectiveTaxPercent(workspaceId: number, tenantId: number | null | undefined, fallbackSalesTaxPercent: string): Promise<number> {
+    if (tenantId != null) {
+      const tenant = await storage.getTenant(tenantId);
+      if (tenant && tenant.workspaceId === workspaceId && tenant.locationId != null) {
+        const loc = await storage.getLocation(tenant.locationId);
+        if (loc && loc.workspaceId === workspaceId) {
+          const locTax = parseFloat(loc.salesTaxPercent);
+          if (Number.isFinite(locTax) && locTax >= 0) return locTax;
+        }
+      }
+    }
+    return parseFloat(fallbackSalesTaxPercent) || 0;
   }
 
   async function canAccessPayrollTenant(req: Request, tenantId: number): Promise<boolean> {
@@ -196,12 +229,23 @@ export async function registerRoutes(
       return res.status(400).json({ message: "Invalid role" });
     }
     const validRole = role as "everyone" | "user" | "manager" | "admin";
-    const {rows:[membership]}=await pool.query("SELECT role FROM workspace_memberships WHERE user_id=$1 AND workspace_id=$2",[id,req.workspace!.id]);
+    const {rows:[membership]}=await pool.query("SELECT role,app_role,push_permission FROM workspace_memberships WHERE user_id=$1 AND workspace_id=$2",[id,req.workspace!.id]);
     if(!membership)return res.status(403).json({message:"User is not a member of the selected workspace."});
     if(membership.role==="owner"&&validRole!=="admin")return res.status(409).json({message:"Transfer workspace ownership before reducing its owner's administrative access."});
-    await pool.query("UPDATE workspace_memberships SET role=$3,app_role=$4 WHERE user_id=$1 AND workspace_id=$2",
-      [id,req.workspace!.id,membership.role==="owner"?"owner":validRole==="admin"?"admin":"member",validRole]);
-    res.json({...await storage.getUserById(id),role:validRole});
+    // Default Manager push permission to 'both' when newly assigned as manager,
+    // while preserving explicitly configured restrictions on existing managers.
+    // 'everyone' has no push access.
+    const nextPushPermission =
+      validRole === "admin"
+        ? "both"
+        : validRole === "everyone"
+          ? "none"
+          : validRole === "manager" && membership.app_role !== "manager"
+            ? "both"
+            : (membership.push_permission ?? "none");
+    await pool.query("UPDATE workspace_memberships SET role=$3,app_role=$4,push_permission=$5 WHERE user_id=$1 AND workspace_id=$2",
+      [id,req.workspace!.id,membership.role==="owner"?"owner":validRole==="admin"?"admin":"member",validRole,nextPushPermission]);
+    res.json({...await storage.getUserById(id),role:validRole,pushPermission:nextPushPermission});
   });
 
   app.patch("/api/admin/users/:id/push-permission", requireAdmin, async (req, res) => {
@@ -674,19 +718,60 @@ export async function registerRoutes(
   });
 
   // My accessible tenant IDs (used by frontend to filter dropdowns)
-  app.get("/api/my/tenant-ids", requireUserOrAdmin, async (req, res) => {
-    const ids = await storage.getTenantIdsByWorkspace(req.workspace!.id);
-    res.json(ids);
+  app.get("/api/my/tenant-ids", requireAuth, async (req, res) => {
+    const workspaceIds = await storage.getTenantIdsByWorkspace(req.workspace!.id);
+    if (req.user!.role === "admin") {
+      return res.json(workspaceIds);
+    }
+    const assigned = await storage.getUserTenantIds(req.user!.id);
+    res.json(workspaceIds.filter((id) => assigned.includes(id)));
   });
 
   // ── Settings Routes ─────────────────────────────────────────────────────────
 
   app.get(api.settings.get.path, requireAuth, async (req, res) => {
-    const settings = await storage.getSettings(req.workspace!.id);
-    res.json(sanitizeSettingsResponse(settings));
+    const workspaceSettings = await storage.getSettings(req.workspace!.id);
+    const sanitized = sanitizeSettingsResponse(workspaceSettings);
+    // Overlay personal default tenant preference if set and accessible
+    const { rows: [memberPref] } = await pool.query(
+      "SELECT default_tenant_id FROM workspace_memberships WHERE workspace_id=$1 AND user_id=$2",
+      [req.workspace!.id, req.user!.id],
+    );
+    let effectiveDefaultTenantId = sanitized.defaultTenantId ?? null;
+    if (memberPref?.default_tenant_id != null && (await canAccessTenant(req, memberPref.default_tenant_id))) {
+      effectiveDefaultTenantId = memberPref.default_tenant_id;
+    } else if (effectiveDefaultTenantId != null && !(await canAccessTenant(req, effectiveDefaultTenantId))) {
+      effectiveDefaultTenantId = null;
+    }
+    res.json({
+      ...sanitized,
+      defaultTenantId: effectiveDefaultTenantId,
+      canEditWorkspaceSettings: req.user!.role === "admin",
+    });
   });
 
-  app.put(api.settings.update.path, requireAuth, async (req, res) => {
+  // Personal preference: default assigned tenant (available to all authenticated members; never alters workspace standards)
+  app.put("/api/preferences/default-tenant", requireAuth, async (req, res) => {
+    try {
+      const schema = z.object({ defaultTenantId: z.number().int().positive().nullable() });
+      const { defaultTenantId } = schema.parse(req.body);
+      if (defaultTenantId != null && !(await canAccessTenant(req, defaultTenantId))) {
+        return res.status(403).json({ message: "You do not have access to that tenant." });
+      }
+      await pool.query(
+        "UPDATE workspace_memberships SET default_tenant_id=$3 WHERE workspace_id=$1 AND user_id=$2",
+        [req.workspace!.id, req.user!.id, defaultTenantId],
+      );
+      res.json({ defaultTenantId });
+    } catch (err) {
+      if (err instanceof z.ZodError) {
+        return res.status(400).json({ message: err.errors[0]?.message ?? "Invalid default tenant preference." });
+      }
+      res.status(500).json({ message: "Could not save default tenant preference." });
+    }
+  });
+
+  app.put(api.settings.update.path, requireAdmin, async (req, res) => {
     try {
       const input = api.settings.update.input.parse(req.body);
       const workspaceId = req.workspace!.id;
@@ -724,7 +809,10 @@ export async function registerRoutes(
 
   app.get(api.quotes.list.path, requireAuth, async (req, res) => {
     const quotes = await storage.getQuotes(req.workspace!.id);
-    res.json(quotes);
+    if (req.user!.role === "admin") {
+      return res.json(quotes);
+    }
+    res.json(quotes.filter((q) => q.userId === req.user!.id));
   });
 
   app.post(api.quotes.create.path, requireAuth, async (req, res) => {
@@ -733,10 +821,18 @@ export async function registerRoutes(
       // If the frontend didn't send a tenantId (e.g. tenant selector wasn't visible),
       // auto-assign from the user's access when they have exactly one tenant.
       const workspaceTenantIds = await storage.getTenantIdsByWorkspace(req.workspace!.id);
+      const accessibleTenantIds = req.user!.role === "admin"
+        ? workspaceTenantIds
+        : workspaceTenantIds.filter((tid) => (req.user ? true : false));
       if (input.tenantId == null) {
-        if (workspaceTenantIds.length === 1) input.tenantId = workspaceTenantIds[0];
-      } else if (!workspaceTenantIds.includes(input.tenantId)) {
-        return res.status(403).json({ message: "That tenant is not part of your workspace." });
+        if (req.user!.role === "admin") {
+          if (accessibleTenantIds.length === 1) input.tenantId = accessibleTenantIds[0];
+        } else {
+          const assigned = (await storage.getUserTenantIds(req.user!.id)).filter((tid) => workspaceTenantIds.includes(tid));
+          if (assigned.length === 1) input.tenantId = assigned[0];
+        }
+      } else if (!(await canAccessTenant(req, input.tenantId))) {
+        return res.status(403).json({ message: "You don't have access to that tenant." });
       }
       const quote = await storage.createQuote(input, req.user!.id, req.workspace!.id);
       res.status(201).json(quote);
@@ -755,12 +851,18 @@ export async function registerRoutes(
     if (isNaN(id)) {
       return res.status(400).json({ message: "Invalid ID" });
     }
+    const workspaceQuotes = await storage.getQuotes(req.workspace!.id);
+    const target = workspaceQuotes.find((q) => q.id === id);
+    if (!target) return res.status(404).json({ message: "Quote not found" });
+    if (req.user!.role !== "admin" && target.userId !== req.user!.id) {
+      return res.status(403).json({ message: "You can only delete your own saved quotes." });
+    }
     const result = await storage.deleteQuote(id, req.workspace!.id);
     if (result.forbidden) return res.status(403).json({ message: "Not your quote" });
     res.status(204).send();
   });
 
-  app.delete("/api/quotes", requireAuth, async (req, res) => {
+  app.delete("/api/quotes", requireAdmin, async (req, res) => {
     await storage.clearWorkspaceQuotes(req.workspace!.id);
     res.status(204).send();
   });
@@ -775,6 +877,9 @@ export async function registerRoutes(
     const original = workspaceQuotes.find((q) => q.id === id);
     if (!original) {
       return res.status(404).json({ message: "Quote not found in this workspace." });
+    }
+    if (req.user!.role !== "admin" && original.userId !== req.user!.id) {
+      return res.status(403).json({ message: "You can only duplicate your own saved quotes." });
     }
     if (original.tenantId != null && !(await canAccessTenant(req, original.tenantId))) {
       return res.status(403).json({ message: "You don't have access to this quote's tenant." });
@@ -821,13 +926,21 @@ export async function registerRoutes(
     if (!original) {
       return res.status(404).json({ message: "Quote not found in this workspace." });
     }
+    if (req.user!.role !== "admin" && original.userId !== req.user!.id) {
+      return res.status(403).json({ message: "You can only recalculate your own saved quotes." });
+    }
     if (original.tenantId != null && !(await canAccessTenant(req, original.tenantId))) {
       return res.status(403).json({ message: "You don't have access to this quote's tenant." });
     }
     const currentSettings = await storage.getSettings(req.workspace!.id);
+    const effectiveSalesTaxPercent = await resolveTenantEffectiveTaxPercent(
+      req.workspace!.id,
+      original.tenantId,
+      currentSettings.salesTaxPercent,
+    );
     const comparison = recalculateHistoricalQuote(original, {
       targetMePercent: parseFloat(currentSettings.targetMePercent) || 23,
-      salesTaxPercent: parseFloat(currentSettings.salesTaxPercent) || 0,
+      salesTaxPercent: effectiveSalesTaxPercent,
       laborMode: currentSettings.laborMode || "percent",
       laborHourlyRate: parseFloat(currentSettings.laborHourlyRate) || 0,
       laborPercent: parseFloat(currentSettings.laborPercent) || 0,
@@ -859,13 +972,21 @@ export async function registerRoutes(
     if (!original) {
       return res.status(404).json({ message: "Quote not found in this workspace." });
     }
+    if (req.user!.role !== "admin" && original.userId !== req.user!.id) {
+      return res.status(403).json({ message: "You can only recalculate your own saved quotes." });
+    }
     if (original.tenantId != null && !(await canAccessTenant(req, original.tenantId))) {
       return res.status(403).json({ message: "You don't have access to this quote's tenant." });
     }
     const currentSettings = await storage.getSettings(req.workspace!.id);
+    const effectiveSalesTaxPercent = await resolveTenantEffectiveTaxPercent(
+      req.workspace!.id,
+      original.tenantId,
+      currentSettings.salesTaxPercent,
+    );
     const comparison = recalculateHistoricalQuote(original, {
       targetMePercent: parseFloat(currentSettings.targetMePercent) || 23,
-      salesTaxPercent: parseFloat(currentSettings.salesTaxPercent) || 0,
+      salesTaxPercent: effectiveSalesTaxPercent,
       laborMode: currentSettings.laborMode || "percent",
       laborHourlyRate: parseFloat(currentSettings.laborHourlyRate) || 0,
       laborPercent: parseFloat(currentSettings.laborPercent) || 0,
@@ -896,7 +1017,7 @@ export async function registerRoutes(
         calculatedEstimatedLabor: comparison.recalculatedEstimatedLabor.toFixed(2),
         calculatedMePercent: comparison.recalculatedMePercent.toFixed(2),
         calculatedLaborRate: original.calculatedLaborRate,
-        taxRateUsedPercent: currentSettings.salesTaxPercent,
+        taxRateUsedPercent: effectiveSalesTaxPercent.toFixed(2),
         subcontractorCost: original.subcontractorCost,
         craneCost: original.craneCost,
         permitCost: original.permitCost,
@@ -996,7 +1117,7 @@ export async function registerRoutes(
   });
 
   // Location Routes
-  app.get("/api/locations", requireUserOrAdmin, async (req, res) => {
+  app.get("/api/locations", requireAuth, async (req, res) => {
     const allLocations = await storage.getLocations(req.workspace!.id);
     res.json(allLocations);
   });
@@ -1062,13 +1183,29 @@ export async function registerRoutes(
     }
   });
 
+  // Minimal tenant payload for non-admin members (never exposes external tenant IDs, client IDs, ZIPs, or credentials)
+  const sanitizeTenantForMember = (tenant: any) => ({
+    id: tenant.id,
+    workspaceId: tenant.workspaceId,
+    name: tenant.name,
+    locationId: tenant.locationId,
+    combinedTaxRate: tenant.combinedTaxRate,
+    taxStatus: tenant.taxStatus,
+    afterHoursMultiplier: tenant.afterHoursMultiplier,
+    isActive: tenant.isActive,
+    sortOrder: tenant.sortOrder,
+  });
+
   // Tenant Routes
-  // Uses requireAuth (not requireUserOrAdmin) so that `everyone` role users can
-  // see their assigned tenants — this populates the tenant selector on calculators
-  // and ensures saved quotes carry the correct tenant_id.
+  // Uses requireAuth so assigned tenants populate calculator selectors cleanly,
+  // while non-admins receive ONLY their explicitly assigned tenants with minimal non-administrative metadata.
   app.get(api.tenants.list.path, requireAuth, async (req, res) => {
     const tenants = await storage.getTenants(req.workspace!.id);
-    res.json(tenants.map(sanitizeTenant));
+    if (req.user!.role === "admin") {
+      return res.json(tenants.map(sanitizeTenant));
+    }
+    const assigned = await storage.getUserTenantIds(req.user!.id);
+    res.json(tenants.filter((t) => assigned.includes(t.id)).map(sanitizeTenantForMember));
   });
 
   app.get(api.tenants.get.path, requireUserOrAdmin, async (req, res) => {
@@ -1083,7 +1220,7 @@ export async function registerRoutes(
     if (!tenant) {
       return res.status(404).json({ message: "Tenant not found" });
     }
-    res.json(sanitizeTenant(tenant));
+    res.json(req.user!.role === "admin" ? sanitizeTenant(tenant) : sanitizeTenantForMember(tenant));
   });
 
   app.post(api.tenants.create.path, requireWorkspaceOwner, async (req, res) => {
@@ -1246,7 +1383,7 @@ export async function registerRoutes(
   });
 
   // ServiceTitan API Routes
-  app.post("/api/servicetitan/:tenantId/test", requireUserOrAdmin, async (req, res) => {
+  app.post("/api/servicetitan/:tenantId/test", requireAdmin, async (req, res) => {
     const tenantId = Number(req.params.tenantId);
     if (isNaN(tenantId)) {
       return res.status(400).json({ success: false, message: "Invalid tenant ID" });
@@ -1366,7 +1503,7 @@ export async function registerRoutes(
     }
   });
 
-  app.get("/api/servicetitan/:tenantId/categories", requireUserOrAdmin, async (req, res) => {
+  app.get("/api/servicetitan/:tenantId/categories", requirePushAccess, async (req, res) => {
     const tenantId = Number(req.params.tenantId);
     if (isNaN(tenantId)) {
       return res.status(400).json({ message: "Invalid tenant ID" });
@@ -1387,7 +1524,7 @@ export async function registerRoutes(
     }
   });
 
-  app.get("/api/servicetitan/:tenantId/services", requireUserOrAdmin, async (req, res) => {
+  app.get("/api/servicetitan/:tenantId/services", requirePushAccess, async (req, res) => {
     const tenantId = Number(req.params.tenantId);
     const categoryId = req.query.categoryId ? Number(req.query.categoryId) : undefined;
     if (isNaN(tenantId)) {
@@ -1409,7 +1546,10 @@ export async function registerRoutes(
     }
   });
 
-  app.patch("/api/servicetitan/:tenantId/services/:serviceId", requireUserOrAdmin, async (req, res) => {
+  app.patch("/api/servicetitan/:tenantId/services/:serviceId", requirePushAccess, async (req, res) => {
+    if (!isPushPermissionAllowed(req.user?.role, req.user?.pushPermission, "reprice")) {
+      return res.status(403).json({ message: "You don't have permission to reprice ServiceTitan services." });
+    }
     const tenantId = Number(req.params.tenantId);
     const serviceId = Number(req.params.serviceId);
     if (isNaN(tenantId) || isNaN(serviceId)) {
@@ -1431,7 +1571,7 @@ export async function registerRoutes(
     }
   });
 
-  app.get("/api/servicetitan/:tenantId/gl-accounts", requireUserOrAdmin, async (req, res) => {
+  app.get("/api/servicetitan/:tenantId/gl-accounts", requirePushAccess, async (req, res) => {
     const tenantId = Number(req.params.tenantId);
     if (isNaN(tenantId)) {
       return res.status(400).json({ message: "Invalid tenant ID" });
@@ -1573,7 +1713,10 @@ export async function registerRoutes(
     mimeType: z.string().regex(/^image\//, "Must be an image MIME type"),
   });
 
-  app.post("/api/servicetitan/:tenantId/services/:serviceId/image", requireUserOrAdmin, async (req, res) => {
+  app.post("/api/servicetitan/:tenantId/services/:serviceId/image", requirePushAccess, async (req, res) => {
+    if (!isPushPermissionAllowed(req.user?.role, req.user?.pushPermission, "add_new")) {
+      return res.status(403).json({ message: "You don't have permission to add ServiceTitan service images." });
+    }
     const tenantId = Number(req.params.tenantId);
     const serviceId = Number(req.params.serviceId);
     if (isNaN(tenantId) || isNaN(serviceId)) {
@@ -1764,7 +1907,7 @@ export async function registerRoutes(
   });
 
   // Test endpoint: Try different field names for updating estimated labor cost
-  app.post("/api/servicetitan/:tenantId/test-cost-update/:serviceId", requireUserOrAdmin, async (req, res) => {
+  app.post("/api/servicetitan/:tenantId/test-cost-update/:serviceId", requireAdmin, async (req, res) => {
     const tenantId = Number(req.params.tenantId);
     const serviceId = Number(req.params.serviceId);
     const testValue = req.body.testValue || 1000;
@@ -1916,7 +2059,7 @@ export async function registerRoutes(
   });
 
   // SSE endpoint for push progress updates
-  app.get("/api/servicetitan/:tenantId/push/progress", requireUserOrAdmin, async (req, res) => {
+  app.get("/api/servicetitan/:tenantId/push/progress", requirePushAccess, async (req, res) => {
     const tenantId = Number(req.params.tenantId);
     if (isNaN(tenantId)) {
       return res.status(400).json({ message: "Invalid tenant ID" });
@@ -2031,8 +2174,9 @@ export async function registerRoutes(
     const targetGmPercent = typeof clientTargetGmPercent === 'number' ? clientTargetGmPercent : undefined;
     const shouldRoundUp = Boolean(roundUp);
 
-    // Prepare push parameters
-    const salesTaxPercent = clientSalesTaxPercent ?? 6.35;
+    const wsSettings = await storage.getSettings(req.workspace!.id);
+    // Prepare push parameters (resolve tenant location tax rate when caller does not specify an override)
+    const salesTaxPercent = clientSalesTaxPercent ?? (await resolveTenantEffectiveTaxPercent(req.workspace!.id, tenantId, wsSettings.salesTaxPercent));
     const laborMode = clientLaborMode || 'percent';
     const laborPercent = clientLaborPercent ?? 7;
     const laborHourlyRate = clientLaborHourlyRate ?? 125;
@@ -2041,8 +2185,6 @@ export async function registerRoutes(
     const commissionPercent = clientCommissionPercent ?? 10;
     const commissionBurdenPercent = clientCommissionBurdenPercent ?? 20;
     const financingFeePercent = clientFinancingFeePercent ?? 6;
-
-    const wsSettings = await storage.getSettings(req.workspace!.id);
     const additionalCostPolicy = wsSettings.additionalCostPolicy ?? "pass_through";
     const financingRecoveryPolicy = wsSettings.financingRecoveryPolicy ?? "legacy";
     const financingReportingPolicy = wsSettings.financingReportingPolicy ?? "legacy";
@@ -2217,7 +2359,7 @@ export async function registerRoutes(
     const financingRecoveryPolicy = wsSettings.financingRecoveryPolicy ?? "legacy";
     const financingReportingPolicy = wsSettings.financingReportingPolicy ?? "legacy";
 
-    const salesTaxPercent = clientSalesTaxPercent ?? 6.35;
+    const salesTaxPercent = clientSalesTaxPercent ?? (await resolveTenantEffectiveTaxPercent(req.workspace!.id, tenantId, wsSettings.salesTaxPercent));
     const laborMode = clientLaborMode || 'hours';
     const laborHourlyRate = clientLaborHourlyRate ?? 125;
     const repairNumTechs = (typeof clientRepairNumTechs === 'number' && clientRepairNumTechs >= 1) ? clientRepairNumTechs : 1;
@@ -2337,20 +2479,24 @@ export async function registerRoutes(
   });
 
   // Push History API endpoints
-  app.get("/api/push-history", requireUserOrAdmin, async (req, res) => {
+  app.get("/api/push-history", requirePushAccess, async (req, res) => {
     try {
       const tenantId = req.query.tenantId ? Number(req.query.tenantId) : undefined;
       if (tenantId !== undefined && (!Number.isInteger(tenantId) || !(await canAccessTenant(req, tenantId)))) {
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
       const history = await storage.getPushHistory(tenantId, req.workspace!.id);
-      res.json(history);
+      if (req.user!.role === "admin") {
+        return res.json(history);
+      }
+      const assigned = await storage.getUserTenantIds(req.user!.id);
+      res.json(history.filter((h) => assigned.includes(h.tenantId)));
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
   });
 
-  app.get("/api/push-history/:id", requireUserOrAdmin, async (req, res) => {
+  app.get("/api/push-history/:id", requirePushAccess, async (req, res) => {
     try {
       const id = Number(req.params.id);
       if (isNaN(id)) {
@@ -2369,7 +2515,7 @@ export async function registerRoutes(
     }
   });
 
-  app.post("/api/push-history", requireUserOrAdmin, async (req, res) => {
+  app.post("/api/push-history", requirePushAccess, async (req, res) => {
     try {
       const tenantId = Number(req.body?.tenantId);
       if (!Number.isInteger(tenantId) || !(await canAccessTenant(req, tenantId))) {
@@ -2388,7 +2534,7 @@ export async function registerRoutes(
     }
   });
 
-  app.patch("/api/push-history/:id", requireUserOrAdmin, async (req, res) => {
+  app.patch("/api/push-history/:id", requirePushAccess, async (req, res) => {
     try {
       const id = Number(req.params.id);
       if (isNaN(id)) {
@@ -2426,7 +2572,7 @@ export async function registerRoutes(
   });
 
   // Get live queue position for a specific push history entry
-  app.get("/api/push-history/:historyId/queue-position", requireUserOrAdmin, async (req, res) => {
+  app.get("/api/push-history/:historyId/queue-position", requirePushAccess, async (req, res) => {
     try {
       const historyId = Number(req.params.historyId);
       if (isNaN(historyId)) {
@@ -2447,7 +2593,7 @@ export async function registerRoutes(
   });
 
   // Get pending pushes for a tenant (queue)
-  app.get("/api/servicetitan/:tenantId/push-queue", requireUserOrAdmin, async (req, res) => {
+  app.get("/api/servicetitan/:tenantId/push-queue", requirePushAccess, async (req, res) => {
     try {
       const tenantId = Number(req.params.tenantId);
       if (isNaN(tenantId)) {

@@ -37,7 +37,11 @@ export const attachWorkspace: RequestHandler = async (req, _res, next) => {
     req.workspaceRole=req.workspace!.ownerUserId===req.user.id?"owner":membership?.role;
     if(!req.workspaceRole)return _res.status(403).json({message:"Workspace membership required."});
     req.user.role=["owner","admin"].includes(req.workspaceRole)?"admin":membership?.app_role??"user";
-    req.user.pushPermission=["owner","admin"].includes(req.workspaceRole)?"both":membership?.push_permission??"reprice_only";
+    const validPushPerms = new Set(["both", "reprice_only", "add_new_only", "none"]);
+    const rawPerm = membership?.push_permission;
+    req.user.pushPermission = ["owner", "admin"].includes(req.workspaceRole)
+      ? "both"
+      : (rawPerm && validPushPerms.has(rawPerm) ? rawPerm : "none");
     next();
   } catch (error) {
     next(error);

@@ -1,5 +1,6 @@
 import { useQuotes, useDeleteQuote, useClearQuotes } from "@/hooks/use-quotes";
 import { useTenants } from "@/hooks/use-tenants";
+import { useAuth } from "@/contexts/AuthContext";
 import { format } from "date-fns";
 import { Loader2, Trash2, Search, Calendar, DollarSign, Users, User, Wrench, Flame, ArrowUpDown, Building2, Moon, Copy, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -40,9 +41,27 @@ interface RecalculatePreviewResponse {
 
 type SortOption = "date" | "type";
 
+function extractReadableError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const jsonStart = raw.indexOf("{");
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(raw.slice(jsonStart));
+      if (typeof parsed?.message === "string" && parsed.message.trim()) {
+        return parsed.message.trim();
+      }
+    } catch {
+      // fall through
+    }
+  }
+  const stripped = raw.replace(/^\d{3}:\s*/, "").trim();
+  return stripped || fallback;
+}
+
 export default function History() {
   const { data: quotes, isLoading } = useQuotes();
   const { tenants } = useTenants();
+  const { isAdmin } = useAuth();
   const deleteQuote = useDeleteQuote();
   const clearQuotes = useClearQuotes();
   const [search, setSearch] = useState("");
@@ -69,7 +88,7 @@ export default function History() {
       toast({
         variant: "destructive",
         title: "Could not duplicate quote",
-        description: err.message || "Duplication failed.",
+        description: extractReadableError(err, "Duplication failed."),
       });
     } finally {
       setDuplicatingId(null);
@@ -86,7 +105,10 @@ export default function History() {
       toast({
         variant: "destructive",
         title: "Recalculation unavailable",
-        description: err.message || "This historical quote lacks inputs required for recalculation.",
+        description: extractReadableError(
+          err,
+          "This historical quote predates calculation-mode snapshots and cannot be safely recalculated.",
+        ),
       });
     } finally {
       setRecalcLoadingId(null);
@@ -109,7 +131,7 @@ export default function History() {
       toast({
         variant: "destructive",
         title: "Could not save recalculation",
-        description: err.message || "Save failed.",
+        description: extractReadableError(err, "Save failed."),
       });
     } finally {
       setIsSavingRecalc(false);
@@ -200,7 +222,7 @@ export default function History() {
               </SelectContent>
             </Select>
           )}
-          {(quotes?.length ?? 0) > 0 && (
+          {isAdmin && (quotes?.length ?? 0) > 0 && (
             <AlertDialog>
               <AlertDialogTrigger asChild>
                 <Button
@@ -211,14 +233,14 @@ export default function History() {
                   data-testid="button-clear-all-quotes"
                 >
                   {clearQuotes.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
-                  <span className="ml-1">Clear All</span>
+                  <span className="ml-1">Clear Saved Quotes</span>
                 </Button>
               </AlertDialogTrigger>
               <AlertDialogContent>
                 <AlertDialogHeader>
                   <AlertDialogTitle>Clear all saved quotes?</AlertDialogTitle>
                   <AlertDialogDescription>
-                    This will permanently delete all {quotes?.length} of your saved quotes. This cannot be undone.
+                    This will permanently delete all {quotes?.length} saved quotes in this workspace. This cannot be undone.
                   </AlertDialogDescription>
                 </AlertDialogHeader>
                 <AlertDialogFooter>
@@ -228,7 +250,7 @@ export default function History() {
                     className="bg-destructive hover:bg-destructive/90 text-destructive-foreground"
                     data-testid="button-confirm-clear-all"
                   >
-                    Clear All
+                    Clear Saved Quotes
                   </AlertDialogAction>
                 </AlertDialogFooter>
               </AlertDialogContent>
@@ -321,33 +343,50 @@ export default function History() {
                     </span>
                   </div>
 
-                  <div className="flex items-center justify-between p-2 bg-sky-500/5 rounded-lg">
-                    <span className="text-sm font-medium text-muted-foreground flex items-center gap-2">
-                      <DollarSign className="w-4 h-4 text-sky-600" />
-                      {Number(quote.equipmentCost) > 0 ? "M&E" : "Parts Total"}
-                    </span>
-                    <span className="flex items-baseline justify-end gap-1.5">
-                      <span className="text-lg font-bold text-sky-700 font-mono tabular-nums text-right">
-                        {Number(quote.equipmentCost) > 0
-                          ? formatCurrency(Number(quote.materialsCost) + Number(quote.equipmentCost))
-                          : formatCurrency(quote.materialsCost)}
-                      </span>
-                      <span className="text-xs font-medium text-sky-600/70 font-mono tabular-nums w-12 text-right">
-                        ({Number(quote.calculatedMePercent).toFixed(1)}%)
-                      </span>
-                    </span>
-                  </div>
+                  {(() => {
+                    const isSys = Number(quote.equipmentCost) > 0;
+                    const rawMe = isSys ? Number(quote.materialsCost) + Number(quote.equipmentCost) : Number(quote.materialsCost);
+                    const taxRate = quote.taxRateUsedPercent != null ? Number(quote.taxRateUsedPercent) : 0;
+                    const taxedMe = rawMe * (1 + taxRate / 100);
+                    let snapBreakdown: any = null;
+                    if (quote.calculationSnapshot) {
+                      try {
+                        snapBreakdown = JSON.parse(quote.calculationSnapshot)?.breakdown ?? null;
+                      } catch {
+                        snapBreakdown = null;
+                      }
+                    }
+                    const displayTaxedMe = snapBreakdown?.taxedMeCost ?? snapBreakdown?.taxedPartsCost ?? taxedMe;
+                    return (
+                      <>
+                        <div className="flex items-center justify-between p-2 bg-sky-500/5 rounded-lg">
+                          <span className="text-sm font-medium text-muted-foreground flex items-center gap-2">
+                            <DollarSign className="w-4 h-4 text-sky-600" />
+                            {isSys ? "M&E (incl. tax)" : "Parts (incl. tax)"}
+                          </span>
+                          <span className="flex items-baseline justify-end gap-1.5">
+                            <span className="text-lg font-bold text-sky-700 font-mono tabular-nums text-right">
+                              {formatCurrency(displayTaxedMe)}
+                            </span>
+                            <span className="text-xs font-medium text-sky-600/70 font-mono tabular-nums w-12 text-right">
+                              ({Number(quote.calculatedMePercent).toFixed(1)}%)
+                            </span>
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between px-2 text-xs text-muted-foreground">
+                          <span>{isSys ? "Pre-tax M&E" : "Pre-tax Parts"}</span>
+                          <span className="font-mono">{formatCurrency(rawMe)}{taxRate > 0 ? ` + ${taxRate.toFixed(2)}% tax` : ""}</span>
+                        </div>
+                      </>
+                    );
+                  })()}
 
-                  {quote.taxRateUsedPercent != null && (
-                    <div className="flex items-center justify-between p-2 text-sm text-muted-foreground">
-                      <span>Sales tax used (saved)</span>
-                      <span className="font-mono">{Number(quote.taxRateUsedPercent).toFixed(2)}%</span>
-                    </div>
-                  )}
                   <div className="flex items-center justify-between p-2 bg-emerald-500/5 rounded-lg">
                     <span className="text-sm font-medium text-muted-foreground flex items-center gap-2">
                       <Users className="w-4 h-4 text-emerald-600" />
-                      {quote.calculatedLaborRate && Number(quote.calculatedLaborRate) > 0 ? "Labor Rate" : "Direct Labor"}
+                      {quote.calculatedLaborRate && Number(quote.calculatedLaborRate) > 0
+                        ? "Labor Rate"
+                        : "Labor, Comm. & Fees"}
                     </span>
                     <span className="flex items-baseline justify-end gap-1.5">
                       <span className="text-lg font-bold text-emerald-700 font-mono tabular-nums text-right">

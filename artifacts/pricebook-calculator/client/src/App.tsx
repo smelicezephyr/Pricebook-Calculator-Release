@@ -163,9 +163,7 @@ function SignUpPage() {
 }
 
 function AppRouter() {
-  const { user, isAdmin, isUserOrAdmin, isReporting, isEveryone } = useAuth();
-  // Every signed-in user owns their private workspace, so owners can manage its tenants.
-  const canManageTenants = isAdmin || Boolean(user?.workspace);
+  const { isAdmin, hasPushAccess, isReporting, isEveryone } = useAuth();
 
   return (
     <div className="flex flex-col lg:flex-row min-h-screen bg-background text-foreground font-body">
@@ -186,17 +184,17 @@ function AppRouter() {
           </Route>
           <Route path="/history" component={History} />
 
-          {/* ServiceTitan — user or admin only */}
+          {/* ServiceTitan — requires explicit push permission */}
           <Route path="/push">
-            {isUserOrAdmin ? <PushToServiceTitan /> : <NotFound />}
+            {hasPushAccess ? <PushToServiceTitan /> : <NotFound />}
           </Route>
           <Route path="/push-history">
-            {isUserOrAdmin ? <PushHistory /> : <NotFound />}
+            {hasPushAccess ? <PushHistory /> : <NotFound />}
           </Route>
 
           {/* Admin-only pages */}
           <Route path="/tenants">
-            {canManageTenants ? <Tenants /> : <NotFound />}
+            {isAdmin ? <Tenants /> : <NotFound />}
           </Route>
           <Route path="/locations">
             {isAdmin ? <Locations /> : <NotFound />}
@@ -277,7 +275,8 @@ function Router() {
   }
 
   if (location === "/workspace-team") {
-    return <div className="min-h-screen bg-background p-4 md:p-8"><WorkspaceTeam /></div>;
+    const canManageTeam = user.role === "admin" || user.workspaceRole === "owner" || user.workspaceRole === "admin";
+    return canManageTeam ? <div className="min-h-screen bg-background p-4 md:p-8"><WorkspaceTeam /></div> : <AccessDenied />;
   }
 
   if(location==="/subscription"||!user.entitlements?.hasAccess){

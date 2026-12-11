@@ -450,21 +450,21 @@ export default function AdminUsers() {
         <CardContent>
           <div className="flex items-center justify-between">
             <div>
-              <p className="text-sm font-medium">Clear all quote history</p>
-              <p className="text-xs text-muted-foreground">Permanently deletes all saved quotes.</p>
+              <p className="text-sm font-medium">Clear Saved Quotes</p>
+              <p className="text-xs text-muted-foreground">Permanently deletes all saved quotes in this workspace.</p>
             </div>
             <AlertDialog>
               <AlertDialogTrigger asChild>
                 <Button variant="destructive" size="sm" disabled={isClearingHistory} data-testid="button-clear-history">
                   {isClearingHistory ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
-                  <span className="ml-1">Clear History</span>
+                  <span className="ml-1">Clear Saved Quotes</span>
                 </Button>
               </AlertDialogTrigger>
               <AlertDialogContent>
                 <AlertDialogHeader>
-                  <AlertDialogTitle>Clear all quote history?</AlertDialogTitle>
+                  <AlertDialogTitle>Clear all saved quotes?</AlertDialogTitle>
                   <AlertDialogDescription>
-                    This permanently deletes every saved quote. This action cannot be undone.
+                    This permanently deletes every saved quote in this workspace. This action cannot be undone.
                   </AlertDialogDescription>
                 </AlertDialogHeader>
                 <AlertDialogFooter>

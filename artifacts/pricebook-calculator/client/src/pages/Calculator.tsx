@@ -257,7 +257,7 @@ export default function Calculator() {
   if (!settings) return null;
 
   const priceKey = results.price.toFixed(2);
-  const effectivePriceGated = isPriceGated || Boolean(settings?.requirePriceReveal && !isAdmin);
+  const effectivePriceGated = Boolean(settings?.requirePriceReveal && !isAdmin);
   const locked = effectivePriceGated && revealedKey !== priceKey;
 
   const handleReveal = async (jobNumber: string, customerName: string) => {
@@ -344,7 +344,7 @@ export default function Calculator() {
           </Button>
 
           <Dialog open={isSaveOpen} onOpenChange={setIsSaveOpen}>
-            {!isPriceGated && (
+            {!effectivePriceGated && (
               <DialogTrigger asChild>
                 <Button className="gap-2 shadow-lg shadow-primary/20 hover:shadow-primary/30">
                   <Save size={16} />

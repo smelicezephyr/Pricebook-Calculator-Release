@@ -23,6 +23,8 @@ export async function initializeBillingFoundation() {
   await pool.query("INSERT INTO billing_launch_state(id) VALUES(1) ON CONFLICT DO NOTHING");
   await pool.query(`INSERT INTO billing_workspace_subscriptions(workspace_id)
     SELECT id FROM workspaces ON CONFLICT DO NOTHING`);
+  // Additive personal preference column: per-user default assigned tenant (never modifies workspace standards)
+  await pool.query(`ALTER TABLE workspace_memberships ADD COLUMN IF NOT EXISTS default_tenant_id integer REFERENCES tenants(id) ON DELETE SET NULL`);
   // Preserve existing single-workspace member permissions, never copy them to new memberships.
   await pool.query(`UPDATE workspace_memberships m SET app_role=u.role,push_permission=u.push_permission
     FROM users u WHERE u.id=m.user_id AND m.role='member' AND m.app_role IS NULL

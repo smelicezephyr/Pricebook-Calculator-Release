@@ -52,8 +52,11 @@ export function ResultsCard({ price, estimatedLabor, breakdown, metrics, salesTa
   const directLaborCost = (breakdown.laborCost || 0) + (breakdown.commission || 0);
   const grossMargin = metrics.grossMarginAmount;
   
-  // Margin health calculation with 1% tolerance
+  // Margin health calculation — never show a low-margin failure state before sufficient inputs exist
   const getMarginHealth = () => {
+    if (price <= 0) {
+      return { status: 'idle', label: 'Enter costs to calculate', color: 'bg-slate-300', glow: 'none' };
+    }
     const currentMargin = metrics.grossMarginPercent;
     const minMargin = grossMarginMinPercent;
     

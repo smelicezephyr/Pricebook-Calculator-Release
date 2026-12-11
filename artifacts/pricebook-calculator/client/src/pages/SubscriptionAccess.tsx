@@ -99,11 +99,18 @@ export default function SubscriptionAccess() {
                     Entitlement type: <span className="font-medium text-foreground">{statusLabel}</span> · Allowances: <span className="font-medium text-foreground">{e.seatLimit ?? "unset"} seats</span>, <span className="font-medium text-foreground">{e.tenantLimit ?? "unset"} tenants</span>.
                   </p>
                 </section>
-              ) : (
+              ) : d.workspace.owner ? (
                 <div id="billing" className="space-y-2">
                   <h2 className="text-sm font-semibold">Billing & subscription</h2>
                   <WorkspaceStripeBilling key={d.workspace.id} workspaceId={d.workspace.id} owner={d.workspace.owner} />
                 </div>
+              ) : (
+                <section className="rounded-2xl border border-border bg-card shadow-sm p-5 space-y-2" data-testid="card-billing-member-notice">
+                  <h2 className="text-sm font-semibold">Billing management</h2>
+                  <p className="text-sm text-muted-foreground">
+                    Billing settings, payment methods, invoices, and subscription changes are managed exclusively by the workspace owner. You can switch between your authorized workspaces below.
+                  </p>
+                </section>
               )}
 
               <section className="rounded-2xl border border-border bg-card shadow-sm p-5 space-y-3">

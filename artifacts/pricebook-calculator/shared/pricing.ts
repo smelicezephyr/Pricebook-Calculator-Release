@@ -855,12 +855,16 @@ export interface LaborBillingRateResult {
   rawLaborRate: number;
   recommendedLaborRate: number;
   impliedWageMultiplier: number;
+  isComplete: boolean;
+  missingInputs: string[];
 }
 
 /**
  * Pure cost-buildup customer labor billing rate engine.
  * Keeps technician compensation (highestTechRate), burdened labor cost,
  * and customer billing labor rate explicitly distinct.
+ * When required technician compensation is missing/zero, marks the result incomplete
+ * and withholds a recommended billing rate so truck-only costs are never presented as fully loaded.
  */
 export function calculateLaborBillingRate(input: LaborBillingRateInput): LaborBillingRateResult {
   const highestTechRate = Math.max(0, Number.isFinite(input.highestTechRate) ? input.highestTechRate : 0);
@@ -872,16 +876,24 @@ export function calculateLaborBillingRate(input: LaborBillingRateInput): LaborBi
   const opProfitPct = Math.max(0, Number.isFinite(input.targetOperatingProfitPercent) ? input.targetOperatingProfitPercent : 0) / 100;
   const roundingIncrement = Math.max(0, Number.isFinite(input.laborRateRoundingIncrement) ? input.laborRateRoundingIncrement : 0);
 
+  const missingInputs: string[] = [];
+  if (highestTechRate <= 0) missingInputs.push("highestTechRate");
+  if (annualPaidHours <= 0) missingInputs.push("annualPaidHours");
+  if (billableUtil <= 0) missingInputs.push("billableUtilizationPercent");
+  const recoveryMargin = 1 - overheadPct - opProfitPct;
+  if (recoveryMargin <= 0) missingInputs.push("recoveryMargin");
+
   const annualBillableHours = annualPaidHours * billableUtil;
   const burdenedHourlyWage = highestTechRate * (1 + burdenPct);
   const laborCostPerBillableHour = billableUtil > 0 ? burdenedHourlyWage / billableUtil : 0;
   const truckCostPerBillableHour = annualBillableHours > 0 ? annualTruckCost / annualBillableHours : 0;
   const directCostPerBillableHour = laborCostPerBillableHour + truckCostPerBillableHour;
-  const recoveryMargin = 1 - overheadPct - opProfitPct;
-  const rawLaborRate = recoveryMargin > 0 ? directCostPerBillableHour / recoveryMargin : 0;
-  const recommendedLaborRate =
-    roundingIncrement > 0 ? Math.ceil((rawLaborRate - 1e-12) / roundingIncrement) * roundingIncrement : rawLaborRate;
-  const impliedWageMultiplier = highestTechRate > 0 ? recommendedLaborRate / highestTechRate : 0;
+  const isComplete = missingInputs.length === 0;
+  const rawLaborRate = isComplete ? directCostPerBillableHour / recoveryMargin : 0;
+  const recommendedLaborRate = isComplete
+    ? (roundingIncrement > 0 ? Math.ceil((rawLaborRate - 1e-12) / roundingIncrement) * roundingIncrement : rawLaborRate)
+    : 0;
+  const impliedWageMultiplier = isComplete && highestTechRate > 0 ? recommendedLaborRate / highestTechRate : 0;
 
   return {
     annualBillableHours,
@@ -893,6 +905,8 @@ export function calculateLaborBillingRate(input: LaborBillingRateInput): LaborBi
     rawLaborRate,
     recommendedLaborRate,
     impliedWageMultiplier,
+    isComplete,
+    missingInputs,
   };
 }
 

@@ -14,7 +14,7 @@ import { Input } from "@/components/ui/input";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
-import { Loader2, Save, ArrowLeft, Lock, Calculator, Download, CreditCard, ChevronRight } from "lucide-react";
+import { Loader2, Save, ArrowLeft, Lock, Calculator, Download, CreditCard, ChevronRight, AlertTriangle } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useLocation } from "wouter";
 import { apiRequest } from "@/lib/queryClient";
@@ -62,12 +62,39 @@ const INITIAL_PRICING_FORM_DEFAULTS = {
 export default function Settings() {
   const { settings, isLoading, updateSettings, isUpdating } = useSettings();
   const { tenants } = useTenants();
+  const { user, isAdmin } = useAuth();
   const { data: locations = [] } = useQuery<Location[]>({ queryKey: ["/api/locations"] });
   const queryClient = useQueryClient();
   const [, setLocation] = useLocation();
   const { toast } = useToast();
 
   const [isFetchingRate, setIsFetchingRate] = useState(false);
+  const [personalDefaultTenantId, setPersonalDefaultTenantId] = useState<number | null>(null);
+  const [savingPersonalPref, setSavingPersonalPref] = useState(false);
+
+  useEffect(() => {
+    if (settings) {
+      setPersonalDefaultTenantId(settings.defaultTenantId ?? null);
+    }
+  }, [settings?.defaultTenantId]);
+
+  async function handleSavePersonalDefaultTenant(nextId: number | null) {
+    setPersonalDefaultTenantId(nextId);
+    setSavingPersonalPref(true);
+    try {
+      await apiRequest("PUT", "/api/preferences/default-tenant", { defaultTenantId: nextId });
+      await queryClient.invalidateQueries({ queryKey: ["/api/settings"] });
+      toast({ title: "Preference saved", description: "Your personal default tenant has been updated." });
+    } catch (err: any) {
+      toast({
+        title: "Could not save preference",
+        description: err.message || "Unable to update your default tenant.",
+        variant: "destructive",
+      });
+    } finally {
+      setSavingPersonalPref(false);
+    }
+  }
 
   const form = useForm<SettingsFormValues>({
     resolver: zodResolver(insertSettingsSchema),
@@ -216,16 +243,78 @@ export default function Settings() {
       </div>
 
       <section className="bg-card rounded-2xl border border-border shadow-sm p-5" data-testid="section-workspace-settings">
-        <p className="text-[11px] uppercase tracking-[0.18em] font-semibold text-muted-foreground">Workspace Settings</p>
+        <p className="text-[11px] uppercase tracking-[0.18em] font-semibold text-muted-foreground">
+          {user?.workspaceRole === "owner" ? "Workspace Settings" : "Workspace Access"}
+        </p>
         <Link href="/subscription" className="mt-2 flex items-center justify-between gap-3 rounded-xl border border-border px-4 py-3 hover:border-primary/40 hover:bg-muted/40 transition-colors" data-testid="link-billing-subscription">
-          <span className="flex items-center gap-3"><CreditCard size={16} className="text-primary" /><span><span className="block text-sm font-semibold">Billing & Subscription</span><span className="block text-xs text-muted-foreground">Plan, seats, tenants, invoices, and payment for this workspace</span></span></span>
+          <span className="flex items-center gap-3">
+            <CreditCard size={16} className="text-primary" />
+            <span>
+              <span className="block text-sm font-semibold">
+                {user?.workspaceRole === "owner" ? "Billing & Subscription" : "Workspace Access & Switching"}
+              </span>
+              <span className="block text-xs text-muted-foreground">
+                {user?.workspaceRole === "owner"
+                  ? "Plan, seats, tenants, invoices, and payment for this workspace"
+                  : "View workspace access and switch between your authorized workspaces"}
+              </span>
+            </span>
+          </span>
           <ChevronRight size={16} className="text-muted-foreground" />
         </Link>
       </section>
 
+      {/* Personal Preferences — individually configurable for all roles without modifying workspace standards */}
+      {!isAdmin && (
+        <section className="bg-card rounded-2xl border border-border shadow-sm p-6 space-y-4" data-testid="section-personal-preferences">
+          <div>
+            <h2 className="text-lg font-semibold text-primary">Personal Preferences</h2>
+            <p className="text-sm text-muted-foreground mt-0.5">
+              These preferences apply only to your account and never change workspace-wide financial standards.
+            </p>
+          </div>
+          <div className="max-w-md space-y-2">
+            <label className="text-sm font-medium">Default Assigned Tenant</label>
+            <Select
+              value={personalDefaultTenantId != null ? personalDefaultTenantId.toString() : "none"}
+              disabled={savingPersonalPref}
+              onValueChange={(v) => handleSavePersonalDefaultTenant(v === "none" ? null : parseInt(v, 10))}
+            >
+              <SelectTrigger data-testid="select-personal-default-tenant">
+                <SelectValue placeholder="Auto-select assigned tenant" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">Auto-select assigned tenant</SelectItem>
+                {tenants.map((t) => (
+                  <SelectItem key={t.id} value={t.id.toString()}>
+                    {t.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <p className="text-xs text-muted-foreground">
+              The assigned tenant pre-selected on your calculator pages.
+            </p>
+          </div>
+        </section>
+      )}
+
+      {!isAdmin && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-800 p-4 flex items-start gap-3 text-sm text-amber-950 dark:text-amber-200" data-testid="banner-settings-readonly">
+          <Lock size={16} className="shrink-0 mt-0.5" />
+          <div>
+            <p className="font-semibold">Workspace Financial Standards (Read-Only)</p>
+            <p className="text-xs mt-0.5 opacity-90">
+              You can review your workspace's pricing standards below. Only workspace administrators can modify workspace financial configuration.
+            </p>
+          </div>
+        </div>
+      )}
+
       <div className="bg-card rounded-2xl border border-border shadow-sm overflow-hidden">
         <Form {...form}>
-          <form onSubmit={form.handleSubmit(onSubmit)}>
+          <form onSubmit={isAdmin ? form.handleSubmit(onSubmit) : (e) => e.preventDefault()}>
+            <fieldset disabled={!isAdmin} className={!isAdmin ? "opacity-90" : undefined}>
             
             {/* General Settings */}
             <div className="p-6 border-b border-border">
@@ -618,11 +707,24 @@ export default function Settings() {
               </div>
 
               {/* Live Output Panel */}
-              <div className="rounded-xl border border-border bg-muted/20 p-4">
-                <div className="flex items-center gap-2 mb-3">
+              <div className="rounded-xl border border-border bg-muted/20 p-4 space-y-3">
+                <div className="flex items-center gap-2">
                   <Calculator size={15} className="text-foreground" />
                   <span className="text-xs font-bold text-foreground uppercase tracking-wider">Live Calculation Results</span>
                 </div>
+                {!liveOutputs.isComplete && (
+                  <div className="rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-800 p-3 flex items-start gap-2.5 text-xs text-amber-950 dark:text-amber-200" data-testid="warning-labor-rate-incomplete">
+                    <AlertTriangle size={15} className="shrink-0 mt-0.5 text-amber-600" />
+                    <div>
+                      <p className="font-semibold">Incomplete labor rate calculation — technician pay rate required</p>
+                      <p className="mt-0.5">
+                        {liveOutputs.missingInputs.includes("highestTechRate")
+                          ? "Highest technician pay rate is missing ($0.00). Fetch from ServiceTitan or enter a manual pay rate above before relying on a recommended customer billing rate. Truck/field cost alone is not a fully loaded labor rate."
+                          : "One or more required operating assumptions are missing or invalid. Verify paid hours, billable utilization, overhead, and operating profit targets."}
+                      </p>
+                    </div>
+                  </div>
+                )}
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                   <div>
                     <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider mb-0.5">Annual Billable Hours</p>
@@ -631,21 +733,25 @@ export default function Settings() {
                     </p>
                   </div>
                   <div>
-                    <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider mb-0.5">Direct Cost / Billable Hr</p>
+                    <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider mb-0.5">
+                      {liveOutputs.isComplete ? "Burdened Direct Cost / Billable Hr" : "Truck Cost Only / Billable Hr"}
+                    </p>
                     <p className="text-lg font-bold text-foreground" data-testid="output-direct-cost-per-hr">
                       {liveOutputs.directCostPerBillableHour > 0 ? formatCurrency(liveOutputs.directCostPerBillableHour) : "—"}
                     </p>
                   </div>
                   <div>
-                    <p className="text-[10px] font-bold text-primary uppercase tracking-wider mb-0.5">Recommended Labor Rate</p>
+                    <p className="text-[10px] font-bold text-primary uppercase tracking-wider mb-0.5">Recommended Customer Billing Rate</p>
                     <p className="text-2xl font-bold text-primary" data-testid="output-recommended-labor-rate">
-                      {liveOutputs.recommendedLaborRate > 0 ? formatCurrency(liveOutputs.recommendedLaborRate) : "—"}
+                      {liveOutputs.isComplete && liveOutputs.recommendedLaborRate > 0
+                        ? formatCurrency(liveOutputs.recommendedLaborRate)
+                        : "Incomplete"}
                     </p>
                   </div>
                   <div>
                     <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider mb-0.5">Implied Wage Multiplier</p>
                     <p className="text-lg font-bold text-foreground" data-testid="output-wage-multiplier">
-                      {liveOutputs.impliedWageMultiplier > 0 ? `${liveOutputs.impliedWageMultiplier.toFixed(2)}×` : "—"}
+                      {liveOutputs.isComplete && liveOutputs.impliedWageMultiplier > 0 ? `${liveOutputs.impliedWageMultiplier.toFixed(2)}×` : "—"}
                     </p>
                   </div>
                 </div>
@@ -838,37 +944,43 @@ export default function Settings() {
               </div>
             </div>
 
-            {/* Action Bar */}
-            <div className="p-6 bg-muted/50 border-t border-border flex justify-end gap-4">
-               <Button type="button" variant="outline" onClick={() => form.reset()}>
-                 Discard Changes
-               </Button>
-               <Button type="submit" disabled={isUpdating} className="min-w-[140px]">
-                 {isUpdating ? (
-                   <>
-                     <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                     Saving...
-                   </>
-                 ) : (
-                   <>
-                     <Save className="mr-2 h-4 w-4" />
-                     Save Settings
-                   </>
-                 )}
-               </Button>
-            </div>
+            </fieldset>
+
+            {/* Action Bar — workspace administrators only */}
+            {isAdmin && (
+              <div className="p-6 bg-muted/50 border-t border-border flex justify-end gap-4">
+                <Button type="button" variant="outline" onClick={() => form.reset()}>
+                  Discard Changes
+                </Button>
+                <Button type="submit" disabled={isUpdating} className="min-w-[140px]" data-testid="button-save-settings">
+                  {isUpdating ? (
+                    <>
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                      Saving...
+                    </>
+                  ) : (
+                    <>
+                      <Save className="mr-2 h-4 w-4" />
+                      Save Settings
+                    </>
+                  )}
+                </Button>
+              </div>
+            )}
             
           </form>
         </Form>
       </div>
 
-      <section id="servicetitan-connections" className="space-y-4 rounded-2xl border border-border bg-card p-6 shadow-sm">
-        <div>
-          <h2 className="text-lg font-semibold text-primary">ServiceTitan Connections</h2>
-          <p className="mt-1 text-sm text-muted-foreground">Required API Permissions</p>
-        </div>
-        <ServiceTitanPermissionsGuide />
-      </section>
+      {isAdmin && (
+        <section id="servicetitan-connections" className="space-y-4 rounded-2xl border border-border bg-card p-6 shadow-sm">
+          <div>
+            <h2 className="text-lg font-semibold text-primary">ServiceTitan Connections</h2>
+            <p className="mt-1 text-sm text-muted-foreground">Required API Permissions</p>
+          </div>
+          <ServiceTitanPermissionsGuide />
+        </section>
+      )}
 
     </div>
   );

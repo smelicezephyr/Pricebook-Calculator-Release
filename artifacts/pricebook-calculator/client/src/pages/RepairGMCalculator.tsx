@@ -227,6 +227,44 @@ export default function RepairGMCalculator() {
     }
   };
 
+  const buildRepairGmSnapshot = () =>
+    JSON.stringify({
+      calculationMode: "repair_gm",
+      formulaVersion: PRICING_FORMULA_VERSION,
+      additionalCostPolicy: settings?.additionalCostPolicy ?? "pass_through",
+      financingRecoveryPolicy: settings?.financingRecoveryPolicy ?? "legacy",
+      financingReportingPolicy: settings?.financingReportingPolicy ?? "legacy",
+      inputs: {
+        partsVal,
+        targetGm: targetGmVal,
+        salesTaxPercent,
+        laborMode,
+        laborHours: hoursVal,
+        numTechs: numTechsVal,
+        highestTechRate: highestTechRateVal,
+        laborRate: laborRateVal,
+        commissionPercent,
+        financingFeePercent,
+        afterHours,
+        afterHoursPricingMultiplier,
+        roundUp,
+      },
+      breakdown: {
+        materials: results.breakdown.materials,
+        tax: results.breakdown.tax,
+        taxedPartsCost: results.breakdown.materials + results.breakdown.tax,
+        laborCost: results.breakdown.laborCost,
+        commission: results.breakdown.commission,
+        financing: results.breakdown.financing,
+      },
+      outputs: {
+        price: results.price,
+        grossMarginPercent: results.metrics.grossMarginPercent,
+        grossMarginAmount: results.metrics.grossMarginAmount,
+        estimatedLabor: results.estimatedLabor,
+      },
+    });
+
   const handleSave = () => {
     createQuote.mutate({
       taxRateUsedPercent: salesTaxPercent,
@@ -244,6 +282,9 @@ export default function RepairGMCalculator() {
       craneCost: "0",
       permitCost: "0",
       afterHours,
+      calculationMode: "repair_gm",
+      formulaVersion: PRICING_FORMULA_VERSION,
+      calculationSnapshot: buildRepairGmSnapshot(),
     } as any, {
       onSuccess: async () => {
         await downloadImage();
@@ -262,7 +303,7 @@ export default function RepairGMCalculator() {
   }
 
   const priceKey = results.price.toFixed(2);
-  const effectivePriceGated = isPriceGated || Boolean(settings?.requirePriceReveal && !isAdmin);
+  const effectivePriceGated = Boolean(settings?.requirePriceReveal && !isAdmin);
   const locked = effectivePriceGated && revealedKey !== priceKey;
 
   const handleReveal = async (jobNumber: string, customerName: string) => {
@@ -283,11 +324,17 @@ export default function RepairGMCalculator() {
       craneCost: "0",
       permitCost: "0",
       afterHours,
+      calculationMode: "repair_gm",
+      formulaVersion: PRICING_FORMULA_VERSION,
+      calculationSnapshot: buildRepairGmSnapshot(),
     } as any);
     setRevealedKey(priceKey);
   };
 
   const gmMarginHealth = (() => {
+    if (results.price <= 0) {
+      return { label: 'Enter costs to calculate', color: 'bg-slate-300', textColor: 'text-muted-foreground', glow: 'none' };
+    }
     const gm = results.metrics.grossMarginPercent;
     const min = targetGmVal;
     if (gm >= min) return { label: 'Margin Health: Strong', color: 'bg-emerald-500', textColor: 'text-emerald-600', glow: '0 0 8px 2px rgba(16, 185, 129, 0.6)' };
@@ -320,7 +367,7 @@ export default function RepairGMCalculator() {
             Reset
           </Button>
           <Dialog open={isSaveOpen} onOpenChange={setIsSaveOpen}>
-            {!isPriceGated && (
+            {!effectivePriceGated && (
               <DialogTrigger asChild>
                 <Button className="gap-2 shadow-lg shadow-primary/20 hover:shadow-primary/30" data-testid="button-save-repair-gm">
                   <Save size={16} />
@@ -538,7 +585,7 @@ export default function RepairGMCalculator() {
                   <h2 className="text-5xl font-display font-bold tracking-tight" data-testid="text-total-price">
                     {results.price > 0 ? fmtCurrency(results.price) : "—"}
                   </h2>
-                  <p className="text-xs text-primary-foreground/70 mt-1">Solved to hit {targetGm || "—"}% GM</p>
+                  <p className="text-xs text-primary-foreground/70 mt-1">Target: {targetGm || "—"}% GM</p>
                   <div className="flex items-center gap-2 mt-4 pt-3 border-t border-primary-foreground/20">
                     <Switch
                       id="round-up-toggle-gm"

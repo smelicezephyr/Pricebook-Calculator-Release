@@ -49,6 +49,8 @@ interface AuthContextType {
   isReporting: boolean;
   isPriceGated: boolean;
   isEveryone: boolean;
+  hasPushAccess: boolean;
+  resolvedPushPermission: "both" | "reprice_only" | "add_new_only" | "none";
   authCheckFailed: boolean;
   authErrorMessage: string | null;
   sessionExpired: boolean;
@@ -94,18 +96,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [isLoading, resolvedUser]);
 
+  const isAdmin = resolvedUser?.role === "admin";
+  const isManager = resolvedUser?.role === "manager";
+  const isUserOrAdmin = resolvedUser?.role === "user" || resolvedUser?.role === "manager" || resolvedUser?.role === "admin";
+  const validPushPerms = new Set(["both", "reprice_only", "add_new_only", "none"]);
+  const resolvedPushPermission: "both" | "reprice_only" | "add_new_only" | "none" = isAdmin
+    ? "both"
+    : !isUserOrAdmin
+      ? "none"
+      : (resolvedUser?.pushPermission && validPushPerms.has(resolvedUser.pushPermission)
+          ? resolvedUser.pushPermission
+          : "none");
+  const hasPushAccess = isAdmin || (isUserOrAdmin && resolvedPushPermission !== "none");
+
   return (
     <AuthContext.Provider
       value={{
         user: resolvedUser,
         isLoading,
         isAuthenticated: !!resolvedUser,
-        isAdmin: resolvedUser?.role === "admin",
-        isManager: resolvedUser?.role === "manager",
-        isUserOrAdmin: resolvedUser?.role === "user" || resolvedUser?.role === "manager" || resolvedUser?.role === "admin",
-        isReporting: resolvedUser?.role === "admin" || resolvedUser?.role === "manager",
-        isPriceGated: resolvedUser?.role === "everyone" || resolvedUser?.role === "user",
+        isAdmin,
+        isManager,
+        isUserOrAdmin,
+        isReporting: isAdmin || isManager,
+        isPriceGated: false,
         isEveryone: resolvedUser?.role === "everyone",
+        hasPushAccess,
+        resolvedPushPermission,
         authCheckFailed,
         authErrorMessage,
         sessionExpired,

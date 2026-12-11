@@ -28,7 +28,7 @@ function getInitials(name: string) {
 export function Navigation() {
   const [location, navigate] = useLocation();
   const [isOpen, setIsOpen] = useState(false);
-  const { user, isSuperAdmin, isAdmin, isManager, isUserOrAdmin, isReporting, isEveryone } = useAuth();
+  const { user, isSuperAdmin, isAdmin, isReporting, isEveryone, hasPushAccess } = useAuth();
   const { signOut } = useClerk();
   const { toast } = useToast();
   const [showSettingsReminder, setShowSettingsReminder] = useState(false);
@@ -143,8 +143,8 @@ export function Navigation() {
             </div>
             {(user?.workspaceRole === "owner" || user?.workspaceRole === "admin" || isAdmin) && navLink("/workspace-team", "Team", Users)}
 
-            {/* ServiceTitan section — user or admin only */}
-            {isUserOrAdmin && (
+            {/* ServiceTitan section — only when user has explicit push permissions */}
+            {hasPushAccess && (
               <div className="pt-2">
                 <button
                   onClick={() => setStExpanded(!stExpanded)}
@@ -257,9 +257,6 @@ export function Navigation() {
                 )}
               </div>
             )}
-
-            {/* Workspace owner tenant management (admins see it under Admin) */}
-            {!isAdmin && user?.workspace && navLink("/tenants", "ServiceTitan Connections", Building2)}
 
             {/* Admin section */}
             {isAdmin && (
