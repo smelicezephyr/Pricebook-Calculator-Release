@@ -22,7 +22,7 @@ export default function Calculator() {
   const { toast } = useToast();
   const { isPriceGated, isAdmin } = useAuth();
   const resultsRef = useRef<HTMLDivElement>(null);
-  const { state: calcState, setState: setCalcState, resetState } = useCalculatorState();
+  const { state: calcState, setState: setCalcState, resetState, setSystemMeSnapshot } = useCalculatorState();
   const [hasInitialized, setHasInitialized] = useState(false);
   const [selectedTenantId, setSelectedTenantId] = useState<number | null>(null);
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
@@ -116,7 +116,9 @@ export default function Calculator() {
     const totalOtherCogs = subVal + craneVal + permitVal;
     const oemRebateVal = parseFloat(oemRebate) || 0;
     const utilityRebateVal = parseFloat(utilityRebate) || 0;
+    const highestTechVal = parseFloat(settings.highestTechRate || "0") || 0;
     const res = calculateSystemPrice({
+      formulaVersion: PRICING_FORMULA_VERSION,
       calculationMode: "me",
       materialsCost: matVal,
       equipmentCost: equipVal,
@@ -125,6 +127,7 @@ export default function Calculator() {
       laborMode,
       laborHours: hoursVal,
       laborHourlyRate: parseFloat(settings.laborHourlyRate) || 0,
+      highestTechRate: highestTechVal > 0 ? highestTechVal : undefined,
       numTechs: numTechsVal,
       laborPercent: parseFloat(laborPercent) || 0,
       laborBurdenPercent: parseFloat(settings.laborBurdenPercent) || 0,
@@ -169,6 +172,40 @@ export default function Calculator() {
         mePercent: res.mePercent,
       }
     });
+
+    if (displayPrice > 0 || matVal > 0 || equipVal > 0) {
+      setSystemMeSnapshot({
+        source: "system_me",
+        sellingPrice: displayPrice > 0 ? displayPrice.toFixed(2) : "",
+        materials,
+        equipment,
+        salesTaxPercent,
+        laborMode,
+        laborHours,
+        numTechs,
+        laborPercent,
+        laborHourlyRate: settings.laborHourlyRate,
+        highestTechRate: settings.highestTechRate,
+        laborBurdenPercent: settings.laborBurdenPercent,
+        commissionPercent,
+        commissionBurdenPercent: settings.commissionBurdenPercent,
+        financingFeePercent,
+        targetMe,
+        discount,
+        discountMode,
+        subcontractor,
+        crane,
+        permit,
+        roundUp,
+        oemRebate,
+        utilityRebate,
+        tenantId: selectedTenantId,
+        additionalCostPolicy: settings.additionalCostPolicy ?? "pass_through",
+        financingRecoveryPolicy: settings.financingRecoveryPolicy ?? "legacy",
+        financingReportingPolicy: settings.financingReportingPolicy ?? "legacy",
+        updatedAt: Date.now(),
+      });
+    }
 
   }, [matVal, equipVal, hoursVal, numTechsVal, laborPercent, laborMode, salesTaxPercent, discount, discountMode, targetMe, subVal, craneVal, permitVal, settings, roundUp, oemRebate, utilityRebate, commissionPercent, financingFeePercent]);
 
@@ -523,7 +560,7 @@ export default function Calculator() {
                 <InputMoney
                   label="Labor Hours"
                   type="number"
-                  placeholder="10"
+                  placeholder="0"
                   value={laborHours}
                   onChange={(e) => setLaborHours(e.target.value)}
                   data-testid="input-labor-hours"
@@ -531,7 +568,7 @@ export default function Calculator() {
                 <InputMoney
                   label="# of Technicians"
                   type="number"
-                  placeholder="1"
+                  placeholder="0"
                   value={numTechs}
                   onChange={(e) => setNumTechs(e.target.value)}
                   data-testid="input-num-techs"
@@ -609,7 +646,7 @@ export default function Calculator() {
                 </div>
               </div>
               <div className="space-y-1">
-                <Label className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">Financing Fee %</Label>
+                <Label className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">Financing/CC Fee %</Label>
                 <div className="relative group">
                   <div className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none"><span className="text-xs font-mono">%</span></div>
                   <Input type="number" step="0.01" min="0" value={financingFeePercent} onChange={(e) => setFinancingFeePercent(e.target.value)} data-testid="input-financing-fee-percent" className="pl-8 h-9 text-sm font-medium bg-background border-border shadow-sm" />

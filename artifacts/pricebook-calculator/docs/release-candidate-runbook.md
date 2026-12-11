@@ -9,6 +9,13 @@ Apply additive migrations in exact numerical order against the target PostgreSQL
 | 1 | `migrations/0001_phase1_durable_push_queue.sql` | `d159b56bf23bdcc38487b345a18a644b42127faede1adb84539ad2590295e75c` | Durable push queue columns, leases, and indexes |
 | 2 | `migrations/0002_phase2_financial_policies.sql` | `3015dea38b2f70f028fba43b1297eba030f040364ff0e5cd44b8a0602fec9d37` | Customer-configurable additional cost & dual-dimension financing policies + quote snapshots |
 | 3 | `migrations/0003_rc_hardening_reservations_and_quote_lineage.sql` | `9c1cfbeb1f218cddc3887faf04094506151dc1bc42ff72cfef73736a475f5985` | Atomic `external_tenant_reservations` table + `quotes.source_quote_id` and `quotes.lineage_action` |
+| 4 | `migrations/0004_final_rc_personal_defaults_and_login_sessions.sql` | `b6dbeb9eb73af9d49f25200436f21ed0297f34138ae5ec3517383b60f9cd480f` | Personal default tenant (`workspace_memberships.default_tenant_id`) + deduplicated Clerk login session tracking (`login_events.clerk_session_id` + partial unique index) |
+
+### Dependencies & Existing Data Preservation
+- `0004_final_rc_personal_defaults_and_login_sessions.sql` depends on the workspace/auth foundation (`workspace_memberships`, `tenants`, `login_events`) and must run after `0001`–`0003`.
+- All four migrations are strictly additive and idempotent (`IF NOT EXISTS`), preserving all existing rows in `quotes`, `settings`, `tenants`, `workspaces`, `workspace_memberships`, `login_events`, and `push_history`.
+- Historical `login_events` rows retain `clerk_session_id = NULL` and are never deleted or fabricated.
+- `workspace_memberships.default_tenant_id` uses `ON DELETE SET NULL` so removing a tenant never fails or cascades into membership deletion.
 
 ### Operator-Only Optional Procedure (Excluded from Generic Migration Runners)
 - `migrations/operator-only/0003_optional_legacy_credential_cleanup.sql`
@@ -31,9 +38,9 @@ Apply additive migrations in exact numerical order against the target PostgreSQL
      SELECT external_tenant_key, operation_type, status, lease_expires_at
      FROM external_tenant_reservations;
      ```
-3. **Apply Migrations:** Run `0001` → `0002` → `0003` in order inside transactions. All three scripts are additive and idempotent (`IF NOT EXISTS`).
+3. **Apply Migrations:** Run `0001` → `0002` → `0003` → `0004` in order inside transactions. All four scripts are additive and idempotent (`IF NOT EXISTS`).
 4. **Post-Migration Verification:**
-   - Verify `external_tenant_reservations`, `quotes.source_quote_id`, `quotes.lineage_action`, and Phase 2 policy columns exist.
+   - Verify `external_tenant_reservations`, `quotes.source_quote_id`, `quotes.lineage_action`, `workspace_memberships.default_tenant_id`, `login_events.clerk_session_id`, `login_events_user_clerk_session_uidx`, and Phase 2 policy columns exist.
    - Verify existing `settings`, `quotes`, `tenants`, `workspaces`, `workspace_memberships`, and `push_history` row counts are unchanged.
    - Verify all commercial launch controls remain in their intended state.
 5. **Application Startup Checks:**
@@ -45,13 +52,14 @@ Apply additive migrations in exact numerical order against the target PostgreSQL
 
 Additive database changes alone do **not** guarantee safe rollback to an older application binary if newer records were created after cutover:
 
-- **Phase 2 formula-version jobs (`2026-12-phase2-v1`):** Older pre-Phase-2 workers cannot interpret `additionalCostPolicy`, `financingRecoveryPolicy`, or `financingReportingPolicy`. Before rolling back the application image:
+- **Phase 2 & Phase 3 formula-version jobs (`2026-12-phase2-v1`, `2026-12-phase3-v1`):** Older workers cannot interpret newer formula versions (`2026-12-phase3-v1` adds single-pass After Hours selling-price multipliers and wage-vs-billing labor basis separation). Before rolling back the application image:
   1. Pause push workers immediately.
   2. Inspect pending/in-progress jobs:
      ```sql
      SELECT id, status, job_params FROM push_history WHERE status IN ('pending', 'in_progress');
      ```
-  3. Quarantine any pending `2026-12-phase2-v1` jobs (`UPDATE push_history SET status = 'cancelled' ...`) rather than letting an older binary execute them with legacy math.
+  3. Quarantine any pending `2026-12-phase2-v1` or `2026-12-phase3-v1` jobs (`UPDATE push_history SET status = 'cancelled' ...`) rather than letting an older binary execute them with legacy math.
+- **Personal default tenant & Clerk session login columns (`0004`):** `workspace_memberships.default_tenant_id` and `login_events.clerk_session_id` are additive nullable columns with a partial unique index. They are safe to leave in place during an application rollback and do not need to be dropped.
 - **Active or ambiguous `external_tenant_reservations`:** Older application binaries do not consult `external_tenant_reservations`. Reconcile any `ambiguous_reconciliation_required` rows and drain active reservations before resuming mutations on a rolled-back image.
 - **Quote lineage & recalculated snapshots:** `quotes.source_quote_id`, `quotes.lineage_action`, and `calculation_snapshot` are additive nullable columns and remain intact if rolling back.
 - **Snapshot Restore Rule:** Do **not** restore a pre-cutover database snapshot indiscriminately if post-deploy customer data, quotes, or billing records were created. Use targeted job/reservation quarantine and application image rollback instead.

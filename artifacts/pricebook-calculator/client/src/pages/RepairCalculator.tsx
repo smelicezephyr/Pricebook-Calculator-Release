@@ -47,7 +47,7 @@ function computeRecommendedLaborRate(s: Settings): number {
 }
 
 export default function RepairCalculator() {
-  const { setRepairState } = useCalculatorState();
+  const { setRepairState, setRepairMarkupSnapshot } = useCalculatorState();
   const createQuote = useCreateQuote();
   const { toast } = useToast();
   const { isPriceGated, isAdmin } = useAuth();
@@ -68,17 +68,25 @@ export default function RepairCalculator() {
   const [commissionPercent, setCommissionPercent] = useState("10.00");
   const [financingFeePercent, setFinancingFeePercent] = useState("4.00");
   const [highestTechRate, setHighestTechRate] = useState("");
-  const [roundUp, setRoundUp] = useState(false);
+  const [roundUp, setRoundUp] = useState(true);
   const [selectedTenantId, setSelectedTenantId] = useState<number | null>(null);
   const [laborMode, setLaborMode] = useState<"dollars" | "percent">("dollars");
+  const [hasInitialized, setHasInitialized] = useState(false);
   const { settings, isLoading: settingsLoading } = useSettings(selectedTenantId);
 
   const markupOptions = Array.from({ length: 30 }, (_, i) => 300 - i * 10);
 
   useEffect(() => {
     if (settings) {
-      setSalesTaxPercent(settings.salesTaxPercent || "6.35");
-      setCommissionPercent(settings.commissionPercent || "10.00");
+      // CALC-02: Only apply workspace fallback tax during initial load when no tenant location rate has been selected.
+      if (!hasInitialized && !selectedTenantId) {
+        setSalesTaxPercent(settings.salesTaxPercent || "6.35");
+      }
+      if (!hasInitialized) {
+        setCommissionPercent(settings.commissionPercent || "10.00");
+        setFinancingFeePercent(settings.financingFeePercent || "4.00");
+        setHasInitialized(true);
+      }
       const defaultHighestTechRate = parseFloat(settings.highestTechRate || "0") || 0;
       if (defaultHighestTechRate > 0) {
         setHighestTechRate(defaultHighestTechRate.toFixed(2));
@@ -86,27 +94,10 @@ export default function RepairCalculator() {
       } else {
         setLaborRate(settings.laborHourlyRate || "175.00");
       }
-      setFinancingFeePercent(settings.financingFeePercent || "4.00");
     }
-  }, [settings]);
+  }, [settings, hasInitialized, selectedTenantId]);
 
   const workspaceBurdenPct = safeNum(settings?.laborBurdenPercent, PRICING_DEFAULTS.LABOR_BURDEN_PCT);
-
-  useEffect(() => {
-    setRepairState({
-      partsCost,
-      materialMarkup,
-      laborRate,
-      laborHours,
-      numTechs,
-      burdenPercent: String(workspaceBurdenPct),
-      salesTaxPercent,
-      commissionPercent,
-      financingFeePercent,
-      highestTechRate,
-      laborMode,
-    });
-  }, [partsCost, materialMarkup, laborRate, laborHours, numTechs, workspaceBurdenPct, salesTaxPercent, commissionPercent, financingFeePercent, highestTechRate, laborMode, setRepairState]);
 
   const selectedTenant = tenantList.find(t => t.id === selectedTenantId);
   const afterHoursPricingMultiplier = (selectedTenant as any)?.afterHoursMultiplier ?? 1.5;
@@ -118,6 +109,7 @@ export default function RepairCalculator() {
   const highestTechRateVal = parseFloat(highestTechRate) || 0;
 
   const repairRes = calculateRepairPrice({
+    formulaVersion: PRICING_FORMULA_VERSION,
     calculationMode: "markup",
     partsCost: partsTotal,
     materialMarkupPercent: parseFloat(materialMarkup) || 200,
@@ -155,6 +147,46 @@ export default function RepairCalculator() {
     ? repairRes.price / afterHoursPricingMultiplier
     : repairRes.price;
   const totalPrice = roundUp ? repairRes.roundedPrice : repairRes.price;
+
+  useEffect(() => {
+    setRepairState({
+      partsCost,
+      materialMarkup,
+      laborRate,
+      laborHours,
+      numTechs,
+      burdenPercent: String(workspaceBurdenPct),
+      salesTaxPercent,
+      commissionPercent,
+      financingFeePercent,
+      highestTechRate,
+      laborMode,
+    });
+    if (partsTotal > 0 || laborHoursVal > 0 || totalPrice > 0) {
+      setRepairMarkupSnapshot({
+        source: "repair_markup",
+        sellingPrice: totalPrice > 0 ? totalPrice.toFixed(2) : "",
+        partsCost,
+        materialMarkup,
+        laborRate,
+        laborHours,
+        numTechs,
+        burdenPercent: String(workspaceBurdenPct),
+        salesTaxPercent,
+        commissionPercent,
+        financingFeePercent,
+        highestTechRate,
+        laborMode,
+        afterHours,
+        afterHoursPricingMultiplier,
+        roundUp,
+        tenantId: selectedTenantId,
+        financingRecoveryPolicy: settings?.financingRecoveryPolicy ?? "legacy",
+        financingReportingPolicy: settings?.financingReportingPolicy ?? "legacy",
+        updatedAt: Date.now(),
+      });
+    }
+  }, [partsCost, materialMarkup, laborRate, laborHours, numTechs, workspaceBurdenPct, salesTaxPercent, commissionPercent, financingFeePercent, highestTechRate, laborMode, afterHours, afterHoursPricingMultiplier, roundUp, selectedTenantId, totalPrice, partsTotal, laborHoursVal, settings?.financingRecoveryPolicy, settings?.financingReportingPolicy, setRepairState, setRepairMarkupSnapshot]);
   // Estimated Labor Field = everything except raw parts cost (tax, markup, labor, commission, financing)
   const estimatedLaborField = totalPrice - partsTotal;
 
@@ -171,6 +203,9 @@ export default function RepairCalculator() {
   const formatPercent = (val: number) => `${val.toFixed(2)}%`;
 
   const getMarginHealth = () => {
+    if (totalPrice <= 0) {
+      return { status: 'neutral', label: 'Margin Health: Enter Costs', color: 'bg-muted-foreground/40', textColor: 'text-muted-foreground', glow: 'none' };
+    }
     if (grossMarginPercent >= 50) {
       return { status: 'strong', label: 'Margin Health: Strong', color: 'bg-emerald-500', textColor: 'text-emerald-600', glow: '0 0 8px 2px rgba(16, 185, 129, 0.6)' };
     } else if (grossMarginPercent >= 40) {
@@ -198,7 +233,7 @@ export default function RepairCalculator() {
       setLaborRate(settings?.laborHourlyRate || "175.00");
     }
     setFinancingFeePercent(settings?.financingFeePercent || "4.00");
-    setRoundUp(false);
+    setRoundUp(true);
   };
 
   const downloadImage = async () => {
@@ -444,7 +479,7 @@ export default function RepairCalculator() {
               <InputMoney
                 label="Sales Tax %"
                 type="percent"
-                placeholder="6.35"
+                placeholder="0"
                 value={salesTaxPercent}
                 onChange={(e) => setSalesTaxPercent(e.target.value)}
                 data-testid="input-sales-tax"
@@ -478,7 +513,7 @@ export default function RepairCalculator() {
                   <InputMoney
                     label="Labor Hours"
                     type="number"
-                    placeholder="1"
+                    placeholder="0"
                     value={laborHours}
                     onChange={(e) => setLaborHours(e.target.value)}
                     data-testid="input-labor-hours"
@@ -487,7 +522,7 @@ export default function RepairCalculator() {
                   <InputMoney
                     label="# of Technicians"
                     type="number"
-                    placeholder="1"
+                    placeholder="0"
                     value={numTechs}
                     onChange={(e) => setNumTechs(e.target.value)}
                     data-testid="input-num-techs"
@@ -609,7 +644,7 @@ export default function RepairCalculator() {
               <p className="text-lg font-bold text-foreground" data-testid="text-parts-tax">{formatCurrency(subtotal1)}</p>
             </div>
             <div className="bg-white dark:bg-card rounded-lg p-3 border border-border shadow-sm">
-              <p className="text-[10px] text-muted-foreground uppercase font-bold mb-0.5">Finance Fee</p>
+              <p className="text-[10px] text-muted-foreground uppercase font-bold mb-0.5">Financing/CC Fee</p>
               <p className="text-lg font-bold text-foreground" data-testid="text-finance-fee">{formatCurrency(financingFee)}</p>
             </div>
           </div>

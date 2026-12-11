@@ -52,6 +52,10 @@ const STORAGE_KEY = "adminDashboard_dateRange";
 
 const fmt = (d: Date) => format(d, "yyyy-MM-dd");
 const today = () => fmt(new Date());
+const parseLocalDateOnly = (value: string) => {
+  const [year, month, day] = value.split("-").map(Number);
+  return new Date(year, month - 1, day);
+};
 
 const PRESETS = [
   { label: "Today",         range: () => ({ startDate: today(), endDate: today() }) },
@@ -147,13 +151,15 @@ export default function AdminDashboard() {
 
   // Build query key + URL params
   const queryParams = new URLSearchParams();
+  const reportTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  queryParams.set("tz", reportTimezone);
   if (range.startDate) queryParams.set("startDate", range.startDate);
   if (range.endDate)   queryParams.set("endDate",   range.endDate);
   if (selectedTenantId) queryParams.set("tenantId", selectedTenantId);
   const queryString = queryParams.toString();
 
   const { data, isLoading, isError } = useQuery<DashboardData>({
-    queryKey: ["/api/admin/dashboard", range.startDate, range.endDate, selectedTenantId],
+    queryKey: ["/api/admin/dashboard", range.startDate, range.endDate, selectedTenantId, reportTimezone],
     queryFn: async () => {
       const url = `/api/admin/dashboard${queryString ? `?${queryString}` : ""}`;
       const res = await fetch(url, { credentials: "include" });
@@ -188,7 +194,7 @@ export default function AdminDashboard() {
       pdf.setFont("helvetica", "normal");
       pdf.setTextColor(120);
       const rangeLabel = range.startDate && range.endDate
-        ? `${format(new Date(range.startDate), "MMM d, yyyy")} – ${format(new Date(range.endDate), "MMM d, yyyy")}`
+        ? `${format(parseLocalDateOnly(range.startDate), "MMM d, yyyy")} – ${format(parseLocalDateOnly(range.endDate), "MMM d, yyyy")}`
         : "All time";
       pdf.text(`Report period: ${rangeLabel}   ·   Generated ${format(new Date(), "MMM d, yyyy h:mm a")}`, margin, margin + 12);
       pdf.setTextColor(0);
@@ -375,7 +381,7 @@ export default function AdminDashboard() {
             {activePreset !== "All time" && (
               <p className="text-xs text-muted-foreground -mt-1">
                 Showing data for: <span className="font-medium text-foreground">{activePreset}</span>
-                {range.startDate && range.endDate && ` (${format(new Date(range.startDate), "MMM d, yyyy")} – ${format(new Date(range.endDate), "MMM d, yyyy")})`}
+                {range.startDate && range.endDate && ` (${format(parseLocalDateOnly(range.startDate), "MMM d, yyyy")} – ${format(parseLocalDateOnly(range.endDate), "MMM d, yyyy")})`}
               </p>
             )}
           </div>

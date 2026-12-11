@@ -1,8 +1,8 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { PRICING_DEFAULTS } from "@shared/schema";
-import { calculateReverseSystemPrice, calculateReverseRepairPrice } from "@shared/pricing";
+import { calculateReverseSystemPrice, calculateReverseRepairPrice, calculateRepairPrice, PRICING_FORMULA_VERSION } from "@shared/pricing";
 import { useSettings } from "@/hooks/use-settings";
-import { useCalculatorState } from "@/contexts/CalculatorContext";
+import { useCalculatorState, type SystemCopySnapshot, type RepairCopySnapshot } from "@/contexts/CalculatorContext";
 import { InputMoney } from "@/components/InputMoney";
 import { TenantTaxSelector } from "@/components/TenantTaxSelector";
 import { Button } from "@/components/ui/button";
@@ -24,7 +24,14 @@ const formatPercent = (val: number) =>
 type ReverseMode = "system" | "repair";
 
 export default function ReverseCalculator() {
-  const { state: calcState, repairState } = useCalculatorState();
+  const {
+    state: calcState,
+    repairState,
+    systemGmSnapshot,
+    systemMeSnapshot,
+    repairGmSnapshot,
+    repairMarkupSnapshot,
+  } = useCalculatorState();
   const { toast } = useToast();
 
   const [mode, setMode] = useState<ReverseMode>(() => {
@@ -44,7 +51,7 @@ export default function ReverseCalculator() {
   const [equipment, setEquipment] = useState("");
   const [salesTaxPercent, setSalesTaxPercent] = useState("6.35");
   const [laborHours, setLaborHours] = useState("");
-  const [laborPercent, setLaborPercent] = useState("");
+  const [laborPercent, setLaborPercent] = useState("7.00");
   const [laborMode, setLaborMode] = useState<"hours" | "percent">("percent");
   const [numTechs, setNumTechs] = useState("1");
   const [subcontractor, setSubcontractor] = useState("");
@@ -62,6 +69,7 @@ export default function ReverseCalculator() {
   const [repairPartsCost, setRepairPartsCost] = useState("");
   const [repairMaterialMarkup, setRepairMaterialMarkup] = useState("200");
   const [repairLaborHours, setRepairLaborHours] = useState("");
+  const [repairNumTechs, setRepairNumTechs] = useState("1");
   const [repairSalesTaxPercent, setRepairSalesTaxPercent] = useState("6.35");
   const [repairCommissionPercent, setRepairCommissionPercent] = useState("10.00");
   const [repairFinancingFeePercent, setRepairFinancingFeePercent] = useState("4.00");
@@ -70,31 +78,49 @@ export default function ReverseCalculator() {
   const [repairSelectedTenantId, setRepairSelectedTenantId] = useState<number | null>(null);
 
   const [hasInitialized, setHasInitialized] = useState(false);
+  const [copiedSystem, setCopiedSystem] = useState<SystemCopySnapshot | null>(null);
+  const [copiedRepair, setCopiedRepair] = useState<RepairCopySnapshot | null>(null);
   const activeTenantId = mode === "system" ? selectedTenantId : repairSelectedTenantId;
-  const { settings, isLoading: settingsLoading } = useSettings(activeTenantId);
+  const { settings: liveSettings, isLoading: settingsLoading } = useSettings(activeTenantId);
+  // A copied quote is a snapshot, not a request to replace its financial policies with today's defaults.
+  const copied = mode === "system" ? copiedSystem : copiedRepair;
+  const settings = useMemo(() => liveSettings && ({
+    ...liveSettings,
+    ...(mode === "system" && copiedSystem ? {
+      laborHourlyRate: copiedSystem.laborHourlyRate ?? liveSettings.laborHourlyRate,
+      highestTechRate: copiedSystem.highestTechRate ?? liveSettings.highestTechRate,
+      laborBurdenPercent: copiedSystem.laborBurdenPercent ?? liveSettings.laborBurdenPercent,
+      commissionBurdenPercent: copiedSystem.commissionBurdenPercent ?? liveSettings.commissionBurdenPercent,
+      additionalCostPolicy: copiedSystem.additionalCostPolicy ?? liveSettings.additionalCostPolicy,
+    } : {}),
+    ...(mode === "repair" && copiedRepair ? {
+      laborBurdenPercent: copiedRepair.burdenPercent,
+      laborHourlyRate: copiedRepair.laborRate,
+    } : {}),
+    financingRecoveryPolicy: copied?.financingRecoveryPolicy ?? liveSettings.financingRecoveryPolicy,
+    financingReportingPolicy: copied?.financingReportingPolicy ?? liveSettings.financingReportingPolicy,
+  }), [liveSettings, mode, copiedSystem, copiedRepair, copied]);
 
   useEffect(() => {
     if (settings && !hasInitialized) {
-      if (!laborPercent) {
-        setLaborPercent(settings.laborPercent || "");
-      }
+      setLaborPercent(settings.laborPercent || "7.00");
       setLaborMode((settings.laborMode as "hours" | "percent") || "percent");
-      setSalesTaxPercent(settings.salesTaxPercent || "6.35");
-      setRepairSalesTaxPercent(settings.salesTaxPercent || "6.35");
-      setCommissionPercent(parseFloat(settings.commissionPercent).toFixed(2));
-      setFinancingFeePercent(parseFloat(settings.financingFeePercent).toFixed(2));
+      if (!selectedTenantId) setSalesTaxPercent(settings.salesTaxPercent || "6.35");
+      if (!repairSelectedTenantId) setRepairSalesTaxPercent(settings.salesTaxPercent || "6.35");
+      setCommissionPercent(parseFloat(settings.commissionPercent || "10").toFixed(2));
+      setFinancingFeePercent(parseFloat(settings.financingFeePercent || "4").toFixed(2));
       setRepairCommissionPercent(settings.commissionPercent || "10.00");
       setRepairFinancingFeePercent(settings.financingFeePercent || "4.00");
       const initRate = parseFloat(settings.highestTechRate || "0") || 0;
       if (initRate > 0) setRepairHighestTechRate(initRate.toFixed(2));
       setHasInitialized(true);
     }
-  }, [settings, hasInitialized, laborPercent]);
+  }, [settings, hasInitialized, selectedTenantId, repairSelectedTenantId]);
 
   // After initialization, keep repairHighestTechRate in sync when the selected
   // tenant's highest tech rate is fetched and saved back to settings.
   useEffect(() => {
-    if (!hasInitialized || !settings) return;
+    if (!hasInitialized || !settings || copiedRepair) return;
     const newRate = parseFloat(settings.highestTechRate || "0") || 0;
     if (newRate > 0) setRepairHighestTechRate(newRate.toFixed(2));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -121,6 +147,7 @@ export default function ReverseCalculator() {
     const totalOtherCogs = subVal + craneVal + permitVal;
     const oemRebateVal = parseFloat(oemRebate) || 0;
     const utilityRebateVal = parseFloat(utilityRebate) || 0;
+    const highestTechVal = parseFloat(settings.highestTechRate || "0") || 0;
     const res = calculateReverseSystemPrice({
       sellingPrice: priceVal,
       materialsCost: matVal,
@@ -129,6 +156,7 @@ export default function ReverseCalculator() {
       laborMode,
       laborHours: hoursVal,
       laborHourlyRate: parseFloat(settings.laborHourlyRate) || 0,
+      highestTechRate: highestTechVal > 0 ? highestTechVal : undefined,
       numTechs: Math.max(1, parseFloat(numTechs) || 1),
       laborPercent: parseFloat(laborPercent) || 0,
       laborBurdenPercent: parseFloat(settings.laborBurdenPercent) || 0,
@@ -187,7 +215,8 @@ export default function ReverseCalculator() {
     salesTaxPercent: parseFloat(repairSalesTaxPercent) || 0,
     laborMode: repairLaborMode,
     laborHours: repairLaborHoursVal,
-    highestTechRate: repairHighestTechRateVal,
+    numTechs: Math.max(1, Number(repairNumTechs) || 1),
+    highestTechRate: repairHighestTechRateVal * (copiedRepair?.afterHours ? 1.5 : 1),
     laborBurdenPercent: workspaceBurdenPct,
     commissionPercent: parseFloat(repairCommissionPercent) || 0,
     financingFeePercent: parseFloat(repairFinancingFeePercent) || 0,
@@ -216,7 +245,20 @@ export default function ReverseCalculator() {
   // Forward-calculated price: what the Repair Calculator would compute from these same inputs
   const repairFwdDenominator = 1 - repairCommissionRate * (1 + repairBurdenRate) - (revRepair.effectiveFinancing.recoverInPrice ? repairFinancingRate : 0);
   const repairFwdSubtotal3 = repairMaterialsCost + repairBurdenedLaborCost;
-  const repairCalculatedPrice = repairFwdDenominator > 0 ? repairFwdSubtotal3 / repairFwdDenominator : repairFwdSubtotal3;
+  const repairCalculatedPrice = calculateRepairPrice({
+    formulaVersion: PRICING_FORMULA_VERSION, calculationMode: "markup",
+    partsCost: repairPartsTotal, materialMarkupPercent: Number(repairMaterialMarkup),
+    salesTaxPercent: Number(repairSalesTaxPercent), laborMode: repairLaborMode,
+    laborHours: repairLaborHoursVal, numTechs: Math.max(1, Number(repairNumTechs) || 1),
+    laborHourlyRate: Number(copiedRepair?.laborRate ?? settings?.laborHourlyRate) || 0,
+    highestTechRate: repairHighestTechRateVal, laborBurdenPercent: workspaceBurdenPct,
+    commissionPercent: Number(repairCommissionPercent), financingFeePercent: Number(repairFinancingFeePercent),
+    afterHours: copiedRepair?.afterHours ?? false,
+    afterHoursPricingMultiplier: copiedRepair?.afterHoursPricingMultiplier,
+    financingRecoveryPolicy: settings?.financingRecoveryPolicy ?? "legacy",
+    financingReportingPolicy: settings?.financingReportingPolicy ?? "legacy",
+    roundUp: copiedRepair?.roundUp ?? false,
+  }).roundedPrice;
 
   // Stacked bar segments for the comparison chart
   const calcCommission = repairCalculatedPrice * repairCommissionRate * (1 + repairBurdenRate);
@@ -244,7 +286,7 @@ export default function ReverseCalculator() {
       "Labor": repairBurdenedLaborCost,
       "Commission": calcCommission,
       "Financing": calcFinancing,
-      "Margin": calcMargin,
+      "Pricing Variance": calcMargin,
     },
     {
       name: "Selling",
@@ -254,46 +296,110 @@ export default function ReverseCalculator() {
       "Labor": repairBurdenedLaborCost,
       "Commission": enteredCommission,
       "Financing": enteredFinancing,
-      "Margin": enteredMargin,
+      "Pricing Variance": enteredMargin,
     },
   ];
 
-  const handleCopyFromSystem = () => {
-    setMaterials(calcState.materials || "");
-    setEquipment(calcState.equipment || "");
-    setLaborHours(calcState.laborHours || "");
-    setLaborPercent(calcState.laborPercent || "");
-    setLaborMode(calcState.laborMode || "percent");
-    setNumTechs(calcState.numTechs || "1");
-    setSalesTaxPercent(calcState.salesTaxPercent || "6.35");
-    setSubcontractor(calcState.subcontractor || "");
-    setCrane(calcState.crane || "");
-    setPermit(calcState.permit || "");
-    setDiscount(calcState.discount || "");
-    setDiscountMode(calcState.discountMode || "dollar");
-    setOemRebate(calcState.oemRebate || "");
-    setUtilityRebate(calcState.utilityRebate || "");
-    toast({ title: "Copied from System Calculator", description: "Materials, equipment, labor, and other costs have been imported." });
+  const handleCopyFromSystem = (source: "system_gm" | "system_me") => {
+    const snap = source === "system_gm" ? systemGmSnapshot : systemMeSnapshot;
+    const label = source === "system_gm" ? "System GM Calculator" : "System M&E Calculator";
+    if (!snap) {
+      if (source === "system_me" && (calcState.materials || calcState.equipment || calcState.laborHours)) {
+        setMaterials(calcState.materials || "");
+        setEquipment(calcState.equipment || "");
+        setLaborHours(calcState.laborHours || "");
+        setLaborPercent(calcState.laborPercent || settings?.laborPercent || "7.00");
+        setLaborMode(calcState.laborMode || "percent");
+        setNumTechs(calcState.numTechs || "1");
+        setSalesTaxPercent(calcState.salesTaxPercent || "6.35");
+        setSubcontractor(calcState.subcontractor || "");
+        setCrane(calcState.crane || "");
+        setPermit(calcState.permit || "");
+        setDiscount(calcState.discount || "");
+        setDiscountMode(calcState.discountMode || "dollar");
+        setOemRebate(calcState.oemRebate || "");
+        setUtilityRebate(calcState.utilityRebate || "");
+        toast({ title: `Copied from ${label}`, description: "Materials, equipment, labor, and other costs have been imported." });
+        return;
+      }
+      toast({
+        title: `No ${label} calculation available`,
+        description: `Enter values in the ${label} first, then return here to copy them.`,
+      });
+      return;
+    }
+    setCopiedSystem(snap);
+    setSellingPrice(snap.sellingPrice);
+    setMaterials(snap.materials || "");
+    setEquipment(snap.equipment || "");
+    setLaborHours(snap.laborHours || "");
+    setLaborPercent(snap.laborPercent || settings?.laborPercent || "7.00");
+    setLaborMode(snap.laborMode || "percent");
+    setNumTechs(snap.numTechs || "1");
+    setSalesTaxPercent(snap.salesTaxPercent || "6.35");
+    if (snap.commissionPercent) setCommissionPercent(snap.commissionPercent);
+    if (snap.financingFeePercent) setFinancingFeePercent(snap.financingFeePercent);
+    setSelectedTenantId(snap.tenantId ?? null);
+    setSubcontractor(snap.subcontractor || "");
+    setCrane(snap.crane || "");
+    setPermit(snap.permit || "");
+    setDiscount(snap.discount || "");
+    setDiscountMode(snap.discountMode || "dollar");
+    setOemRebate(snap.oemRebate || "");
+    setUtilityRebate(snap.utilityRebate || "");
+    toast({
+      title: `Copied from ${label}`,
+      description: "Selling price, job costs, tax rate, labor, commission, financing, and rebates have been imported.",
+    });
   };
 
-  const handleCopyFromRepair = () => {
-    setRepairPartsCost(repairState.partsCost || "");
-    setRepairMaterialMarkup(repairState.materialMarkup || "200");
-    setRepairLaborHours(repairState.laborHours || "");
-    setRepairSalesTaxPercent(repairState.salesTaxPercent || "6.35");
-    setRepairCommissionPercent(repairState.commissionPercent || "10.00");
-    setRepairFinancingFeePercent(repairState.financingFeePercent || "4.00");
-    setRepairHighestTechRate(repairState.highestTechRate || "");
-    setRepairLaborMode(repairState.laborMode || "dollars");
-    toast({ title: "Copied from Repair Calculator", description: "Parts, markup, labor, and fee settings have been imported." });
+  const handleCopyFromRepair = (source: "repair_gm" | "repair_markup") => {
+    const snap = source === "repair_gm" ? repairGmSnapshot : repairMarkupSnapshot;
+    const label = source === "repair_gm" ? "Repair GM Calculator" : "Repair Markup Calculator";
+    if (!snap) {
+      if (source === "repair_markup" && (repairState.partsCost || repairState.laborHours)) {
+        setRepairPartsCost(repairState.partsCost || "");
+        setRepairMaterialMarkup(repairState.materialMarkup || "200");
+        setRepairLaborHours(repairState.laborHours || "");
+        setRepairSalesTaxPercent(repairState.salesTaxPercent || "6.35");
+        setRepairCommissionPercent(repairState.commissionPercent || "10.00");
+        setRepairFinancingFeePercent(repairState.financingFeePercent || "4.00");
+        setRepairHighestTechRate(repairState.highestTechRate || "");
+        setRepairLaborMode(repairState.laborMode || "dollars");
+        toast({ title: `Copied from ${label}`, description: "Parts, markup, labor, and fee settings have been imported." });
+        return;
+      }
+      toast({
+        title: `No ${label} calculation available`,
+        description: `Enter values in the ${label} first, then return here to copy them.`,
+      });
+      return;
+    }
+    setCopiedRepair(snap);
+    setRepairSellingPrice(snap.sellingPrice);
+    setRepairPartsCost(snap.partsCost || "");
+    setRepairMaterialMarkup(snap.materialMarkup || "200");
+    setRepairLaborHours(snap.laborHours || "");
+    setRepairNumTechs(snap.numTechs || "1");
+    setRepairSalesTaxPercent(snap.salesTaxPercent || "6.35");
+    setRepairCommissionPercent(snap.commissionPercent || "10.00");
+    setRepairFinancingFeePercent(snap.financingFeePercent || "4.00");
+    setRepairHighestTechRate(snap.highestTechRate || "");
+    setRepairLaborMode(snap.laborMode || "dollars");
+    setRepairSelectedTenantId(snap.tenantId ?? null);
+    toast({
+      title: `Copied from ${label}`,
+      description: "Selling price, parts, tax rate, labor mode, technician rate, and fee settings have been imported.",
+    });
   };
 
   const resetSystemInputs = () => {
+    setCopiedSystem(null);
     setSellingPrice("");
     setMaterials("");
     setEquipment("");
     setLaborHours("");
-    setLaborPercent(settings?.laborPercent || "");
+    setLaborPercent(liveSettings?.laborPercent || "7.00");
     setLaborMode((settings?.laborMode as "hours" | "percent") || "percent");
     setNumTechs("1");
     setSalesTaxPercent(settings?.salesTaxPercent || "6.35");
@@ -309,15 +415,17 @@ export default function ReverseCalculator() {
   };
 
   const resetRepairInputs = () => {
+    setCopiedRepair(null);
     setRepairSellingPrice("");
     setRepairPartsCost("");
     setRepairMaterialMarkup("200");
     setRepairLaborHours("");
+    setRepairNumTechs("1");
     setRepairLaborMode("dollars");
     setRepairSalesTaxPercent(settings?.salesTaxPercent || "6.35");
     setRepairCommissionPercent(settings?.commissionPercent || "10.00");
     setRepairFinancingFeePercent(settings?.financingFeePercent || "4.00");
-    setRepairHighestTechRate("");
+    setRepairHighestTechRate(liveSettings?.highestTechRate || "");
   };
 
   if (settingsLoading) {
@@ -332,7 +440,10 @@ export default function ReverseCalculator() {
 
   const grossMarginMinPercent = parseFloat(settings.grossMarginMinPercent || "52");
 
-  const getMarginHealth = (gmPercent: number) => {
+  const getMarginHealth = (gmPercent: number, hasInputPrice: boolean) => {
+    if (!hasInputPrice) {
+      return { status: 'neutral', label: 'Margin Health: Enter Selling Price', color: 'bg-muted-foreground/40', glow: 'none', textColor: 'text-muted-foreground' };
+    }
     if (mode === "system") {
       const minMargin = grossMarginMinPercent;
       if (gmPercent >= minMargin) return { status: 'strong', label: 'Margin Health: Strong', color: 'bg-emerald-500', glow: '0 0 8px 2px rgba(16, 185, 129, 0.6)', textColor: 'text-emerald-600' };
@@ -347,13 +458,12 @@ export default function ReverseCalculator() {
 
   const currentGmPercent = mode === "system" ? systemResults.metrics.grossMarginPercent : repairGrossMarginPercent;
   const currentGmAmount = mode === "system" ? systemResults.metrics.grossMarginAmount : repairGrossMargin;
-  const marginHealth = getMarginHealth(currentGmPercent);
-
   const currentPrice = mode === "system" ? (() => {
     const discountInput = parseFloat(discount) || 0;
     const discountDollarVal = discountMode === 'percent' ? priceVal * discountInput / 100 : discountInput;
     return Math.max(0, priceVal - discountDollarVal);
   })() : repairPriceVal;
+  const marginHealth = getMarginHealth(currentGmPercent, currentPrice > 0);
 
   const systemEffectiveRevenue = currentPrice + (systemResults.breakdown.oemRebate || 0) + (systemResults.breakdown.utilityRebate || 0);
 
@@ -408,16 +518,28 @@ export default function ReverseCalculator() {
 
         <div className="flex gap-2 flex-wrap">
           {mode === "system" && (
-            <Button variant="outline" onClick={handleCopyFromSystem} className="gap-2" data-testid="button-copy-from-system">
-              <Copy size={16} />
-              Copy from System Calculator
-            </Button>
+            <>
+              <Button variant="outline" onClick={() => handleCopyFromSystem("system_gm")} className="gap-2" data-testid="button-copy-from-system-gm">
+                <Copy size={16} />
+                Copy from System GM
+              </Button>
+              <Button variant="outline" onClick={() => handleCopyFromSystem("system_me")} className="gap-2" data-testid="button-copy-from-system">
+                <Copy size={16} />
+                Copy from System M&E
+              </Button>
+            </>
           )}
           {mode === "repair" && (
-            <Button variant="outline" onClick={handleCopyFromRepair} className="gap-2" data-testid="button-copy-from-repair">
-              <Copy size={16} />
-              Copy from Repair Calculator
-            </Button>
+            <>
+              <Button variant="outline" onClick={() => handleCopyFromRepair("repair_gm")} className="gap-2" data-testid="button-copy-from-repair-gm">
+                <Copy size={16} />
+                Copy from Repair GM
+              </Button>
+              <Button variant="outline" onClick={() => handleCopyFromRepair("repair_markup")} className="gap-2" data-testid="button-copy-from-repair">
+                <Copy size={16} />
+                Copy from Repair Markup
+              </Button>
+            </>
           )}
           <Button variant="outline" onClick={mode === "system" ? resetSystemInputs : resetRepairInputs} className="gap-2" data-testid="button-reset-reverse">
             <RefreshCw size={16} />
@@ -425,6 +547,11 @@ export default function ReverseCalculator() {
           </Button>
         </div>
       </div>
+      {copied && <p className="text-sm text-muted-foreground" role="status">
+        Copied {copied.source.replaceAll("_", " ")} with its tax, labor, and financial policies.
+        {mode === "repair" && copiedRepair?.afterHours ? " After Hours payroll is included; selling price already includes the surcharge." : ""}
+        {" "}Target GM, target M&E, and rounding are forward-pricing inputs; reverse margin uses the entered selling price.
+      </p>}
 
       <div className="flex gap-1 p-1 bg-muted rounded-lg w-fit" data-testid="toggle-reverse-mode">
         <button
@@ -505,9 +632,13 @@ export default function ReverseCalculator() {
                 </div>
                 {laborMode === 'hours' ? (
                   <div className="space-y-1.5">
-                    <InputMoney label="Labor Hours" type="number" placeholder="10" value={laborHours} onChange={(e) => setLaborHours(e.target.value)} data-testid="input-reverse-labor-hours" />
-                    <InputMoney label="# of Technicians" type="number" placeholder="1" value={numTechs} onChange={(e) => setNumTechs(e.target.value)} data-testid="input-reverse-num-techs" />
-                    <p className="text-xs text-muted-foreground">${parseFloat(settings.laborHourlyRate).toFixed(2)}/hr per technician</p>
+                    <InputMoney label="Labor Hours" type="number" placeholder="0" value={laborHours} onChange={(e) => setLaborHours(e.target.value)} data-testid="input-reverse-labor-hours" />
+                    <InputMoney label="# of Technicians" type="number" placeholder="0" value={numTechs} onChange={(e) => setNumTechs(e.target.value)} data-testid="input-reverse-num-techs" />
+                    <p className="text-xs text-muted-foreground">
+                      {parseFloat(settings.highestTechRate || "0") > 0
+                        ? `Tech pay: $${parseFloat(settings.highestTechRate).toFixed(2)}/hr (+${parseFloat(settings.laborBurdenPercent).toFixed(0)}% burden)`
+                        : `$${parseFloat(settings.laborHourlyRate).toFixed(2)}/hr per technician`}
+                    </p>
                   </div>
                 ) : (
                   <div className="space-y-1">
@@ -617,7 +748,7 @@ export default function ReverseCalculator() {
                       {markupOptions.map((opt) => (<option key={opt} value={opt}>{opt}%</option>))}
                     </select>
                   </div>
-                  <InputMoney label="Sales Tax %" type="percent" placeholder="6.35" value={repairSalesTaxPercent} onChange={(e) => setRepairSalesTaxPercent(e.target.value)} data-testid="input-reverse-sales-tax" />
+                  <InputMoney label="Sales Tax %" type="percent" placeholder="0" value={repairSalesTaxPercent} onChange={(e) => setRepairSalesTaxPercent(e.target.value)} data-testid="input-reverse-sales-tax" />
                 </div>
               </div>
 
@@ -636,7 +767,8 @@ export default function ReverseCalculator() {
                   ) : (
                     <>
                       <InputMoney label="Actual/Highest Tech Pay Rate" placeholder="0.00" value={repairHighestTechRate} onChange={(e) => setRepairHighestTechRate(e.target.value)} data-testid="input-reverse-highest-tech-rate" />
-                      <InputMoney label="Labor Hours" type="number" placeholder="1" value={repairLaborHours} onChange={(e) => setRepairLaborHours(e.target.value)} data-testid="input-reverse-repair-labor-hours" />
+                      <InputMoney label="Labor Hours" type="number" placeholder="0" value={repairLaborHours} onChange={(e) => setRepairLaborHours(e.target.value)} data-testid="input-reverse-repair-labor-hours" />
+                      <InputMoney label="# of Technicians" type="number" placeholder="0" value={repairNumTechs} onChange={(e) => setRepairNumTechs(e.target.value)} data-testid="input-reverse-repair-num-techs" />
                     </>
                   )}
                 </div>
@@ -648,8 +780,8 @@ export default function ReverseCalculator() {
                   <h2 className="font-display font-semibold text-sm">Fees & Burden</h2>
                 </div>
                 <div className="space-y-2">
-                  <InputMoney label="Commission %" type="percent" placeholder="10.00" value={repairCommissionPercent} onChange={(e) => setRepairCommissionPercent(e.target.value)} data-testid="input-reverse-commission" />
-                  <InputMoney label="Finance Fee %" type="percent" placeholder="6.00" value={repairFinancingFeePercent} onChange={(e) => setRepairFinancingFeePercent(e.target.value)} data-testid="input-reverse-financing-fee" />
+                  <InputMoney label="Commission %" type="percent" placeholder="0" value={repairCommissionPercent} onChange={(e) => setRepairCommissionPercent(e.target.value)} data-testid="input-reverse-commission" />
+                  <InputMoney label="Financing/CC Fee %" type="percent" placeholder="0" value={repairFinancingFeePercent} onChange={(e) => setRepairFinancingFeePercent(e.target.value)} data-testid="input-reverse-financing-fee" />
                   <p className="text-xs text-muted-foreground -mt-1">Financing fee and/or credit card processing fee</p>
                 </div>
               </div>
@@ -698,6 +830,14 @@ export default function ReverseCalculator() {
                       <div className="flex justify-between text-sm">
                         <span className="text-muted-foreground">Labor & Comm.</span>
                         <span className="font-medium text-emerald-600" data-testid="text-reverse-direct-labor">{formatCurrency(systemDirectLabor)}</span>
+                      </div>
+                      <div className="flex justify-between text-sm">
+                        <span className="text-muted-foreground">Rebates</span>
+                        <span>{formatCurrency(systemTotalRebates)}</span>
+                      </div>
+                      <div className="flex justify-between text-sm">
+                        <span className="text-muted-foreground">Effective Revenue</span>
+                        <span data-testid="text-reverse-effective-revenue">{formatCurrency(systemEffectiveRevenue)}</span>
                       </div>
                     </div>
                   )}
@@ -791,13 +931,14 @@ export default function ReverseCalculator() {
                           {laborMode === 'hours' && hoursVal > 0 && (() => {
                             const numTechsVal = Math.max(1, parseFloat(numTechs) || 1);
                             const totalHours = hoursVal * numTechsVal;
-                            const hourlyRate = parseFloat(settings.laborHourlyRate);
+                            const highestTechVal = parseFloat(settings.highestTechRate || "0") || 0;
+                            const hourlyRate = highestTechVal > 0 ? highestTechVal : (parseFloat(settings.laborHourlyRate) || 0);
                             const burdenRate = parseFloat(settings.laborBurdenPercent) / 100;
                             const directLabor = totalHours * hourlyRate;
                             const burden = directLabor * burdenRate;
                             const rows = [
                               ...(numTechsVal > 1 ? [{ label: `${numTechsVal} techs × ${hoursVal} hrs = ${totalHours} total hrs` }] : [{ label: `${hoursVal} hrs` }]),
-                              { label: `${formatCurrency(hourlyRate)}/hr × ${totalHours} hrs`, value: directLabor },
+                              { label: `${highestTechVal > 0 ? "Tech pay" : "Rate"} ${formatCurrency(hourlyRate)}/hr × ${totalHours} hrs`, value: directLabor },
                               { label: `Labor Burden (${settings.laborBurdenPercent}%)`, value: burden },
                             ];
                             return (
@@ -827,7 +968,7 @@ export default function ReverseCalculator() {
                         <h4 className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider px-1">Other COGS</h4>
                         <div className="space-y-1">
                           {[
-                            { label: "Financing Fees", value: systemResults.breakdown.financing, color: "bg-violet-500" },
+                            { label: "Financing/CC Fees", value: systemResults.breakdown.financing, color: "bg-violet-500" },
                             { label: "Subcontractor", value: systemResults.breakdown.subcontractor, color: "bg-orange-400" },
                             { label: "Crane", value: systemResults.breakdown.crane, color: "bg-pink-400" },
                             { label: "Permit", value: systemResults.breakdown.permit, color: "bg-cyan-400" },
@@ -900,8 +1041,8 @@ export default function ReverseCalculator() {
                   </div>
                   <div className="bg-white dark:bg-card rounded-lg p-3 border border-border shadow-sm">
                     <p className="text-[10px] text-muted-foreground uppercase font-bold mb-0.5">Labor & Comm.</p>
-                    <p className="text-lg font-bold text-foreground">{formatCurrency(repairDirectLaborCost + repairDirectCommission)}</p>
-                    <p className="text-xs text-muted-foreground">{formatPercent(repairPriceVal > 0 ? ((repairDirectLaborCost + repairDirectCommission) / repairPriceVal) * 100 : 0)}</p>
+                    <p className="text-lg font-bold text-foreground">{formatCurrency(repairBurdenedLaborCost + repairBurdenedCommission)}</p>
+                    <p className="text-xs text-muted-foreground">{formatPercent(repairPriceVal > 0 ? ((repairBurdenedLaborCost + repairBurdenedCommission) / repairPriceVal) * 100 : 0)}</p>
                   </div>
                   <div className="bg-white dark:bg-card rounded-lg p-3 border border-border shadow-sm">
                     <p className="text-[10px] text-muted-foreground uppercase font-bold mb-0.5">Parts + Tax</p>
@@ -1036,9 +1177,9 @@ export default function ReverseCalculator() {
                               {COMPARISON_SEGMENTS.map(seg => (
                                 <Bar key={seg.key} dataKey={seg.key} stackId="price" fill={seg.color} />
                               ))}
-                              <Bar dataKey="Margin" stackId="price" radius={[4, 4, 0, 0]}>
+                              <Bar dataKey="Pricing Variance" stackId="price" radius={[4, 4, 0, 0]}>
                                 {priceComparisonData.map((entry, i) => (
-                                  <Cell key={`m-${i}`} fill={entry["Margin"] >= 0 ? "#22c55e" : "#ef4444"} />
+                                  <Cell key={`m-${i}`} fill={entry["Pricing Variance"] >= 0 ? "#22c55e" : "#ef4444"} />
                                 ))}
                                 <LabelList dataKey="total" position="top" formatter={(v: number) => formatCurrency(v)} style={{ fontSize: '10px', fontWeight: 700, fill: 'hsl(var(--foreground))' }} />
                               </Bar>
@@ -1059,7 +1200,7 @@ export default function ReverseCalculator() {
                             ...(repairBurdenedLaborCost > 0 ? [{ label: "Labor", calc: repairBurdenedLaborCost, sold: repairBurdenedLaborCost, color: "#10b981" }] : []),
                             { label: "Commission", calc: calcCommission, sold: enteredCommission, color: "#f59e0b" },
                             { label: "Financing", calc: calcFinancing, sold: enteredFinancing, color: "#8b5cf6" },
-                            { label: "Margin", calc: calcMargin, sold: enteredMargin, color: enteredMargin >= 0 ? "#22c55e" : "#ef4444" },
+                            { label: "Pricing Variance", calc: calcMargin, sold: enteredMargin, color: enteredMargin >= 0 ? "#22c55e" : "#ef4444" },
                           ].map(row => (
                             <div key={row.label} className="grid grid-cols-3 px-2 py-1 border-t border-border/50 hover:bg-muted/30 transition-colors">
                               <span className="flex items-center gap-1.5 font-medium text-foreground">
@@ -1067,7 +1208,7 @@ export default function ReverseCalculator() {
                                 {row.label}
                               </span>
                               <span className="text-right font-mono text-muted-foreground">{formatCurrency(row.calc)}</span>
-                              <span className={`text-right font-mono ${row.label === "Margin" ? (row.sold >= 0 ? "text-green-600 font-bold" : "text-red-500 font-bold") : "text-muted-foreground"}`}>
+                              <span className={`text-right font-mono ${row.label === "Pricing Variance" ? (row.sold >= 0 ? "text-green-600 font-bold" : "text-red-500 font-bold") : "text-muted-foreground"}`}>
                                 {formatCurrency(row.sold)}
                               </span>
                             </div>

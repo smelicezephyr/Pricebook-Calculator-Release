@@ -17,7 +17,7 @@ import { VersionCheck } from "@/components/VersionCheck";
 import { InactivityTimeout } from "@/components/InactivityTimeout";
 import { usePrefetchTechRates } from "@/hooks/use-prefetch-tech-rates";
 import { Loader2 } from "lucide-react";
-import NotFound from "@/pages/not-found";
+import NotFound, { AccessDenied } from "@/pages/not-found";
 import Calculator from "@/pages/Calculator";
 import AutoMECalculator from "@/pages/AutoMECalculator";
 import RepairCalculator from "@/pages/RepairCalculator";
@@ -37,7 +37,7 @@ import Onboarding from "@/pages/Onboarding";
 import WorkspaceTeam from "@/pages/WorkspaceTeam";
 import AcceptInvitation from "@/pages/AcceptInvitation";
 import PlatformAdmin from "@/pages/PlatformAdmin";
-import { AccessDenied, AccountBlocked } from "@/pages/AccountGates";
+import { AccountBlocked } from "@/pages/AccountGates";
 
 const basePath = import.meta.env.BASE_URL.replace(/\/$/, "");
 const clerkPubKey = publishableKeyFromHost(
@@ -166,52 +166,52 @@ function AppRouter() {
   const { isAdmin, hasPushAccess, isReporting, isEveryone } = useAuth();
 
   return (
-    <div className="flex flex-col lg:flex-row min-h-screen bg-background text-foreground font-body">
+    <div className="flex flex-col lg:flex-row h-[100dvh] overflow-hidden bg-background text-foreground font-body">
       <InactivityTimeout />
       <Navigation />
-      <main className="flex-1 w-full p-4 md:p-8 lg:p-12 overflow-y-auto h-screen">
+      <main className="flex-1 min-w-0 w-full p-4 md:p-8 lg:p-12 overflow-y-auto">
         <Switch>
           <Route path="/" component={AutoMECalculator} />
           <Route path="/repair-gm" component={RepairGMCalculator} />
           <Route path="/system-me">
-            {isEveryone ? <NotFound /> : <Calculator />}
+            {isEveryone ? <AccessDenied /> : <Calculator />}
           </Route>
           <Route path="/reverse">
-            {isEveryone ? <NotFound /> : <ReverseCalculator />}
+            {isEveryone ? <AccessDenied /> : <ReverseCalculator />}
           </Route>
           <Route path="/repair">
-            {isEveryone ? <NotFound /> : <RepairCalculator />}
+            {isEveryone ? <AccessDenied /> : <RepairCalculator />}
           </Route>
           <Route path="/history" component={History} />
 
           {/* ServiceTitan — requires explicit push permission */}
           <Route path="/push">
-            {hasPushAccess ? <PushToServiceTitan /> : <NotFound />}
+            {hasPushAccess ? <PushToServiceTitan /> : <AccessDenied />}
           </Route>
           <Route path="/push-history">
-            {hasPushAccess ? <PushHistory /> : <NotFound />}
+            {hasPushAccess ? <PushHistory /> : <AccessDenied />}
           </Route>
 
           {/* Admin-only pages */}
           <Route path="/tenants">
-            {isAdmin ? <Tenants /> : <NotFound />}
+            {isAdmin ? <Tenants /> : <AccessDenied />}
           </Route>
           <Route path="/locations">
-            {isAdmin ? <Locations /> : <NotFound />}
+            {isAdmin ? <Locations /> : <AccessDenied />}
           </Route>
           <Route path="/settings">
             <Settings />
           </Route>
           <Route path="/admin/users">
-            {isAdmin ? <AdminUsers /> : <NotFound />}
+            {isAdmin ? <AdminUsers /> : <AccessDenied />}
           </Route>
 
           {/* Reporting — admin or manager */}
           <Route path="/reporting/dashboard">
-            {isReporting ? <AdminDashboard /> : <NotFound />}
+            {isReporting ? <AdminDashboard /> : <AccessDenied />}
           </Route>
           <Route path="/reporting/activity">
-            {isReporting ? <AdminHistory /> : <NotFound />}
+            {isReporting ? <AdminHistory /> : <AccessDenied />}
           </Route>
 
           <Route component={NotFound} />

@@ -41,6 +41,20 @@ interface RecalculatePreviewResponse {
 
 type SortOption = "date" | "type";
 
+const MODE_LABELS: Record<string, string> = {
+  system_gm: "System GM", system_me: "System M&E",
+  repair_gm: "Repair GM", repair_markup: "Repair Markup",
+};
+function policyLabel(policies: RecalculatePreviewResponse["currentPolicies"]) {
+  const labels: Record<string, string> = {
+    pass_through: "Direct costs passed through", margin_inclusive: "Direct costs included in margin",
+    recover: "Financing recovered in price", absorb: "Financing absorbed",
+    include_in_cogs: "Financing included in COGS", exclude_from_cogs: "Financing excluded from COGS",
+    legacy: "Historical policy",
+  };
+  return Object.values(policies).map(value => labels[value] ?? value.replaceAll("_", " ")).join(" · ");
+}
+
 function extractReadableError(err: unknown, fallback: string): string {
   const raw = err instanceof Error ? err.message : String(err ?? "");
   const jsonStart = raw.indexOf("{");
@@ -61,7 +75,7 @@ function extractReadableError(err: unknown, fallback: string): string {
 export default function History() {
   const { data: quotes, isLoading } = useQuotes();
   const { tenants } = useTenants();
-  const { isAdmin } = useAuth();
+  const { isAdmin, user } = useAuth();
   const deleteQuote = useDeleteQuote();
   const clearQuotes = useClearQuotes();
   const [search, setSearch] = useState("");
@@ -278,7 +292,7 @@ export default function History() {
             >
               <div className="p-4 flex-1">
                 <div className="flex justify-between items-start mb-2.5 gap-2">
-                  <h3 className="font-semibold text-lg line-clamp-1 group-hover:text-primary transition-colors">
+                  <h3 title={quote.title} className="font-semibold text-lg line-clamp-1 group-hover:text-primary transition-colors">
                     {quote.title}
                   </h3>
                   <div className="flex flex-col items-end gap-1 shrink-0">
@@ -294,7 +308,7 @@ export default function History() {
                       {isSystemQuote(quote.equipmentCost)
                         ? <Flame className="w-3 h-3 mr-1" />
                         : <Wrench className="w-3 h-3 mr-1" />}
-                      {isSystemQuote(quote.equipmentCost) ? "System" : "Repair"}
+                      {MODE_LABELS[quote.calculationMode ?? ""] ?? (isSystemQuote(quote.equipmentCost) ? "System (legacy)" : "Repair (legacy)")}
                     </div>
                     <div className="flex items-center text-xs text-muted-foreground whitespace-nowrap bg-muted px-2 py-0.5 rounded-full">
                       <Calendar className="w-3 h-3 mr-1" />
@@ -446,7 +460,7 @@ export default function History() {
                     {recalcLoadingId === quote.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
                     <span className="ml-1 text-xs">Recalculate</span>
                   </Button>
-                  <AlertDialog>
+                  {(isAdmin || quote.userId === user?.id) && <AlertDialog>
                     <AlertDialogTrigger asChild>
                       <Button variant="ghost" size="sm" className="text-muted-foreground hover:text-destructive hover:bg-destructive/10 -mr-2">
                         <Trash2 className="w-4 h-4" />
@@ -470,7 +484,7 @@ export default function History() {
                         </AlertDialogAction>
                       </AlertDialogFooter>
                     </AlertDialogContent>
-                  </AlertDialog>
+                  </AlertDialog>}
                 </div>
               </div>
             </div>
@@ -507,8 +521,8 @@ export default function History() {
                 </span>
               </div>
               <div className="space-y-1 text-xs text-muted-foreground">
-                <p><span className="font-semibold text-foreground">Original Policy:</span> {recalcPreview.originalPolicies.additionalCostPolicy} / {recalcPreview.originalPolicies.financingRecoveryPolicy} / {recalcPreview.originalPolicies.financingReportingPolicy} ({recalcPreview.originalFormulaVersion})</p>
-                <p><span className="font-semibold text-foreground">Current Policy:</span> {recalcPreview.currentPolicies.additionalCostPolicy} / {recalcPreview.currentPolicies.financingRecoveryPolicy} / {recalcPreview.currentPolicies.financingReportingPolicy} ({recalcPreview.currentFormulaVersion})</p>
+                <p><span className="font-semibold text-foreground">Original Policy:</span> {policyLabel(recalcPreview.originalPolicies)} ({recalcPreview.originalFormulaVersion})</p>
+                <p><span className="font-semibold text-foreground">Current Policy:</span> {policyLabel(recalcPreview.currentPolicies)} ({recalcPreview.currentFormulaVersion})</p>
               </div>
               {recalcPreview.changedAssumptions.length > 0 && (
                 <div className="rounded-lg border p-3 space-y-1">

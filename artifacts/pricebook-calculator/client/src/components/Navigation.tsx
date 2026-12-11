@@ -118,17 +118,17 @@ export function Navigation() {
       {/* Sidebar / Drawer */}
       <nav
         className={clsx(
-          "fixed left-0 z-40 w-64 bg-card border-r border-border transform transition-transform duration-300 ease-in-out lg:translate-x-0 lg:static lg:inset-y-0",
+          "fixed left-0 z-40 w-64 bg-card border-r border-border transform transition-transform duration-300 ease-in-out lg:translate-x-0 lg:static lg:h-full lg:shrink-0",
           "top-[57px] bottom-0 lg:top-0",
           isOpen ? "translate-x-0 shadow-2xl" : "-translate-x-full"
         )}
       >
-        <div className="h-full flex flex-col p-6 pt-4 lg:pt-6">
-          <div className="hidden lg:block mb-8">
-            <img src={horizontalLogo} alt="PricebookCalc" className="h-12 w-auto" />
+        <div className="h-full min-h-0 flex flex-col p-4 lg:p-5">
+          <div className="hidden lg:block mb-4 shrink-0">
+            <img src={horizontalLogo} alt="PricebookCalc" className="h-10 w-auto" />
           </div>
 
-          <div className="space-y-2 flex-1 overflow-y-auto">
+          <div className="space-y-1.5 flex-1 min-h-0 overflow-y-auto pr-1">
             {/* Calculator pages */}
             {navLink("/", "System GM Calculator", Target)}
             {navLink("/repair-gm", "Repair GM Calculator", Target)}

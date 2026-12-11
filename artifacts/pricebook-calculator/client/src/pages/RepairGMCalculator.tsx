@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useSettings } from "@/hooks/use-settings";
 import { useAuth } from "@/contexts/AuthContext";
+import { useCalculatorState } from "@/contexts/CalculatorContext";
 import { useCreateQuote } from "@/hooks/use-quotes";
 import { InputMoney } from "@/components/InputMoney";
 import { ResultsCard } from "@/components/ResultsCard";
@@ -49,6 +50,7 @@ function computeRecommendedLaborRate(s: Settings): number {
 export default function RepairGMCalculator() {
   const { toast } = useToast();
   const { isPriceGated, isReporting, isAdmin } = useAuth();
+  const { setRepairGmSnapshot } = useCalculatorState();
   const createQuote = useCreateQuote();
   const { tenants: tenantList } = useTenants();
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
@@ -68,7 +70,7 @@ export default function RepairGMCalculator() {
   const [commissionPercent, setCommissionPercent] = useState("10.00");
   const [financingFeePercent, setFinancingFeePercent] = useState("4.00");
   const [targetGm, setTargetGm] = useState("");
-  const [roundUp, setRoundUp] = useState(false);
+  const [roundUp, setRoundUp] = useState(true);
   const [hasInitialized, setHasInitialized] = useState(false);
   const { settings, isLoading: settingsLoading } = useSettings(selectedTenantId);
 
@@ -118,7 +120,7 @@ export default function RepairGMCalculator() {
     setCommissionPercent(settings?.commissionPercent || "10.00");
     setFinancingFeePercent(settings?.financingFeePercent || "4.00");
     setTargetGm((parseFloat(settings?.grossMarginMinPercent || "52") + 20).toFixed(1));
-    setRoundUp(false);
+    setRoundUp(true);
   };
 
   const selectedTenant = tenantList.find(t => t.id === selectedTenantId);
@@ -134,7 +136,22 @@ export default function RepairGMCalculator() {
   const taxRate = (parseFloat(salesTaxPercent) || 0) / 100;
   const commissionRate = (parseFloat(commissionPercent) || 0) / 100;
   const financingRate = (parseFloat(financingFeePercent) || 0) / 100;
-  const targetGmVal = parseFloat(targetGm) || 0;
+  const parsedTargetGm = targetGm.trim() === "" ? NaN : parseFloat(targetGm);
+  const companyMinGm = parseFloat(settings?.grossMarginMinPercent || "52") || 52;
+  const isTargetGmInvalid =
+    !Number.isFinite(parsedTargetGm) ||
+    parsedTargetGm <= 0 ||
+    parsedTargetGm >= 100 ||
+    (!isReporting && parsedTargetGm < companyMinGm);
+  const targetGmError =
+    targetGm.trim() === ""
+      ? "Enter a target gross margin percentage."
+      : !Number.isFinite(parsedTargetGm) || parsedTargetGm <= 0 || parsedTargetGm >= 100
+      ? "Target gross margin must be between 1% and 99%."
+      : !isReporting && parsedTargetGm < companyMinGm
+      ? `Target gross margin cannot be below your company's minimum of ${companyMinGm}%.`
+      : null;
+  const targetGmVal = isTargetGmInvalid ? 0 : parsedTargetGm;
   const g = targetGmVal / 100;
 
   const [results, setResults] = useState({
@@ -159,7 +176,21 @@ export default function RepairGMCalculator() {
   });
 
   useEffect(() => {
+    if (isTargetGmInvalid) {
+      setResults({
+        price: 0,
+        estimatedLabor: 0,
+        directLaborCost: 0,
+        laborRate: 0,
+        solvedMarkupPct: null,
+        breakdown: { materials: partsVal, equipment: 0, tax: 0, commission: 0, financing: 0, laborCost: 0 },
+        metrics: { grossMarginPercent: 0, grossMarginAmount: 0, mePercent: 0 },
+      });
+      return;
+    }
+
     const res = calculateRepairPrice({
+      formulaVersion: PRICING_FORMULA_VERSION,
       calculationMode: "gm",
       partsCost: partsVal,
       targetGmPercent: targetGmVal,
@@ -207,10 +238,36 @@ export default function RepairGMCalculator() {
         mePercent,
       },
     });
+
+    if (displayPrice > 0 || partsVal > 0) {
+      setRepairGmSnapshot({
+        source: "repair_gm",
+        sellingPrice: displayPrice > 0 ? displayPrice.toFixed(2) : "",
+        partsCost,
+        materialMarkup: "200",
+        targetGm,
+        laborRate,
+        laborHours,
+        numTechs,
+        burdenPercent: String(workspaceBurdenPct),
+        salesTaxPercent,
+        commissionPercent,
+        financingFeePercent,
+        highestTechRate,
+        laborMode,
+        afterHours,
+        afterHoursPricingMultiplier,
+        roundUp,
+        tenantId: selectedTenantId,
+        financingRecoveryPolicy: settings?.financingRecoveryPolicy ?? "legacy",
+        financingReportingPolicy: settings?.financingReportingPolicy ?? "legacy",
+        updatedAt: Date.now(),
+      });
+    }
   }, [
     partsVal, laborRateVal, highestTechRateVal, hoursVal, numTechsVal,
-    salesTaxPercent, commissionPercent, financingFeePercent, targetGmVal,
-    laborMode, afterHours, afterHoursPricingMultiplier, roundUp,
+    salesTaxPercent, commissionPercent, financingFeePercent, targetGmVal, isTargetGmInvalid,
+    laborMode, afterHours, afterHoursPricingMultiplier, roundUp, settings,
   ]);
 
   const downloadImage = async () => {
@@ -418,7 +475,7 @@ export default function RepairGMCalculator() {
           <p className="text-xs font-bold text-primary uppercase tracking-wider">Target GM</p>
           <p className="text-sm text-muted-foreground">Set your target — the calculator automatically solves for the markup needed to hit this gross margin.</p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-col items-end gap-1 shrink-0">
           <div className="relative group">
             <div className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none text-xs font-mono">%</div>
             <Input
@@ -427,20 +484,19 @@ export default function RepairGMCalculator() {
               min={isReporting ? "1" : (settings?.grossMarginMinPercent ?? "1")}
               max="99"
               value={targetGm}
-              onChange={(e) => {
-                const val = e.target.value;
-                const minGm = isReporting ? 1 : (parseFloat(settings?.grossMarginMinPercent ?? "1") || 1);
-                const num = parseFloat(val);
-                if (!isNaN(num) && num < minGm) {
-                  setTargetGm(minGm.toFixed(1));
-                } else {
-                  setTargetGm(val);
-                }
-              }}
+              onChange={(e) => setTargetGm(e.target.value)}
               data-testid="input-target-gm"
-              className="pl-8 h-10 w-28 text-sm font-bold text-primary border-primary/30 bg-background"
+              aria-invalid={isTargetGmInvalid}
+              className={`pl-8 h-10 w-28 text-sm font-bold bg-background ${
+                isTargetGmInvalid ? "border-destructive text-destructive" : "text-primary border-primary/30"
+              }`}
             />
           </div>
+          {targetGmError && (
+            <p className="text-xs font-medium text-destructive text-right max-w-xs" data-testid="error-target-gm">
+              {targetGmError}
+            </p>
+          )}
         </div>
       </div>
 
@@ -511,7 +567,7 @@ export default function RepairGMCalculator() {
                 <InputMoney
                   label="Labor Hours"
                   type="number"
-                  placeholder="1"
+                  placeholder="0"
                   value={laborHours}
                   onChange={(e) => setLaborHours(e.target.value)}
                   data-testid="input-labor-hours"
@@ -519,13 +575,15 @@ export default function RepairGMCalculator() {
                 <InputMoney
                   label="# of Technicians"
                   type="number"
-                  placeholder="1"
+                  placeholder="0"
                   value={numTechs}
                   onChange={(e) => setNumTechs(e.target.value)}
                   data-testid="input-num-techs"
                 />
                 <p className="text-xs text-muted-foreground">
-                  ${parseFloat(laborRate).toFixed(2)}/hr per technician
+                  {highestTechRateVal > 0
+                    ? `Tech pay: $${(highestTechRateVal * (afterHours ? 1.5 : 1)).toFixed(2)}/hr (+${workspaceBurdenPct.toFixed(0)}% burden) · Billing: $${parseFloat(laborRate).toFixed(2)}/hr`
+                    : `$${parseFloat(laborRate).toFixed(2)}/hr per technician`}
                 </p>
               </div>
             )}
@@ -541,15 +599,15 @@ export default function RepairGMCalculator() {
               <InputMoney
                 label="Commission %"
                 type="percent"
-                placeholder="10.00"
+                placeholder="0"
                 value={commissionPercent}
                 onChange={(e) => setCommissionPercent(e.target.value)}
                 data-testid="input-commission"
               />
               <InputMoney
-                label="Finance Fee %"
+                label="Financing/CC Fee %"
                 type="percent"
-                placeholder="6.00"
+                placeholder="0"
                 value={financingFeePercent}
                 onChange={(e) => setFinancingFeePercent(e.target.value)}
                 data-testid="input-financing-fee"
@@ -624,9 +682,9 @@ export default function RepairGMCalculator() {
               </div>
               <div className="bg-white dark:bg-card rounded-lg p-3 border border-border shadow-sm">
                 <p className="text-[10px] text-muted-foreground uppercase font-bold mb-0.5">Labor & Comm.</p>
-                <p className="text-lg font-bold text-foreground">
+                <p className="text-lg font-bold text-foreground" data-testid="text-labor-comm">
                   {results.price > 0
-                    ? fmtCurrency(Math.max(0, (results.price - results.metrics.grossMarginAmount) - (results.breakdown.materials + results.breakdown.tax)))
+                    ? fmtCurrency(results.breakdown.laborCost + results.breakdown.commission)
                     : "—"}
                 </p>
               </div>
@@ -637,7 +695,7 @@ export default function RepairGMCalculator() {
                 </p>
               </div>
               <div className="bg-white dark:bg-card rounded-lg p-3 border border-border shadow-sm">
-                <p className="text-[10px] text-muted-foreground uppercase font-bold mb-0.5">Finance Fee</p>
+                <p className="text-[10px] text-muted-foreground uppercase font-bold mb-0.5">Financing/CC Fee</p>
                 <p className="text-lg font-bold text-foreground" data-testid="text-finance-fee">
                   {fmtCurrency(results.breakdown.financing)}
                 </p>

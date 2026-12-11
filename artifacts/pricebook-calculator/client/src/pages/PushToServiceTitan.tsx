@@ -253,7 +253,7 @@ export default function PushToServiceTitan() {
   const [commissionPercent, setCommissionPercent] = useState<string>("10.00");
   const [commissionBurdenPercent, setCommissionBurdenPercent] = useState<string>("20.00");
   const [financingFeePercent, setFinancingFeePercent] = useState<string>("6.00");
-  const [roundUp, setRoundUp] = useState<boolean>(false);
+  const [roundUp, setRoundUp] = useState<boolean>(true);
   const [standaloneEquipment, setStandaloneEquipment] = useState<boolean>(false);
   const [skipZeroEquipment, setSkipZeroEquipment] = useState<boolean>(() => {
     try { return localStorage.getItem("push_skipZeroEquipment") === "true"; } catch { return false; }

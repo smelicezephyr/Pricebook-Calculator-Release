@@ -66,14 +66,36 @@ export function extractVerifiedGoogleProviderId(
   return verifiedIds.size === 1 ? Array.from(verifiedIds)[0] : null;
 }
 
+export async function recordClerkLoginSession(req: any, user: Express.User, sessionId: string | null | undefined) {
+  if (!sessionId) return;
+  if (req.session?.recordedClerkSessionId === sessionId && req.session?.recordedClerkUserId === user.id) {
+    return;
+  }
+  try {
+    await pool.query(
+      `INSERT INTO login_events (user_id, user_email, user_name, clerk_session_id)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (user_id, clerk_session_id) WHERE clerk_session_id IS NOT NULL DO NOTHING`,
+      [user.id, user.email, user.name, sessionId],
+    );
+    if (req.session) {
+      req.session.recordedClerkSessionId = sessionId;
+      req.session.recordedClerkUserId = user.id;
+    }
+  } catch (err) {
+    console.error("[Auth] Failed to record Clerk login event:", err);
+  }
+}
+
 export const bridgeClerkUser: RequestHandler = async (req, res, next) => {
-  const { userId: clerkUserId } = getAuth(req);
+  const { userId: clerkUserId, sessionId } = getAuth(req);
   if (!clerkUserId) return next();
 
   try {
     const existing = await storage.getUserByClerkId(clerkUserId);
     if (existing) {
       req.user = toRequestUser(existing);
+      void recordClerkLoginSession(req, req.user, sessionId);
       return next();
     }
 
@@ -99,6 +121,7 @@ export const bridgeClerkUser: RequestHandler = async (req, res, next) => {
       delete req.session.pendingWorkspaceInvite;
       req.session.acceptedWorkspaceInvite=accepted;
       req.user=toRequestUser(invitedUser);
+      void recordClerkLoginSession(req, req.user, sessionId);
       return next();
     }
     const {rows:[launch]}=await pool.query("SELECT public_registration_open FROM billing_launch_state WHERE id=1");
@@ -115,6 +138,7 @@ export const bridgeClerkUser: RequestHandler = async (req, res, next) => {
     });
 
     req.user = toRequestUser(localUser);
+    void recordClerkLoginSession(req, req.user, sessionId);
     return next();
   } catch (error) {
     if(error instanceof InvitationError)

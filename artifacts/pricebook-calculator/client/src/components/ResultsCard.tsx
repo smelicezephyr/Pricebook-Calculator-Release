@@ -315,7 +315,7 @@ export function ResultsCard({ price, estimatedLabor, breakdown, metrics, salesTa
               <h4 className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider px-1">Other COGS</h4>
               <div className="space-y-1">
                 {[
-                  { label: "Financing Fees", value: breakdown.financing, color: "bg-violet-500" },
+                  { label: "Financing/CC Fees", value: breakdown.financing, color: "bg-violet-500" },
                   { label: "Subcontractor", value: breakdown.subcontractor, color: "bg-orange-400" },
                   { label: "Crane", value: breakdown.crane, color: "bg-pink-400" },
                   { label: "Permit", value: breakdown.permit, color: "bg-cyan-400" },

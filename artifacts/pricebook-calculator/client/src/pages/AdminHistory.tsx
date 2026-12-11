@@ -300,7 +300,7 @@ export default function AdminHistory() {
           <Card>
             <CardHeader>
               <CardTitle className="text-base">User Logins</CardTitle>
-              <CardDescription>Every Google sign-in, most recent first.</CardDescription>
+              <CardDescription>Successful sign-in sessions across all supported authentication methods, most recent first.</CardDescription>
             </CardHeader>
             <CardContent>
               {loginsLoading ? (

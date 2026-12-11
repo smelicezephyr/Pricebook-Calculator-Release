@@ -293,7 +293,20 @@ export async function registerRoutes(
 
   app.get("/api/admin/dashboard", requireReporting, async (req, res) => {
     try {
-      const { startDate, endDate } = req.query as { startDate?: string; endDate?: string };
+      const { startDate: rawStart, endDate: rawEnd, tz: rawTz } = req.query as { startDate?: string; endDate?: string; tz?: string };
+      const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+      const startDate = rawStart && DATE_ONLY_RE.test(rawStart) ? rawStart : undefined;
+      const endDate = rawEnd && DATE_ONLY_RE.test(rawEnd) ? rawEnd : undefined;
+      // Validate IANA timezone cleanly via Intl; default to UTC if omitted or invalid.
+      const reportTz = (() => {
+        if (!rawTz || typeof rawTz !== "string" || rawTz.length > 64) return "UTC";
+        try {
+          Intl.DateTimeFormat(undefined, { timeZone: rawTz });
+          return rawTz;
+        } catch {
+          return "UTC";
+        }
+      })();
       const requestedTenantId = req.query.tenantId ? Number(req.query.tenantId) : undefined;
 
       // Managers are restricted to tenants they have access to
@@ -314,60 +327,65 @@ export async function registerRoutes(
         tenantFilterId = requestedTenantId;
       }
 
+      // Helper for DST-safe, inclusive calendar-day half-open bounds [start 00:00 in reportTz, (end + 1 day) 00:00 in reportTz)
+      const pushDateRange = (col: string, params: string[], conds: string[], s?: string, e?: string, defaultSixMonths = false) => {
+        if (s) {
+          const pDate = params.push(s);
+          const pTz = params.push(reportTz);
+          conds.push(`${col} >= (($${pDate}::date)::timestamp AT TIME ZONE $${pTz})`);
+        } else if (defaultSixMonths) {
+          conds.push(`${col} >= NOW() - INTERVAL '6 months'`);
+        }
+        if (e) {
+          const pDate = params.push(e);
+          const pTz = params.push(reportTz);
+          conds.push(`${col} < ((($${pDate}::date + 1))::timestamp AT TIME ZONE $${pTz})`);
+        }
+      };
+
       // Build date filter clauses
       const dateParams: string[] = [String(req.workspace!.id)];
       const dateConditions: string[] = ["workspace_id = $1", "status NOT IN ('pending','in_progress')"];
-      if (startDate) { dateConditions.push(`created_at >= $${dateParams.push(startDate)}`); }
-      if (endDate)   { dateConditions.push(`created_at <= ($${dateParams.push(endDate)}::date + INTERVAL '1 day')`); }
+      pushDateRange("created_at", dateParams, dateConditions, startDate, endDate);
       if (tenantFilterId !== undefined) { dateConditions.push(`tenant_id = $${dateParams.push(String(tenantFilterId))}`); }
       const dateWhere = dateConditions.join(" AND ");
 
       // For tenant join, build separate param sets
       const tenantParams: string[] = [String(req.workspace!.id)];
       const tenantDateConds: string[] = ["ph.status NOT IN ('pending','in_progress')"];
-      if (startDate) { tenantDateConds.push(`ph.created_at >= $${tenantParams.push(startDate)}`); }
-      if (endDate)   { tenantDateConds.push(`ph.created_at <= ($${tenantParams.push(endDate)}::date + INTERVAL '1 day')`); }
+      pushDateRange("ph.created_at", tenantParams, tenantDateConds, startDate, endDate);
       const tenantDateWhere = tenantDateConds.join(" AND ");
       // Quote date conditions for the tenant JOIN (appended to same tenantParams)
       const quoteTenantDateConds: string[] = [];
-      if (startDate) { quoteTenantDateConds.push(`q.created_at >= $${tenantParams.push(startDate)}`); }
-      if (endDate)   { quoteTenantDateConds.push(`q.created_at <= ($${tenantParams.push(endDate)}::date + INTERVAL '1 day')`); }
+      pushDateRange("q.created_at", tenantParams, quoteTenantDateConds, startDate, endDate);
       const quoteTenantDateWhere = quoteTenantDateConds.length ? `AND ${quoteTenantDateConds.join(" AND ")}` : "";
       const tenantRowFilter = tenantFilterId !== undefined ? `WHERE t.workspace_id = $1 AND t.id = $${tenantParams.push(String(tenantFilterId))}` : "WHERE t.workspace_id = $1";
 
       // Monthly chart: use the date range if provided, else last 6 months
       const monthlyParams: string[] = [String(req.workspace!.id)];
-      const monthlyStart = startDate || null;
-      const monthlyEnd   = endDate   || null;
       const monthlyConds: string[] = ["workspace_id = $1", "status NOT IN ('pending','in_progress')"];
-      if (monthlyStart) { monthlyConds.push(`created_at >= $${monthlyParams.push(monthlyStart)}`); }
-      else               { monthlyConds.push(`created_at >= NOW() - INTERVAL '6 months'`); }
-      if (monthlyEnd)   { monthlyConds.push(`created_at <= ($${monthlyParams.push(monthlyEnd)}::date + INTERVAL '1 day')`); }
+      pushDateRange("created_at", monthlyParams, monthlyConds, startDate, endDate, true);
       if (tenantFilterId !== undefined) { monthlyConds.push(`tenant_id = $${monthlyParams.push(String(tenantFilterId))}`); }
       const monthlyWhere = monthlyConds.join(" AND ");
 
       // Monthly quotes (separate params)
       const monthlyQuoteParams: string[] = [String(req.workspace!.id)];
       const monthlyQuoteConds: string[] = ["workspace_id = $1"];
-      if (monthlyStart) { monthlyQuoteConds.push(`created_at >= $${monthlyQuoteParams.push(monthlyStart)}`); }
-      else               { monthlyQuoteConds.push(`created_at >= NOW() - INTERVAL '6 months'`); }
-      if (monthlyEnd)   { monthlyQuoteConds.push(`created_at <= ($${monthlyQuoteParams.push(monthlyEnd)}::date + INTERVAL '1 day')`); }
+      pushDateRange("created_at", monthlyQuoteParams, monthlyQuoteConds, startDate, endDate, true);
       if (tenantFilterId !== undefined) { monthlyQuoteConds.push(`tenant_id = $${monthlyQuoteParams.push(String(tenantFilterId))}`); }
       const monthlyQuoteWhere = monthlyQuoteConds.join(" AND ");
 
       // Overall quote count params
       const quoteParams: string[] = [String(req.workspace!.id)];
       const quoteConds: string[] = ["workspace_id = $1"];
-      if (startDate) { quoteConds.push(`created_at >= $${quoteParams.push(startDate)}`); }
-      if (endDate)   { quoteConds.push(`created_at <= ($${quoteParams.push(endDate)}::date + INTERVAL '1 day')`); }
+      pushDateRange("created_at", quoteParams, quoteConds, startDate, endDate);
       if (tenantFilterId !== undefined) { quoteConds.push(`tenant_id = $${quoteParams.push(String(tenantFilterId))}`); }
       const quoteWhere = quoteConds.length ? quoteConds.join(" AND ") : "TRUE";
 
       // Build login date conditions (login_events uses created_at), scoped to tenant's users when filtering
       const loginParams: string[] = [String(req.workspace!.id)];
       const loginConds: string[] = ["le.user_id IN (SELECT user_id FROM workspace_memberships WHERE workspace_id = $1)"];
-      if (startDate) { loginConds.push(`le.created_at >= $${loginParams.push(startDate)}`); }
-      if (endDate)   { loginConds.push(`le.created_at <= ($${loginParams.push(endDate)}::date + INTERVAL '1 day')`); }
+      pushDateRange("le.created_at", loginParams, loginConds, startDate, endDate);
       if (tenantFilterId !== undefined) {
         loginConds.push(`le.user_id IN (SELECT user_id FROM user_tenant_access WHERE tenant_id = $${loginParams.push(String(tenantFilterId))})`);
       }
@@ -805,19 +823,82 @@ export async function registerRoutes(
     }
   });
 
-  // ── Quotes Routes ──────────────────────────────────────────────────────────
+  // ── Quotes Routes (SEC-01 Approved Saved Quotes Authorization Model) ─────────
+  // Everyone / User: own quotes only (independent of tenant assignment or push permission).
+  // Manager: own quotes + other users' quotes associated with their assigned tenants;
+  //          may duplicate & recalculate authorized quotes, but NEVER delete another user's quote.
+  // Admin: all quotes in current workspace only.
+  const canViewQuote = async (req: Request, quote: { userId: number | null; tenantId: number | null }): Promise<boolean> => {
+    if (!req.user) return false;
+    if (req.user.role === "admin") return true;
+    if (quote.userId === req.user.id) return true;
+    if (req.user.role === "manager" && quote.tenantId != null) {
+      return await canAccessTenant(req, quote.tenantId);
+    }
+    return false;
+  };
 
   app.get(api.quotes.list.path, requireAuth, async (req, res) => {
     const quotes = await storage.getQuotes(req.workspace!.id);
     if (req.user!.role === "admin") {
       return res.json(quotes);
     }
+    if (req.user!.role === "manager") {
+      const assignedIds = new Set(await storage.getUserTenantIds(req.user!.id));
+      return res.json(
+        quotes.filter((q) => q.userId === req.user!.id || (q.tenantId != null && assignedIds.has(q.tenantId))),
+      );
+    }
     res.json(quotes.filter((q) => q.userId === req.user!.id));
+  });
+
+  app.get("/api/quotes/:id", requireAuth, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ message: "Invalid quote ID" });
+    const workspaceQuotes = await storage.getQuotes(req.workspace!.id);
+    const target = workspaceQuotes.find((q) => q.id === id);
+    if (!target) return res.status(404).json({ message: "Quote not found" });
+    if (!(await canViewQuote(req, target))) {
+      return res.status(403).json({ message: "You don't have permission to view this saved quote." });
+    }
+    res.json(target);
   });
 
   app.post(api.quotes.create.path, requireAuth, async (req, res) => {
     try {
       const input = api.quotes.create.input.parse(req.body);
+      // SEC-02: Enforce company minimum gross margin server-side for non-manager / non-admin forward GM quotes
+      const canOverrideMinGm = req.user!.role === "admin" || req.user!.role === "manager";
+      if (!canOverrideMinGm) {
+        const wsSettings = await storage.getSettings(req.workspace!.id);
+        const minGm = parseFloat(wsSettings.grossMarginMinPercent || "0") || 0;
+        if (minGm > 0) {
+          let snapshotTargetGm: number | null = null;
+          let snapshotMode = input.calculationMode ?? null;
+          if (typeof input.calculationSnapshot === "string" && input.calculationSnapshot.trim().length > 0) {
+            try {
+              const parsed = JSON.parse(input.calculationSnapshot);
+              if (typeof parsed?.calculationMode === "string") snapshotMode = parsed.calculationMode;
+              const tGm = Number(parsed?.inputs?.targetGm ?? parsed?.inputs?.targetGmPercent);
+              if (Number.isFinite(tGm)) snapshotTargetGm = tGm;
+            } catch {}
+          }
+          const isGmMode = snapshotMode === "system_gm" || snapshotMode === "repair_gm";
+          const calcGm = parseFloat(String(input.calculatedGrossMargin ?? ""));
+          if (isGmMode && snapshotTargetGm !== null && snapshotTargetGm < minGm - 1e-6) {
+            return res.status(400).json({
+              message: `Target gross margin cannot be below your company's minimum of ${minGm}%.`,
+              field: "targetGm",
+            });
+          }
+          if (isGmMode && Number.isFinite(calcGm) && calcGm < minGm - 0.05) {
+            return res.status(400).json({
+              message: `Target gross margin cannot be below your company's minimum of ${minGm}%.`,
+              field: "calculatedGrossMargin",
+            });
+          }
+        }
+      }
       // If the frontend didn't send a tenantId (e.g. tenant selector wasn't visible),
       // auto-assign from the user's access when they have exactly one tenant.
       const workspaceTenantIds = await storage.getTenantIdsByWorkspace(req.workspace!.id);
@@ -878,11 +959,8 @@ export async function registerRoutes(
     if (!original) {
       return res.status(404).json({ message: "Quote not found in this workspace." });
     }
-    if (req.user!.role !== "admin" && original.userId !== req.user!.id) {
-      return res.status(403).json({ message: "You can only duplicate your own saved quotes." });
-    }
-    if (original.tenantId != null && !(await canAccessTenant(req, original.tenantId))) {
-      return res.status(403).json({ message: "You don't have access to this quote's tenant." });
+    if (!(await canViewQuote(req, original))) {
+      return res.status(403).json({ message: "You don't have permission to duplicate this saved quote." });
     }
     const copyTitle = original.title.endsWith(" (Copy)") ? original.title : `${original.title} (Copy)`;
     const duplicated = await storage.createQuote(
@@ -926,11 +1004,8 @@ export async function registerRoutes(
     if (!original) {
       return res.status(404).json({ message: "Quote not found in this workspace." });
     }
-    if (req.user!.role !== "admin" && original.userId !== req.user!.id) {
-      return res.status(403).json({ message: "You can only recalculate your own saved quotes." });
-    }
-    if (original.tenantId != null && !(await canAccessTenant(req, original.tenantId))) {
-      return res.status(403).json({ message: "You don't have access to this quote's tenant." });
+    if (!(await canViewQuote(req, original))) {
+      return res.status(403).json({ message: "You don't have permission to recalculate this saved quote." });
     }
     const currentSettings = await storage.getSettings(req.workspace!.id);
     const effectiveSalesTaxPercent = await resolveTenantEffectiveTaxPercent(
@@ -972,11 +1047,8 @@ export async function registerRoutes(
     if (!original) {
       return res.status(404).json({ message: "Quote not found in this workspace." });
     }
-    if (req.user!.role !== "admin" && original.userId !== req.user!.id) {
-      return res.status(403).json({ message: "You can only recalculate your own saved quotes." });
-    }
-    if (original.tenantId != null && !(await canAccessTenant(req, original.tenantId))) {
-      return res.status(403).json({ message: "You don't have access to this quote's tenant." });
+    if (!(await canViewQuote(req, original))) {
+      return res.status(403).json({ message: "You don't have permission to recalculate this saved quote." });
     }
     const currentSettings = await storage.getSettings(req.workspace!.id);
     const effectiveSalesTaxPercent = await resolveTenantEffectiveTaxPercent(
@@ -2175,6 +2247,13 @@ export async function registerRoutes(
     const shouldRoundUp = Boolean(roundUp);
 
     const wsSettings = await storage.getSettings(req.workspace!.id);
+    // SEC-02: Enforce company minimum GM server-side for non-manager / non-admin users in GM mode
+    if (calculationMode === "gm" && req.user!.role !== "admin" && req.user!.role !== "manager") {
+      const minGm = parseFloat(wsSettings.grossMarginMinPercent || "0") || 0;
+      if (minGm > 0 && (targetGmPercent === undefined || targetGmPercent < minGm - 1e-6)) {
+        return res.status(400).json({ message: `Target gross margin cannot be below your company's minimum of ${minGm}%.` });
+      }
+    }
     // Prepare push parameters (resolve tenant location tax rate when caller does not specify an override)
     const salesTaxPercent = clientSalesTaxPercent ?? (await resolveTenantEffectiveTaxPercent(req.workspace!.id, tenantId, wsSettings.salesTaxPercent));
     const laborMode = clientLaborMode || 'percent';
@@ -2356,6 +2435,13 @@ export async function registerRoutes(
     }
 
     const wsSettings = await storage.getSettings(req.workspace!.id);
+    // SEC-02: Enforce company minimum GM server-side for non-manager / non-admin users in GM mode
+    if (calculationMode === "gm" && req.user!.role !== "admin" && req.user!.role !== "manager") {
+      const minGm = parseFloat(wsSettings.grossMarginMinPercent || "0") || 0;
+      if (minGm > 0 && (targetGmPercent === undefined || targetGmPercent < minGm - 1e-6)) {
+        return res.status(400).json({ message: `Target gross margin cannot be below your company's minimum of ${minGm}%.` });
+      }
+    }
     const financingRecoveryPolicy = wsSettings.financingRecoveryPolicy ?? "legacy";
     const financingReportingPolicy = wsSettings.financingReportingPolicy ?? "legacy";
 

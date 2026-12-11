@@ -14,7 +14,8 @@
  * retries, and regression tests.
  */
 
-export const PRICING_FORMULA_VERSION = "2026-12-phase2-v1" as const;
+export const PRICING_FORMULA_VERSION = "2026-12-phase3-v1" as const;
+export const LEGACY_PHASE2_FORMULA_VERSION = "2026-12-phase2-v1" as const;
 export const LEGACY_PHASE1_FORMULA_VERSION = "2026-12-phase1-v1" as const;
 
 export type SystemCalculationMode = "me" | "gm";
@@ -85,6 +86,8 @@ export interface SystemPricingInput extends FinancialPolicyConfig {
   laborMode: "hours" | "percent" | string;
   laborHours: number;
   laborHourlyRate: number;
+  /** Actual technician hourly wage (unburdened). When provided in hourly mode, payroll COGS uses highestTechRate * (1 + laborBurdenPercent) instead of burdening the customer billing rate. */
+  highestTechRate?: number;
   numTechs?: number;
   laborPercent: number;
   laborBurdenPercent: number;
@@ -153,6 +156,8 @@ export interface RepairPricingResult {
   directLaborCost: number;
   laborBurden: number;
   burdenedLaborCost: number;
+  /** Customer-facing hourly labor charge in Repair Markup mode (hours * numTechs * customer billing rate, without applying payroll burden a second time). */
+  customerLaborCharge: number;
   subtotal3: number;
   directCommission: number;
   commissionBurden: number;
@@ -422,7 +427,11 @@ export function calculateSystemPrice(input: SystemPricingInput): SystemPricingRe
     const passThroughAddon = effectiveAdditionalCostPolicy === "margin_inclusive" ? 0 : otherCogs;
 
     if (input.laborMode === "hours") {
-      directLabor = (input.laborHours || 0) * numTechs * (input.laborHourlyRate || 0);
+      const effectiveWageRate =
+        input.formulaVersion === PRICING_FORMULA_VERSION && typeof input.highestTechRate === "number" && input.highestTechRate > 0
+          ? input.highestTechRate
+          : input.laborHourlyRate || 0;
+      directLabor = (input.laborHours || 0) * numTechs * effectiveWageRate;
       laborCost = directLabor * (1 + laborBurdenRate);
       denominator = 1 - g - c - fInDenom;
       price = denominator > 0 ? (directFixedCosts + laborCost - rebates * (1 - g)) / denominator : 0;
@@ -444,7 +453,11 @@ export function calculateSystemPrice(input: SystemPricingInput): SystemPricingRe
       input.discountMode === "percent" ? (priceBeforeDiscount * discountInput) / 100 : discountInput;
     price = Math.max(0, priceBeforeDiscount - discountVal);
     if (input.laborMode === "hours") {
-      directLabor = (input.laborHours || 0) * numTechs * (input.laborHourlyRate || 0);
+      const effectiveWageRate =
+        input.formulaVersion === PRICING_FORMULA_VERSION && typeof input.highestTechRate === "number" && input.highestTechRate > 0
+          ? input.highestTechRate
+          : input.laborHourlyRate || 0;
+      directLabor = (input.laborHours || 0) * numTechs * effectiveWageRate;
       laborCost = directLabor * (1 + laborBurdenRate);
     } else {
       directLabor = price * laborPercentRate;
@@ -534,6 +547,7 @@ export function calculateRepairPrice(input: RepairPricingInput): RepairPricingRe
   let directLaborCost = 0;
   let laborBurden = 0;
   let burdenedLaborCost = 0;
+  let customerLaborCharge = 0;
   let subtotal3 = subtotal1;
   let directCommission = 0;
   let commissionBurden = 0;
@@ -545,20 +559,34 @@ export function calculateRepairPrice(input: RepairPricingInput): RepairPricingRe
   let techLaborBurdened = 0;
   let impliedMarkupPercent: number | null = null;
 
+  const isPhase3 = input.formulaVersion === PRICING_FORMULA_VERSION;
+  const ahPayrollMult = afterHours ? 1.5 : 1;
+
   if (input.calculationMode === "gm") {
     const g = (input.targetGmPercent ?? 0) / 100;
     denominator = 1 - g - c - fInDenom;
-    const ahMult = afterHours ? 1.5 : 1;
 
     if (isHourly) {
-      techLaborBurdened = hours * numTechs * effectiveTechRate * ahMult * (1 + burdenRate);
-      directLaborCost = hours * numTechs * (input.laborHourlyRate || 0) * ahMult;
+      // FIN-02: Detailed labor breakdown in Repair GM must reflect actual technician compensation, never the customer billing rate.
+      directLaborCost = hours * numTechs * (isPhase3 ? effectiveTechRate : (input.laborHourlyRate || 0)) * ahPayrollMult;
       laborBurden = directLaborCost * burdenRate;
       burdenedLaborCost = directLaborCost + laborBurden;
-      price = denominator > 0 ? (subtotal1 + techLaborBurdened) / denominator : 0;
+      techLaborBurdened = hours * numTechs * effectiveTechRate * ahPayrollMult * (1 + burdenRate);
+      customerLaborCharge = hours * numTechs * (input.laborHourlyRate || 0);
+      if (isPhase3) {
+        // FIN-01: Apply configured After Hours selling-price multiplier once to the normal-hours base price;
+        // overtime tech payroll (1.5x) is accounted for separately in techLaborBurdened COGS.
+        const normalTechLabor = hours * numTechs * effectiveTechRate * (1 + burdenRate);
+        const basePrice = denominator > 0 ? (subtotal1 + normalTechLabor) / denominator : 0;
+        price = afterHours ? basePrice * afterHoursPricingMultiplier : basePrice;
+      } else {
+        price = denominator > 0 ? (subtotal1 + techLaborBurdened) / denominator : 0;
+      }
       impliedMarkupPercent = null;
     } else {
-      price = denominator > 0 ? subtotal1 / denominator : 0;
+      // FIN-01: Production Pay After Hours applies the configured After Hours selling-price multiplier.
+      const basePrice = denominator > 0 ? subtotal1 / denominator : 0;
+      price = afterHours && isPhase3 ? basePrice * afterHoursPricingMultiplier : basePrice;
       impliedMarkupPercent = null;
     }
 
@@ -575,14 +603,26 @@ export function calculateRepairPrice(input: RepairPricingInput): RepairPricingRe
     impliedMarkupPercent = input.materialMarkupPercent ?? 0;
 
     if (isHourly) {
-      const effectiveHourly = afterHours ? (input.laborHourlyRate || 0) * 1.5 : (input.laborHourlyRate || 0);
-      directLaborCost = hours * numTechs * effectiveHourly;
-      laborBurden = directLaborCost * burdenRate;
-      burdenedLaborCost = directLaborCost + laborBurden;
       const markupTechRate =
         typeof input.highestTechRate === "number" && input.highestTechRate > 0 ? input.highestTechRate : 0;
-      techLaborBurdened = hours * numTechs * markupTechRate * (1 + burdenRate);
-      subtotal3 = subtotal2 + burdenedLaborCost;
+      // FIN-03: Always reflect After Hours overtime technician compensation (1.5x) in actual burdened payroll COGS.
+      techLaborBurdened = hours * numTechs * markupTechRate * (isPhase3 ? ahPayrollMult : 1) * (1 + burdenRate);
+      if (isPhase3) {
+        // FIN-04 / FIN-05: Customer labor billing rate already includes burden, overhead, and profit — do NOT
+        // apply payroll burden a second time or double-multiply by 1.5 before basePrice * afterHoursPricingMultiplier.
+        customerLaborCharge = hours * numTechs * (input.laborHourlyRate || 0);
+        directLaborCost = hours * numTechs * markupTechRate * ahPayrollMult;
+        laborBurden = directLaborCost * burdenRate;
+        burdenedLaborCost = techLaborBurdened;
+        subtotal3 = subtotal2 + customerLaborCharge;
+      } else {
+        const effectiveHourly = afterHours ? (input.laborHourlyRate || 0) * 1.5 : (input.laborHourlyRate || 0);
+        directLaborCost = hours * numTechs * effectiveHourly;
+        laborBurden = directLaborCost * burdenRate;
+        burdenedLaborCost = directLaborCost + laborBurden;
+        customerLaborCharge = burdenedLaborCost;
+        subtotal3 = subtotal2 + burdenedLaborCost;
+      }
     } else {
       subtotal3 = subtotal2;
     }
@@ -624,6 +664,7 @@ export function calculateRepairPrice(input: RepairPricingInput): RepairPricingRe
     directLaborCost,
     laborBurden,
     burdenedLaborCost,
+    customerLaborCharge,
     subtotal3,
     directCommission,
     commissionBurden,
@@ -651,6 +692,8 @@ export interface ReverseSystemInput extends FinancialPolicyConfig {
   laborMode: "hours" | "percent" | string;
   laborHours: number;
   laborHourlyRate: number;
+  /** Actual technician hourly wage (unburdened). When provided in hourly mode, payroll COGS uses highestTechRate * (1 + laborBurdenPercent) instead of burdening the customer billing rate. */
+  highestTechRate?: number;
   numTechs?: number;
   laborPercent: number;
   laborBurdenPercent: number;
@@ -705,9 +748,13 @@ export function calculateReverseSystemPrice(input: ReverseSystemInput): ReverseS
 
   const laborBurdenRate = (input.laborBurdenPercent || 0) / 100;
   const numTechs = Math.max(1, input.numTechs ?? 1);
+  const effectiveReverseHourlyWage =
+    typeof input.highestTechRate === "number" && input.highestTechRate > 0
+      ? input.highestTechRate
+      : input.laborHourlyRate || 0;
   const laborCost =
     input.laborMode === "hours"
-      ? (input.laborHours || 0) * numTechs * (input.laborHourlyRate || 0) * (1 + laborBurdenRate)
+      ? (input.laborHours || 0) * numTechs * effectiveReverseHourlyWage * (1 + laborBurdenRate)
       : customerPaidPrice * ((input.laborPercent || 0) / 100) * (1 + laborBurdenRate);
 
   const effectiveFinancing = resolveEffectiveFinancingPolicy(
@@ -913,7 +960,10 @@ export function calculateLaborBillingRate(input: LaborBillingRateInput): LaborBi
 export type ResolvedFormulaVersionResult =
   | {
       supported: true;
-      effectiveVersion: typeof LEGACY_PHASE1_FORMULA_VERSION | typeof PRICING_FORMULA_VERSION;
+      effectiveVersion:
+        | typeof LEGACY_PHASE1_FORMULA_VERSION
+        | typeof LEGACY_PHASE2_FORMULA_VERSION
+        | typeof PRICING_FORMULA_VERSION;
       additionalCostPolicy: AdditionalCostPolicy;
       financingRecoveryPolicy: FinancingRecoveryPolicy;
       financingReportingPolicy: FinancingReportingPolicy;
@@ -927,7 +977,8 @@ export type ResolvedFormulaVersionResult =
 /**
  * Resolves exact execution policies for a persisted push job based on its stored formulaVersion.
  * - Absent or Phase 1 ("2026-12-phase1-v1"): enforces Phase 1 legacy semantics (pass_through / legacy).
- * - Phase 2 ("2026-12-phase2-v1"): uses the job's persisted Phase 2 financial policies.
+ * - Phase 2 ("2026-12-phase2-v1"): uses the job's persisted Phase 2 financial policies & Phase 2 formulas.
+ * - Phase 3 ("2026-12-phase3-v1"): uses the job's persisted policies & Phase 3 After Hours / labor-basis formulas.
  * - Unknown/unsupported version: fails closed so jobs are never silently mispriced.
  */
 export function resolveJobFormulaVersionPolicies(params: {
@@ -944,6 +995,15 @@ export function resolveJobFormulaVersionPolicies(params: {
       additionalCostPolicy: "pass_through",
       financingRecoveryPolicy: "legacy",
       financingReportingPolicy: "legacy",
+    };
+  }
+  if (version === LEGACY_PHASE2_FORMULA_VERSION) {
+    return {
+      supported: true,
+      effectiveVersion: LEGACY_PHASE2_FORMULA_VERSION,
+      additionalCostPolicy: params.additionalCostPolicy ?? "pass_through",
+      financingRecoveryPolicy: params.financingRecoveryPolicy ?? "legacy",
+      financingReportingPolicy: params.financingReportingPolicy ?? "legacy",
     };
   }
   if (version === PRICING_FORMULA_VERSION) {

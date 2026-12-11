@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
 import { useSettings } from "@/hooks/use-settings";
 import { useAuth } from "@/contexts/AuthContext";
+import { useCalculatorState } from "@/contexts/CalculatorContext";
 import { useCreateQuote } from "@/hooks/use-quotes";
 import { InputMoney } from "@/components/InputMoney";
 import { ResultsCard } from "@/components/ResultsCard";
@@ -21,6 +22,7 @@ const formatPercent = (val: number) => `${val.toFixed(2)}%`;
 
 export default function AutoMECalculator() {
   const { isPriceGated, isReporting, isAdmin } = useAuth();
+  const { setSystemGmSnapshot } = useCalculatorState();
   const createQuote = useCreateQuote();
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
   const [isSaveOpen, setIsSaveOpen] = useState(false);
@@ -43,7 +45,7 @@ export default function AutoMECalculator() {
   const [targetGm, setTargetGm] = useState("");
   const [commissionPercent, setCommissionPercent] = useState("");
   const [financingFeePercent, setFinancingFeePercent] = useState("");
-  const [roundUp, setRoundUp] = useState(false);
+  const [roundUp, setRoundUp] = useState(true);
   const [hasInitialized, setHasInitialized] = useState(false);
 
   useEffect(() => {
@@ -74,7 +76,7 @@ export default function AutoMECalculator() {
     setTargetGm(parseFloat(settings?.grossMarginMinPercent || "52").toFixed(1));
     setCommissionPercent(parseFloat(settings?.commissionPercent || "10").toFixed(2));
     setFinancingFeePercent(parseFloat(settings?.financingFeePercent || "4").toFixed(2));
-    setRoundUp(false);
+    setRoundUp(true);
   };
 
   const matVal = parseFloat(materials) || 0;
@@ -86,7 +88,22 @@ export default function AutoMECalculator() {
   const permitVal = parseFloat(permit) || 0;
   const oemRebateVal = parseFloat(oemRebate) || 0;
   const utilityRebateVal = parseFloat(utilityRebate) || 0;
-  const targetGmVal = parseFloat(targetGm) || 0;
+  const parsedTargetGm = targetGm.trim() === "" ? NaN : parseFloat(targetGm);
+  const companyMinGm = parseFloat(settings?.grossMarginMinPercent || "52") || 52;
+  const isTargetGmInvalid =
+    !Number.isFinite(parsedTargetGm) ||
+    parsedTargetGm <= 0 ||
+    parsedTargetGm >= 100 ||
+    (!isReporting && parsedTargetGm < companyMinGm);
+  const targetGmError =
+    targetGm.trim() === ""
+      ? "Enter a target gross margin percentage."
+      : !Number.isFinite(parsedTargetGm) || parsedTargetGm <= 0 || parsedTargetGm >= 100
+      ? "Target gross margin must be between 1% and 99%."
+      : !isReporting && parsedTargetGm < companyMinGm
+      ? `Target gross margin cannot be below your company's minimum of ${companyMinGm}%.`
+      : null;
+  const targetGmVal = isTargetGmInvalid ? 0 : parsedTargetGm;
 
   const [results, setResults] = useState({
     price: 0,
@@ -114,10 +131,34 @@ export default function AutoMECalculator() {
 
   useEffect(() => {
     if (!settings) return;
+    if (isTargetGmInvalid) {
+      setResults({
+        price: 0,
+        estimatedLabor: 0,
+        directLaborCost: 0,
+        laborRate: 0,
+        computedMePercent: 0,
+        breakdown: {
+          materials: matVal,
+          equipment: equipVal,
+          tax: 0,
+          commission: 0,
+          financing: 0,
+          laborCost: 0,
+          subcontractor: subVal,
+          crane: craneVal,
+          permit: permitVal,
+        },
+        metrics: { grossMarginPercent: 0, grossMarginAmount: 0, mePercent: 0 },
+      });
+      return;
+    }
 
     const otherCogs = subVal + craneVal + permitVal;
     const rebates = oemRebateVal + utilityRebateVal;
+    const highestTechVal = parseFloat(settings.highestTechRate || "0") || 0;
     const res = calculateSystemPrice({
+      formulaVersion: PRICING_FORMULA_VERSION,
       calculationMode: "gm",
       materialsCost: matVal,
       equipmentCost: equipVal,
@@ -126,6 +167,7 @@ export default function AutoMECalculator() {
       laborMode,
       laborHours: hoursVal,
       laborHourlyRate: parseFloat(settings.laborHourlyRate) || 0,
+      highestTechRate: highestTechVal > 0 ? highestTechVal : undefined,
       numTechs: numTechsVal,
       laborPercent: parseFloat(laborPercent) || 0,
       laborBurdenPercent: parseFloat(settings.laborBurdenPercent) || 0,
@@ -169,10 +211,44 @@ export default function AutoMECalculator() {
         mePercent: res.mePercent,
       },
     });
+
+    if (displayPrice > 0 || matVal > 0 || equipVal > 0) {
+      setSystemGmSnapshot({
+        source: "system_gm",
+        sellingPrice: displayPrice > 0 ? displayPrice.toFixed(2) : "",
+        materials,
+        equipment,
+        salesTaxPercent,
+        laborMode,
+        laborHours,
+        numTechs,
+        laborPercent,
+        laborHourlyRate: settings.laborHourlyRate,
+        highestTechRate: settings.highestTechRate,
+        laborBurdenPercent: settings.laborBurdenPercent,
+        commissionPercent,
+        commissionBurdenPercent: settings.commissionBurdenPercent,
+        financingFeePercent,
+        targetGm,
+        discount: "",
+        discountMode: "dollar",
+        subcontractor,
+        crane,
+        permit,
+        roundUp,
+        oemRebate,
+        utilityRebate,
+        tenantId: selectedTenantId,
+        additionalCostPolicy: settings.additionalCostPolicy ?? "pass_through",
+        financingRecoveryPolicy: settings.financingRecoveryPolicy ?? "legacy",
+        financingReportingPolicy: settings.financingReportingPolicy ?? "legacy",
+        updatedAt: Date.now(),
+      });
+    }
   }, [
     matVal, equipVal, salesTaxPercent, laborMode, hoursVal, numTechsVal,
     laborPercent, subVal, craneVal, permitVal, oemRebateVal, utilityRebateVal,
-    targetGmVal, settings, roundUp, commissionPercent, financingFeePercent,
+    targetGmVal, isTargetGmInvalid, settings, roundUp, commissionPercent, financingFeePercent,
   ]);
 
   if (settingsLoading || !settings) return null;
@@ -346,7 +422,7 @@ export default function AutoMECalculator() {
           <p className="text-xs font-bold text-primary uppercase tracking-wider">Target GM</p>
           <p className="text-sm text-muted-foreground">From your Settings — all prices are solved to hit this margin exactly.</p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-col items-end gap-1 shrink-0">
           <div className="relative group">
             <div className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none text-xs font-mono">%</div>
             <Input
@@ -355,20 +431,19 @@ export default function AutoMECalculator() {
               min={isReporting ? "1" : (settings?.grossMarginMinPercent ?? "1")}
               max="99"
               value={targetGm}
-              onChange={(e) => {
-                const val = e.target.value;
-                const minGm = isReporting ? 1 : (parseFloat(settings?.grossMarginMinPercent ?? "1") || 1);
-                const num = parseFloat(val);
-                if (!isNaN(num) && num < minGm) {
-                  setTargetGm(minGm.toFixed(1));
-                } else {
-                  setTargetGm(val);
-                }
-              }}
+              onChange={(e) => setTargetGm(e.target.value)}
               data-testid="input-target-gm"
-              className="pl-8 h-10 w-28 text-sm font-bold text-primary border-primary/30 bg-background"
+              aria-invalid={isTargetGmInvalid}
+              className={`pl-8 h-10 w-28 text-sm font-bold bg-background ${
+                isTargetGmInvalid ? "border-destructive text-destructive" : "text-primary border-primary/30"
+              }`}
             />
           </div>
+          {targetGmError && (
+            <p className="text-xs font-medium text-destructive text-right max-w-xs" data-testid="error-target-gm">
+              {targetGmError}
+            </p>
+          )}
         </div>
       </div>
 
@@ -445,7 +520,7 @@ export default function AutoMECalculator() {
                 <InputMoney
                   label="Labor Hours"
                   type="number"
-                  placeholder="10"
+                  placeholder="0"
                   value={laborHours}
                   onChange={(e) => setLaborHours(e.target.value)}
                   data-testid="input-labor-hours"
@@ -453,13 +528,15 @@ export default function AutoMECalculator() {
                 <InputMoney
                   label="# of Technicians"
                   type="number"
-                  placeholder="1"
+                  placeholder="0"
                   value={numTechs}
                   onChange={(e) => setNumTechs(e.target.value)}
                   data-testid="input-num-techs"
                 />
                 <p className="text-xs text-muted-foreground">
-                  ${parseFloat(settings.laborHourlyRate).toFixed(2)}/hr per technician
+                  {parseFloat(settings.highestTechRate || "0") > 0
+                    ? `Tech pay: $${parseFloat(settings.highestTechRate).toFixed(2)}/hr (+${parseFloat(settings.laborBurdenPercent).toFixed(0)}% burden)`
+                    : `Billing rate: $${parseFloat(settings.laborHourlyRate).toFixed(2)}/hr per technician`}
                 </p>
               </div>
             ) : (
@@ -513,7 +590,7 @@ export default function AutoMECalculator() {
                 </div>
               </div>
               <div className="space-y-1">
-                <Label className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">Financing Fee %</Label>
+                <Label className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">Financing/CC Fee %</Label>
                 <div className="relative group">
                   <div className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none"><span className="text-xs font-mono">%</span></div>
                   <Input type="number" step="0.01" min="0" value={financingFeePercent} onChange={(e) => setFinancingFeePercent(e.target.value)} data-testid="input-financing-fee-percent" className="pl-8 h-9 text-sm font-medium bg-background border-border shadow-sm" />
