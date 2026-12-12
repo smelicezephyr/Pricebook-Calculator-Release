@@ -3,7 +3,7 @@ import { Link } from "wouter";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft, Building2, Users, PlugZap, ListChecks, ScrollText, SlidersHorizontal, LayoutGrid,
-  Search, AlertTriangle, RefreshCw, ChevronLeft, ChevronRight, LifeBuoy, X, ShieldCheck, Eye,
+  Search, AlertTriangle, RefreshCw, ChevronLeft, ChevronRight, LifeBuoy, X, ShieldCheck, Eye, Handshake,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -20,6 +20,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { paGet, paSend, qs, errorText, fmtDate, PlatformApiError, type ListEnvelope } from "@/lib/platformAdmin";
 import clsx from "clsx";
 import BillingAdminPanel from "@/components/billing/BillingAdminPanel";
+import SalesPartnershipsPanel from "@/components/platform/SalesPartnershipsPanel";
 import { customerBillingRequest } from "@/lib/billing";
 
 /* ---------- types ---------- */
@@ -70,6 +71,7 @@ const SECTIONS = [
   { id: "audit", label: "Audit Logs", icon: ScrollText },
   { id: "settings", label: "Platform Settings", icon: SlidersHorizontal },
   { id: "billing", label: "Billing", icon: ShieldCheck },
+  { id: "sales", label: "Sales & Partnerships", icon: Handshake },
 ] as const;
 type SectionId = (typeof SECTIONS)[number]["id"];
 
@@ -910,6 +912,7 @@ export default function PlatformAdmin() {
         {section === "audit" && <AuditSection />}
         {section === "settings" && <SettingsSection confirm={setSpec} />}
         {section === "billing" && <BillingAdminPanel />}
+        {section === "sales" && <SalesPartnershipsPanel />}
       </main>
 
       <WorkspaceSheet id={wsId} onClose={() => setWsId(null)} confirm={setSpec} support={session} />

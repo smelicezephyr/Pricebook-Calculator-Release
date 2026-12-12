@@ -15,7 +15,20 @@ export interface ManagedItemUsageSummary {
   activeCount: number;
   reservedCount: number;
   ambiguousCount: number;
+  inactiveReleasedCount: number;
+  deletedReleasedCount: number;
   totalCounted: number;
+  limit: number | null;
+  overLimit: boolean;
+}
+
+export interface AuthoritativeCatalogReconciliationResult {
+  reconciled: boolean;
+  skippedReason?: string;
+  releasedInactiveCount: number;
+  releasedDeletedCount: number;
+  verifiedActiveCount: number;
+  currentCounted: number;
   limit: number | null;
   overLimit: boolean;
 }
@@ -187,7 +200,9 @@ export async function getManagedItemUsage(
     `SELECT
        COUNT(*) FILTER (WHERE status = 'active')::int AS active_cnt,
        COUNT(*) FILTER (WHERE status = 'reserved')::int AS reserved_cnt,
-       COUNT(*) FILTER (WHERE status = 'ambiguous')::int AS ambiguous_cnt
+       COUNT(*) FILTER (WHERE status = 'ambiguous')::int AS ambiguous_cnt,
+       COUNT(*) FILTER (WHERE status = 'inactive')::int AS inactive_cnt,
+       COUNT(*) FILTER (WHERE status = 'deleted')::int AS deleted_cnt
      FROM managed_pricebook_items
      WHERE workspace_id = $1`,
     [workspaceId],
@@ -195,14 +210,137 @@ export async function getManagedItemUsage(
   const activeCount = Number(row?.active_cnt ?? 0);
   const reservedCount = Number(row?.reserved_cnt ?? 0);
   const ambiguousCount = Number(row?.ambiguous_cnt ?? 0);
+  const inactiveReleasedCount = Number(row?.inactive_cnt ?? 0);
+  const deletedReleasedCount = Number(row?.deleted_cnt ?? 0);
   const totalCounted = activeCount + reservedCount + ambiguousCount;
   return {
     workspaceId,
     activeCount,
     reservedCount,
     ambiguousCount,
+    inactiveReleasedCount,
+    deletedReleasedCount,
     totalCounted,
     limit,
     overLimit: limit !== null && totalCounted > limit,
   };
+}
+
+/**
+ * Authoritatively reconciles managed pricebook item lifecycle against a COMPLETE ServiceTitan
+ * catalog snapshot for a single (workspaceId, tenantId).
+ *
+ * Safety rules (Phase 6 Section 10 / P5-003):
+ * - NEVER releases capacity if paginationComplete is false (API errors, partial pages, permission errors).
+ * - Automatically transitions authoritatively verified inactive services to status='inactive'
+ *   and authoritatively verified deleted services to status='deleted', freeing active capacity
+ *   while preserving every historical row, quote, and audit record.
+ * - Never touches 'reserved' or 'ambiguous' rows (those await explicit operation completion/reconciliation).
+ * - If a previously inactive/deleted service is later reactivated, subsequent management operations
+ *   must reacquire capacity via reserveManagedItemCapacity().
+ */
+export async function reconcileAuthoritativeServiceCatalog(params: {
+  workspaceId: number;
+  tenantId: number;
+  paginationComplete: boolean;
+  authoritativeActiveServiceIds: string[];
+  authoritativeInactiveServiceIds?: string[];
+  authoritativeDeletedServiceIds?: string[];
+  limit: number | null;
+}): Promise<AuthoritativeCatalogReconciliationResult> {
+  if (!params.paginationComplete) {
+    const usage = await getManagedItemUsage(params.workspaceId, params.limit);
+    return {
+      reconciled: false,
+      skippedReason: "Incomplete catalog synchronization; no managed-item capacity was released.",
+      releasedInactiveCount: 0,
+      releasedDeletedCount: 0,
+      verifiedActiveCount: usage.activeCount,
+      currentCounted: usage.totalCounted,
+      limit: params.limit,
+      overLimit: usage.overLimit,
+    };
+  }
+
+  const activeSet = new Set(params.authoritativeActiveServiceIds.map(String));
+  const inactiveSet = new Set((params.authoritativeInactiveServiceIds ?? []).map(String));
+  const explicitDeletedSet = new Set((params.authoritativeDeletedServiceIds ?? []).map(String));
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+      `managed-items:ws:${params.workspaceId}`,
+    ]);
+
+    const { rows: trackedActive } = await client.query(
+      `SELECT id, external_service_id
+       FROM managed_pricebook_items
+       WHERE workspace_id = $1 AND tenant_id = $2 AND status = 'active'`,
+      [params.workspaceId, params.tenantId],
+    );
+
+    const toMarkInactive: number[] = [];
+    const toMarkDeleted: number[] = [];
+    const verifiedActive: number[] = [];
+
+    for (const row of trackedActive) {
+      const extId = String(row.external_service_id);
+      if (activeSet.has(extId)) {
+        verifiedActive.push(row.id);
+      } else if (inactiveSet.has(extId)) {
+        toMarkInactive.push(row.id);
+      } else if (explicitDeletedSet.has(extId) || !activeSet.has(extId)) {
+        // Complete authoritative catalog snapshot did not contain this active service -> deleted
+        toMarkDeleted.push(row.id);
+      }
+    }
+
+    if (verifiedActive.length > 0) {
+      await client.query(
+        `UPDATE managed_pricebook_items SET last_verified_at = now() WHERE id = ANY($1::int[])`,
+        [verifiedActive],
+      );
+    }
+    if (toMarkInactive.length > 0) {
+      await client.query(
+        `UPDATE managed_pricebook_items
+         SET status = 'inactive', deactivated_at = now(), deactivation_reason = 'inactive_in_servicetitan', last_verified_at = now()
+         WHERE id = ANY($1::int[])`,
+        [toMarkInactive],
+      );
+    }
+    if (toMarkDeleted.length > 0) {
+      await client.query(
+        `UPDATE managed_pricebook_items
+         SET status = 'deleted', deactivated_at = now(), deactivation_reason = 'deleted_in_servicetitan', last_verified_at = now()
+         WHERE id = ANY($1::int[])`,
+        [toMarkDeleted],
+      );
+    }
+
+    const { rows: [cntRow] } = await client.query(
+      `SELECT COUNT(*)::int AS cnt
+       FROM managed_pricebook_items
+       WHERE workspace_id = $1 AND status IN ('reserved', 'active', 'ambiguous')`,
+      [params.workspaceId],
+    );
+    await client.query("COMMIT");
+
+    const currentCounted = Number(cntRow?.cnt ?? 0);
+    return {
+      reconciled: true,
+      releasedInactiveCount: toMarkInactive.length,
+      releasedDeletedCount: toMarkDeleted.length,
+      verifiedActiveCount: verifiedActive.length,
+      currentCounted,
+      limit: params.limit,
+      overLimit: params.limit !== null && currentCounted > params.limit,
+    };
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }

@@ -349,8 +349,61 @@ export const COMMERCIAL_PLAN_CATALOG: Record<ActivePlanId, CommercialTierSpec> =
   },
 };
 
+export interface ComputedPlanPricing {
+  monthlyTotalCents: number | null;
+  annualTotalCents: number | null;
+  annualSavingsCents: number | null;
+  annualMonthlyEquivalentCents: number | null;
+  includedTenants: number;
+  additionalTenants: number;
+  totalTenants: number;
+}
+
+/**
+ * Authoritative integer-cent subscription pricing calculator shared by the public /pricing page
+ * and server-side pricing validation. Never uses independent hardcoded totals.
+ *
+ * Formulas (in integer cents):
+ * - monthlyTotalCents = baseMonthly + additionalTenants * extraTenantMonthly
+ * - annualTotalCents = baseAnnual + additionalTenants * extraTenantAnnual
+ * - annualSavingsCents = (monthlyTotalCents * 12) - annualTotalCents
+ * - annualMonthlyEquivalentCents = Math.round(annualTotalCents / 12)
+ */
+export function computePlanPricingTotals(
+  tier: Pick<
+    CommercialTierSpec,
+    "id" | "includedTenants" | "monthlyBaseCents" | "annualBaseCents" | "additionalTenantMonthlyCents" | "additionalTenantAnnualCents"
+  >,
+  additionalTenantsRaw = 0,
+): ComputedPlanPricing {
+  const additionalTenants = Math.max(0, Math.floor(Number.isFinite(additionalTenantsRaw) ? additionalTenantsRaw : 0));
+  const extraMonthly = tier.additionalTenantMonthlyCents ?? 0;
+  const extraAnnual = tier.additionalTenantAnnualCents ?? 0;
+
+  const monthlyTotalCents =
+    tier.monthlyBaseCents !== null ? tier.monthlyBaseCents + additionalTenants * extraMonthly : null;
+  const annualTotalCents =
+    tier.annualBaseCents !== null ? tier.annualBaseCents + additionalTenants * extraAnnual : null;
+  const annualSavingsCents =
+    monthlyTotalCents !== null && annualTotalCents !== null
+      ? monthlyTotalCents * 12 - annualTotalCents
+      : null;
+  const annualMonthlyEquivalentCents =
+    annualTotalCents !== null ? Math.round(annualTotalCents / 12) : null;
+
+  return {
+    monthlyTotalCents,
+    annualTotalCents,
+    annualSavingsCents,
+    annualMonthlyEquivalentCents,
+    includedTenants: tier.includedTenants,
+    additionalTenants,
+    totalTenants: tier.includedTenants + additionalTenants,
+  };
+}
+
 export interface FeatureComparisonRow {
-  category: string;
+  category: "Business Capacity" | "Pricing & Calculations" | "Pricebook Automation" | "Business Controls";
   feature: string;
   starter: string;
   growth: string;
@@ -359,47 +412,75 @@ export interface FeatureComparisonRow {
 }
 
 export const COMMERCIAL_FEATURE_COMPARISON: FeatureComparisonRow[] = [
-  { category: "Scale & Allowances", feature: "Included ServiceTitan Tenants", starter: "1", growth: "1", pro: "3 (+$149/mo each)", enterprise: "5+ (Custom)" },
-  { category: "Scale & Allowances", feature: "Licensed User Seats", starter: "2 users", growth: "5 users", pro: "Unlimited", enterprise: "Unlimited" },
-  { category: "Scale & Allowances", feature: "Managed Pricebook Items", starter: "Up to 500", growth: "Up to 5,000", pro: "Unlimited*", enterprise: "Unlimited*" },
-  { category: "Pricing Accuracy", feature: "Forward & Reverse Engines (System & Repair)", starter: "Included", growth: "Included", pro: "Included", enterprise: "Included" },
-  { category: "Pricing Accuracy", feature: "Labor Rate & Independent After Hours Multipliers", starter: "Included", growth: "Included", pro: "Included", enterprise: "Included" },
-  { category: "Pricing Accuracy", feature: "Saved Quotes, Duplication & Recalculation", starter: "Included", growth: "Included", pro: "Included", enterprise: "Included" },
-  { category: "ServiceTitan Automation", feature: "Single-Item Creation & Repricing", starter: "Included", growth: "Included", pro: "Included", enterprise: "Included" },
-  { category: "ServiceTitan Automation", feature: "Bulk Installation & Repair Repricing", starter: "—", growth: "Included", pro: "Included", enterprise: "Included" },
-  { category: "ServiceTitan Automation", feature: "Controlled Rollback & Audit History", starter: "—", growth: "Included", pro: "Included", enterprise: "Included" },
-  { category: "ServiceTitan Automation", feature: "Technician Compensation Source", starter: "Manual (Admin / Policy)", growth: "Direct ServiceTitan Sync", pro: "Direct ServiceTitan Sync", enterprise: "Direct ServiceTitan Sync" },
-  { category: "Governance & Operations", feature: "Configurable Financing, Commission & Burden Policies", starter: "Standard", growth: "Included", pro: "Included", enterprise: "Included" },
-  { category: "Governance & Operations", feature: "Granular RBAC (Calculate vs ServiceTitan Write)", starter: "—", growth: "—", pro: "Included", enterprise: "Included" },
-  { category: "Governance & Operations", feature: "Minimum Gross Margin Enforcement & Overrides", starter: "—", growth: "—", pro: "Included", enterprise: "Included" },
-  { category: "Governance & Operations", feature: "Priority Job Queue Scheduling", starter: "Standard", growth: "Standard", pro: "Priority (Fair-Queued)", enterprise: "Priority (Fair-Queued)" },
-  { category: "Governance & Operations", feature: "Corporate Multi-Brand Templates & Custom SLA", starter: "—", growth: "—", pro: "—", enterprise: "Negotiated" },
+  { category: "Business Capacity", feature: "Included ServiceTitan Tenants", starter: "1 tenant", growth: "1 tenant", pro: "3 tenants (add more anytime)", enterprise: "5+ tenants (negotiated)" },
+  { category: "Business Capacity", feature: "User Seats", starter: "Up to 2 users", growth: "Up to 5 users", pro: "Unlimited users", enterprise: "Unlimited users" },
+  { category: "Business Capacity", feature: "Active Managed Pricebook Services", starter: "Up to 500 services", growth: "Up to 5,000 services", pro: "Unlimited*", enterprise: "Unlimited*" },
+  { category: "Pricing & Calculations", feature: "Complete Financial Pricing Engine (System & Repair)", starter: "Included", growth: "Included", pro: "Included", enterprise: "Included" },
+  { category: "Pricing & Calculations", feature: "Labor Rate & Independent After-Hours Multipliers", starter: "Included", growth: "Included", pro: "Included", enterprise: "Included" },
+  { category: "Pricing & Calculations", feature: "Saved Quotes, Duplication & Recalculation", starter: "Included", growth: "Included", pro: "Included", enterprise: "Included" },
+  { category: "Pricebook Automation", feature: "Single-Service Creation & Repricing", starter: "Included", growth: "Included", pro: "Included", enterprise: "Included" },
+  { category: "Pricebook Automation", feature: "Bulk Installation & Repair Repricing", starter: "Not included", growth: "Included", pro: "Included", enterprise: "Included" },
+  { category: "Pricebook Automation", feature: "Price Change History & Rollback", starter: "Not included", growth: "Included", pro: "Included", enterprise: "Included" },
+  { category: "Pricebook Automation", feature: "Automatic Technician Pay Synchronization", starter: "Manual pay rates", growth: "Included", pro: "Included", enterprise: "Included" },
+  { category: "Pricebook Automation", feature: "Priority Pricebook Processing", starter: "Standard queue", growth: "Standard queue", pro: "Priority queue", enterprise: "Priority queue" },
+  { category: "Business Controls", feature: "Financing, Commission & Payroll Burden Policies", starter: "Included", growth: "Included", pro: "Included", enterprise: "Included" },
+  { category: "Business Controls", feature: "Advanced User Roles & Pricing Permissions", starter: "Not included", growth: "Not included", pro: "Included", enterprise: "Included" },
+  { category: "Business Controls", feature: "Minimum Margin Protection & Manager Approvals", starter: "Not included", growth: "Not included", pro: "Included", enterprise: "Included" },
+  { category: "Business Controls", feature: "Multi-Brand Policy Templates & Custom SLA", starter: "Not included", growth: "Not included", pro: "Not included", enterprise: "Negotiated" },
 ];
 
 export const COMMERCIAL_PRICING_FAQS: Array<{ q: string; a: string }> = [
   {
-    q: "Do lower tiers use simplified or less accurate pricing math?",
-    a: "No. Every plan — from Starter through Enterprise — executes the exact same full-accuracy financial pricing engine, including payroll burden, billable labor utilization, commissions, financing recovery, sales tax, and independent After Hours technician pay and selling-price multipliers.",
+    q: "Do I need an active ServiceTitan subscription to use Pricebook Calc?",
+    a: "Yes. Pricebook Calc connects to your company's ServiceTitan environment to read catalog items, synchronize technician pay (on Growth and above), and publish updated service prices.",
   },
   {
-    q: "How are managed pricebook items counted?",
-    a: "Managed pricebook items are counted by distinct ServiceTitan service ID per workspace and tenant. Repricing the same service multiple times never consumes additional capacity, and materials, equipment, saved quotes, or failed calculations are never counted against your service limit.",
+    q: "What ServiceTitan API access is required?",
+    a: "Your workspace administrator connects a ServiceTitan API application with Pricebook access for reading and updating services, plus Technician and Payroll read permissions on Growth and above if you enable automatic technician pay synchronization.",
+  },
+  {
+    q: "Do all plans use the same financial pricing accuracy?",
+    a: "Yes. Every plan — from Starter through Enterprise — runs our complete financial pricing engine, including payroll burden, billable labor utilization, commissions, financing recovery, sales tax, and independent After Hours technician pay and selling-price multipliers.",
+  },
+  {
+    q: "How are active managed pricebook services counted?",
+    a: "Managed services are counted by distinct active ServiceTitan service ID within your workspace and tenant. Repricing the same service multiple times never consumes additional capacity, and materials, equipment, saved quotes, or failed calculations are never counted.",
+  },
+  {
+    q: "What happens to my service capacity if a service is deactivated or deleted in ServiceTitan?",
+    a: "When synchronization authoritatively confirms that a previously managed service is inactive or deleted in ServiceTitan, its capacity slot is released automatically while preserving your historical quotes and price-change records. If that service is later reactivated, it reacquires a capacity slot before further updates.",
   },
   {
     q: "How does technician compensation work on Starter versus Growth and above?",
-    a: "Starter supports hourly pricing using administrator-configured manual technician pay rates (or policy-authorized temporary inputs) without automatic ServiceTitan payroll synchronization. Growth, Multi-Location / Pro, and Enterprise include direct ServiceTitan technician compensation sync with manual fallback protection.",
+    a: "Starter uses administrator-configured manual technician pay rates (or policy-authorized temporary inputs) for hourly pricing. Growth, Multi-Location / Pro, and Enterprise include automatic ServiceTitan technician pay synchronization with manual fallback protection if ServiceTitan is temporarily unavailable.",
   },
   {
-    q: "What happens if we downgrade a workspace that already enforces minimum gross margin or RBAC rules?",
-    a: "We never silently disable or weaken your existing financial governance controls. If a requested downgrade conflicts with an active minimum gross margin floor or granular ServiceTitan write restrictions, the change is paused with a clear resolution path so an administrator can review intentionally.",
+    q: "Can I upgrade my plan or add more ServiceTitan tenants as my business grows?",
+    a: "Yes. You can move to a higher tier as your team, active service count, or automation needs expand. On Multi-Location / Pro, 3 ServiceTitan tenants are included and additional tenants can be added at $149/month or $1,490/year each.",
   },
   {
-    q: "Is Guided Onboarding mandatory?",
-    a: "No. Guided Onboarding & Financial Calibration ($500–$1,500 one-time) is optional, explicitly disclosed prior to billing, and automatically waived on annual Growth and Multi-Location / Pro subscriptions.",
+    q: "What happens if my workspace reaches a plan limit?",
+    a: "You can always continue repricing your already-managed active services and viewing historical quotes. Adding new distinct services above your tier allowance requires either releasing inactive services or upgrading your plan.",
   },
   {
-    q: "How do Enterprise / PE and Consultant Partner agreements differ from self-service plans?",
-    a: "Starter, Growth, and Multi-Location / Pro are designed for self-service Stripe subscriptions once launch opens. Enterprise / PE (starting at $1,500+/mo) is provisioned via negotiated corporate agreements with strictly isolated organization-level administration, and the Consultant Partner Program ($399/mo + $75/mo per authorized client tenant) is approval-based with explicit client workspace authorization.",
+    q: "How are subscription changes, downgrades, and cancellations handled?",
+    a: "Workspace owners manage subscription settings from Workspace Billing. We never silently weaken active financial controls such as minimum gross margin floors or user write permissions on a downgrade — any conflict is flagged for explicit administrator review first.",
+  },
+  {
+    q: "Is Guided Onboarding & Financial Calibration required?",
+    a: "No. Guided Onboarding ($500–$1,500 one-time) is optional, explicitly disclosed before billing, and automatically waived on annual Growth and Multi-Location / Pro subscriptions.",
+  },
+  {
+    q: "How do Enterprise / PE and Consultant Partner agreements work?",
+    a: "Enterprise / PE agreements (starting at $1,500+/month) are custom-scoped for multi-brand operators with organization-scoped corporate administration. The Consultant Partner Program ($399/month base + $75/month per authorized client tenant, monthly billing) requires manual approval and explicit client workspace authorization.",
+  },
+  {
+    q: "How is my company's data protected?",
+    a: "Every customer operates inside an isolated private workspace with encrypted ServiceTitan credentials, role-based access controls, and full operational audit trails. Enterprise corporate administration is strictly scoped to your authorized businesses.",
+  },
+  {
+    q: "Is Pricebook Calc owned by or affiliated with ServiceTitan?",
+    a: "No. Pricebook Calc is an independent software product built for home service contractors who use ServiceTitan. It is not owned by, endorsed by, or certified by ServiceTitan.",
   },
 ];
 

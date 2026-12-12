@@ -19,6 +19,7 @@ import { attachWorkspace } from "./workspaceAuth";
 import { refreshPlatformIdentity } from "./platformSecurity";
 import { registerPlatformAdmin } from "./platformAdmin";
 import { initializeBillingFoundation, enforceWorkspaceSubscription } from "./billingState";
+import { registerSalesInquiries } from "./salesInquiries";
 import { registerBillingAdmin, registerCustomerBilling } from "./billingRoutes";
 import {initializeStripe,WebhookHandlers} from "./stripeRuntime";
 import {startBillingReconciler} from "./stripeFulfillment";
@@ -177,9 +178,17 @@ app.use((req, res, next) => {
   registerBillingAdmin(app);
   registerStripeBilling(app,"admin");
   registerPlatformAdmin(app);
+  registerSalesInquiries(app);
   app.use("/api", attachWorkspace);
   app.use("/api", (req, res, next) => {
-    const publicApiPaths = new Set(["/version", "/config/smtp-status", "/auth/me"]);
+    const publicApiPaths = new Set([
+      "/version",
+      "/config/smtp-status",
+      "/auth/me",
+      "/public/pricing",
+      "/public/pricing/intent",
+      "/public/inquiries",
+    ]);
     if (publicApiPaths.has(req.path) || req.path.startsWith("/__clerk")) return next();
     if (!req.isAuthenticated()) {
       return res.status(401).json({ message: "Not authenticated" });
