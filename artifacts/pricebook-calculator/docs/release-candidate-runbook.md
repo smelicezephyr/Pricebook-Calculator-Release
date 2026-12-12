@@ -11,10 +11,11 @@ Apply additive migrations in exact numerical order against the target PostgreSQL
 | 3 | `migrations/0003_rc_hardening_reservations_and_quote_lineage.sql` | `9c1cfbeb1f218cddc3887faf04094506151dc1bc42ff72cfef73736a475f5985` | Atomic `external_tenant_reservations` table + `quotes.source_quote_id` and `quotes.lineage_action` |
 | 4 | `migrations/0004_final_rc_personal_defaults_and_login_sessions.sql` | `b6dbeb9eb73af9d49f25200436f21ed0297f34138ae5ec3517383b60f9cd480f` | Personal default tenant (`workspace_memberships.default_tenant_id`) + deduplicated Clerk login session tracking (`login_events.clerk_session_id` + partial unique index) |
 | 5 | `migrations/0005_final_financial_policies_after_hours_and_comp.sql` | `4cd92ddd7e5a54fd073fdf2aa4f0547250a0799c79e2e5929cea5fdc83727dd1` | Independent After Hours technician pay multiplier (`tenants.after_hours_tech_pay_multiplier`), admin manual tech pay fallback (`tenants.manual_tech_rate_fallback`), workspace temporary manual override policy (`settings.allow_manual_tech_rate_override`), and ServiceTitan compensation completeness metadata on `tenant_labor_rates` |
+| 6 | `migrations/0006_phase5_commercial_plans_and_entitlements.sql` | `7dcdf6824e1ba3a5e16e0c7182165308ac3933765e4a592cf1ea12935071dcaf` | Commercial vertical SaaS plan tiers (`starter`, `growth`, `pro`, `enterprise`, `consultant_partner`), `billing_plans.tier_order` and `billing_plans.is_legacy` preserving legacy `individual`/`business` plans and existing workspace subscriptions |
 
 ### Dependencies & Existing Data Preservation
-- `0004_final_rc_personal_defaults_and_login_sessions.sql` and `0005_final_financial_policies_after_hours_and_comp.sql` depend on the workspace/auth foundation (`workspace_memberships`, `tenants`, `settings`, `tenant_labor_rates`, `login_events`) and must run after `0001`–`0003` in numerical order.
-- All five migrations are strictly additive and idempotent (`IF NOT EXISTS`), preserving all existing rows and tenant-specific `after_hours_multiplier` values in `tenants`, `settings`, `quotes`, `workspaces`, `workspace_memberships`, `login_events`, and `push_history`.
+- `0004`, `0005`, and `0006` depend on the workspace/auth/billing foundation (`workspace_memberships`, `tenants`, `settings`, `tenant_labor_rates`, `login_events`, `billing_plans`) and must run after `0001`–`0003` in numerical order.
+- All six migrations are strictly additive and idempotent (`IF NOT EXISTS` / `ON CONFLICT DO UPDATE`), preserving all existing rows, tenant-specific `after_hours_multiplier` values, and legacy plan subscriptions/versions/agreements.
 - Historical `login_events` rows retain `clerk_session_id = NULL` and are never deleted or fabricated.
 - `workspace_memberships.default_tenant_id` uses `ON DELETE SET NULL` so removing a tenant never fails or cascades into membership deletion.
 
@@ -39,9 +40,9 @@ Apply additive migrations in exact numerical order against the target PostgreSQL
      SELECT external_tenant_key, operation_type, status, lease_expires_at
      FROM external_tenant_reservations;
      ```
-3. **Apply Migrations:** Run `0001` → `0002` → `0003` → `0004` → `0005` in order inside transactions. All five scripts are additive and idempotent (`IF NOT EXISTS`).
+3. **Apply Migrations:** Run `0001` → `0002` → `0003` → `0004` → `0005` → `0006` in order inside transactions. All six scripts are additive and idempotent.
 4. **Post-Migration Verification:**
-   - Verify `external_tenant_reservations`, `quotes.source_quote_id`, `quotes.lineage_action`, `workspace_memberships.default_tenant_id`, `login_events.clerk_session_id`, `login_events_user_clerk_session_uidx`, `tenants.after_hours_tech_pay_multiplier`, `tenants.manual_tech_rate_fallback`, `settings.allow_manual_tech_rate_override`, and Phase 2 policy columns exist.
+   - Verify `external_tenant_reservations`, `quotes.source_quote_id`, `quotes.lineage_action`, `workspace_memberships.default_tenant_id`, `login_events.clerk_session_id`, `login_events_user_clerk_session_uidx`, `tenants.after_hours_tech_pay_multiplier`, `tenants.manual_tech_rate_fallback`, `settings.allow_manual_tech_rate_override`, `billing_plans.tier_order`, `billing_plans.is_legacy`, and Phase 2 policy columns exist.
    - Verify existing `settings`, `quotes`, `tenants`, `workspaces`, `workspace_memberships`, and `push_history` row counts are unchanged.
    - Verify all commercial launch controls remain in their intended state.
 5. **Application Startup Checks:**

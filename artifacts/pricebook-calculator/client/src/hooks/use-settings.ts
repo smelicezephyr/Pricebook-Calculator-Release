@@ -16,6 +16,7 @@ export interface TechCompensationState {
     | "missing_permissions"
     | "auth_failure"
     | "api_error"
+    | "manual_only_tier"
     | "no_tenant";
   retrievedAt: string | null;
   isStale: boolean;

@@ -1,7 +1,7 @@
 import type { RequestHandler } from "express";
 import type { PoolClient } from "pg";
 import { pool } from "./db";
-import type { Entitlements, PriceDefinition } from "@shared/billing";
+import { resolvePlanCapabilities, type Entitlements, type GovernanceDowngradeConflict, type PlanId, type PriceDefinition } from "@shared/billing";
 import {pricingMode} from "./billingEnvironment";
 import { initializeWorkspaceInvitations } from "./invitationSchema";
 
@@ -18,8 +18,17 @@ declare global {
 }
 export async function initializeBillingFoundation() {
   await initializeWorkspaceInvitations();
-  await pool.query(`INSERT INTO billing_plans(id,label) VALUES
-    ('individual','Individual'),('business','Business'),('enterprise','Enterprise') ON CONFLICT DO NOTHING`);
+  await pool.query(`ALTER TABLE billing_plans ADD COLUMN IF NOT EXISTS tier_order integer NOT NULL DEFAULT 100`);
+  await pool.query(`ALTER TABLE billing_plans ADD COLUMN IF NOT EXISTS is_legacy boolean NOT NULL DEFAULT false`);
+  await pool.query(`INSERT INTO billing_plans(id,label,tier_order,is_legacy) VALUES
+    ('starter','Starter',10,false),
+    ('growth','Growth',20,false),
+    ('pro','Multi-Location / Pro',30,false),
+    ('enterprise','Enterprise',40,false),
+    ('consultant_partner','Consultant Partner',50,false),
+    ('individual','Individual',90,true),
+    ('business','Business',91,true)
+    ON CONFLICT(id) DO UPDATE SET tier_order=EXCLUDED.tier_order, is_legacy=EXCLUDED.is_legacy`);
   await pool.query("INSERT INTO billing_launch_state(id) VALUES(1) ON CONFLICT DO NOTHING");
   await pool.query(`INSERT INTO billing_workspace_subscriptions(workspace_id)
     SELECT id FROM workspaces ON CONFLICT DO NOTHING`);
@@ -78,13 +87,65 @@ export async function workspaceEntitlements(workspaceId:number, administrator=fa
   const tenantLimit=includedTenants===null?null:includedTenants+additionalTenants;
   const administratorExempt=administrator&&!customerPreview;
   const hasAccess=administratorExempt||evaluateCoverage(row);
-  return {workspaceId,status:row?.status??"none",planId:row?.plan_id??null,hasAccess,
+  const planId = (row?.plan_id ?? null) as PlanId | null;
+  const features = resolvePlanCapabilities(planId);
+  // Honor explicitly contracted seat allowances (such as Workspace 252's 5-seat complimentary Enterprise agreement).
+  // Only when no finite includedSeats cap is contracted does seatLimit resolve to null (unlimited).
+  const effectiveSeatLimit = seatLimit;
+  return {workspaceId,status:row?.status??"none",planId,hasAccess,
     administratorExempt,customerPreview,
     reason:administratorExempt?"Platform Administrator access is independent of subscriptions.":hasAccess?"Workspace coverage is authorized.":"This workspace requires a verified paid subscription or explicitly authorized Enterprise/complimentary access.",
-    includedSeats,includedTenants,additionalSeats,additionalTenants,seatLimit,tenantLimit,
-    seatsUsed:usage.seats,tenantsUsed:usage.tenants,canInvite:hasAccess&&["business","enterprise"].includes(row?.plan_id),
-    overSeatLimit:seatLimit!==null&&usage.seats>seatLimit,overTenantLimit:tenantLimit!==null&&usage.tenants>tenantLimit,
-    expiresAt:row?.expires_at??row?.paid_through??null};
+    includedSeats,includedTenants,additionalSeats,additionalTenants,seatLimit:effectiveSeatLimit,tenantLimit,
+    seatsUsed:usage.seats,tenantsUsed:usage.tenants,
+    canInvite:hasAccess && planId !== null && planId !== "individual",
+    overSeatLimit:effectiveSeatLimit!==null&&usage.seats>effectiveSeatLimit,overTenantLimit:tenantLimit!==null&&usage.tenants>tenantLimit,
+    expiresAt:row?.expires_at??row?.paid_through??null,
+    features};
+}
+
+/**
+ * Phase 5 Financial Governance Preservation:
+ * Evaluates whether moving a workspace to targetPlanId conflicts with existing active
+ * financial governance policies (minimum gross margin floor, granular RBAC push restrictions).
+ * Downgrades NEVER silently disable previously configured customer controls.
+ */
+export async function evaluateDowngradeGovernanceConflicts(
+  workspaceId: number,
+  targetPlanId: PlanId,
+): Promise<GovernanceDowngradeConflict[]> {
+  const targetCaps = resolvePlanCapabilities(targetPlanId);
+  const conflicts: GovernanceDowngradeConflict[] = [];
+  const [{ rows: [wsSettings] }, { rows: [rbac] }] = await Promise.all([
+    pool.query(`SELECT gross_margin_min_percent FROM settings WHERE workspace_id = $1 LIMIT 1`, [workspaceId]),
+    pool.query(
+      `SELECT count(*)::int AS restricted_members
+       FROM workspace_memberships
+       WHERE workspace_id = $1 AND role = 'member' AND push_permission IN ('none', 'reprice_only', 'add_new_only')`,
+      [workspaceId],
+    ),
+  ]);
+
+  const minGm = parseFloat(String(wsSettings?.gross_margin_min_percent ?? "0")) || 0;
+  if (!targetCaps.minGmGovernance && minGm > 0) {
+    conflicts.push({
+      code: "min_gm_governance_conflict",
+      control: "Minimum Gross Margin Enforcement",
+      detail: `This workspace currently enforces a ${minGm}% minimum gross margin floor, which is a Multi-Location / Pro or Enterprise governance capability.`,
+      resolution: "Your existing minimum gross margin setting will NOT be silently removed. Either remain on Multi-Location / Pro (or Enterprise), or have a workspace administrator explicitly review and adjust your gross margin governance policy before downgrading.",
+    });
+  }
+
+  const restrictedMembers = Number(rbac?.restricted_members ?? 0);
+  if (!targetCaps.granularRbac && restrictedMembers > 0) {
+    conflicts.push({
+      code: "granular_rbac_conflict",
+      control: "Granular ServiceTitan Write Permissions",
+      detail: `${restrictedMembers} workspace member(s) currently have granular ServiceTitan write/mutate restrictions configured.`,
+      resolution: "Granular RBAC permissions will NOT be silently widened on downgrade. Remain on Multi-Location / Pro (or Enterprise), or have an administrator review member permissions before downgrading.",
+    });
+  }
+
+  return conflicts;
 }
 export const enforceWorkspaceSubscription:RequestHandler=async(req,res,next)=>{
   try{

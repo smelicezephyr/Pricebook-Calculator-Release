@@ -2,12 +2,12 @@ import { pool } from "./db";
 import { getStripeTestContext } from "./stripeClient";
 import { pricingMode,assertPricingMode,catalogScope } from "./billingEnvironment";
 import { stripeRuntime } from "./stripeRuntime";
-import { priceDefinitionSchema,pricingErrors,planIdSchema,type PriceDefinition } from "@shared/billing";
+import { priceDefinitionSchema, pricingErrors, planIdSchema, isPlanWithUnlimitedSeats, type PlanId, type PriceDefinition } from "@shared/billing";
 export const projectId=process.env.REPL_ID??"pricebook-calculator";
 // Verified against Stripe's Tax Codes API: hosted software for commercial use.
 // Required by the connected account's Managed Payments configuration.
 export const BILLING_PRODUCT_TAX_CODE="txcd_10103001";
-export type Selection={planId:"individual"|"business"|"enterprise";interval:"monthly"|"annual";additionalSeats:number;additionalTenants:number};
+export type Selection={planId:PlanId;interval:"monthly"|"annual";additionalSeats:number;additionalTenants:number};
 export type Terms={key:string;planId:Selection["planId"];pricing:PriceDefinition;versionId:number|null;agreementId:number|null;fixture?:boolean};
 export async function resolveTerms(workspaceId:number,planId:string):Promise<Terms>{
   const {rows:[agreement]}=await pool.query(`SELECT * FROM billing_pricing_agreements WHERE workspace_id=$1 AND plan_id=$2
@@ -47,7 +47,7 @@ export async function syncTerms(terms:Terms){
   try{
     await client.query("BEGIN");await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[`stripe-catalog:${scope}:${terms.key}`]);
     for(const interval of ["monthly","annual"] as const)for(const component of ["base","seat","tenant"] as const){
-      if(terms.planId==="individual"&&component==="seat")continue;
+      if((terms.planId==="individual"||isPlanWithUnlimitedSeats(terms.planId))&&component==="seat")continue;
       if((await client.query("SELECT id FROM billing_stripe_prices WHERE terms_key=$1 AND interval=$2 AND component=$3 AND pricing_mode='test' AND stripe_account_id=$4",[terms.key,interval,component,accountId])).rowCount)continue;
       const rate=terms.pricing[interval][`${component}Cents`];
       if(rate===null)throw new Error("Configure all required prices before synchronization.");

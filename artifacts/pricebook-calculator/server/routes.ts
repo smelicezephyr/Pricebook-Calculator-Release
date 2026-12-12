@@ -25,7 +25,7 @@ import {
   releaseExternalTenantReservation,
 } from "./externalTenantLock";
 import { classifyError } from "./pushQueue";
-import { getCachedTechRate, getStaleCachedTechRate, setCachedTechRate, clearCachedTechRate, TECH_RATE_CACHE_TTL_MS } from "./techRateCache";
+import { getCachedTechRate, getStaleCachedTechRate, setCachedTechRate, clearCachedTechRate, TECH_RATE_CACHE_TTL_MS, MAX_STALE_TECH_RATE_AGE_MS } from "./techRateCache";
 import { registerWorkspaceRoutes } from "./workspaceRoutes";
 import { encryptCredential } from "./credentialEncryption";
 import { requireWorkspaceOwner } from "./workspaceAuth";
@@ -899,7 +899,8 @@ export async function registerRoutes(
           }
         }
       }
-      // Phase 4: Enforce valid positive hourly technician compensation server-side when hourly labor > 0.
+      // Phase 4 & 5: Server-authoritative hourly technician compensation validation when hourly labor > 0.
+      // Never blindly trust client-supplied compensation rates or source classifications.
       // Percentage-based labor, Production Pay, and zero-hour calculations remain allowed without technician compensation.
       if (typeof input.calculationSnapshot === "string" && input.calculationSnapshot.trim().length > 0) {
         try {
@@ -909,7 +910,6 @@ export async function registerRoutes(
           const isHourlyQuote = snapLaborMode === "hours" || snapLaborMode === "dollars";
           const snapHours = Number(snapInputs.laborHours ?? input.laborHoursInput ?? 0);
           const snapTechRate = Number(snapInputs.highestTechRate ?? snapInputs.resolvedTechRate ?? 0);
-          const snapCompSource = String(snapInputs.compensationSource ?? parsedSnap?.compensationSource ?? "");
           if (isHourlyQuote && Number.isFinite(snapHours) && snapHours > 0) {
             if (!Number.isFinite(snapTechRate) || snapTechRate <= 0) {
               return res.status(400).json({
@@ -917,16 +917,51 @@ export async function registerRoutes(
                 field: "highestTechRate",
               });
             }
-            if (snapCompSource === "temporary_manual_input") {
-              const wsSettings = await storage.getSettings(req.workspace!.id);
-              const canTempManual = Boolean(wsSettings.allowManualTechRateOverride || req.user!.role === "admin");
-              if (!canTempManual) {
-                return res.status(403).json({
-                  message: "Temporary manual technician pay rates are disabled by your workspace policy. Contact a workspace administrator.",
-                  field: "highestTechRate",
-                });
+            const wsSettings = await storage.getSettings(req.workspace!.id);
+            const canTempManual = Boolean(wsSettings.allowManualTechRateOverride || req.user!.role === "admin");
+            const autoSyncEntitled = Boolean(req.entitlements?.administratorExempt || req.entitlements?.features?.autoTechCompSync !== false);
+            let serverAuthoritativeRate: number | null = null;
+            let serverVerifiedSource = "temporary_manual_input";
+            const quoteTenantId = input.tenantId != null ? Number(input.tenantId) : null;
+            if (quoteTenantId != null && Number.isInteger(quoteTenantId)) {
+              const qTenant = await storage.getTenantWithCredentials(quoteTenantId, req.workspace!.id);
+              if (qTenant) {
+                if (autoSyncEntitled) {
+                  const cached = getCachedTechRate(quoteTenantId, {
+                    workspaceId: qTenant.workspaceId,
+                    tenantId: qTenant.tenantId,
+                    clientId: qTenant.clientId,
+                    clientSecret: qTenant.clientSecret,
+                    appKey: qTenant.appKey,
+                  });
+                  const stored = !cached ? await storage.getTenantLaborRate(req.workspace!.id, quoteTenantId) : null;
+                  const stRate =
+                    cached && cached.rate > 0
+                      ? cached.rate
+                      : stored && Number(stored.rate) > 0 && Date.now() - stored.updatedAt.getTime() <= MAX_STALE_TECH_RATE_AGE_MS
+                        ? Number(stored.rate)
+                        : null;
+                  if (stRate !== null) {
+                    serverAuthoritativeRate = stRate;
+                    serverVerifiedSource = "servicetitan";
+                  }
+                }
+                if (serverAuthoritativeRate === null && qTenant.manualTechRateFallback != null && Number(qTenant.manualTechRateFallback) > 0) {
+                  serverAuthoritativeRate = Number(qTenant.manualTechRateFallback);
+                  serverVerifiedSource = "tenant_manual_fallback";
+                }
               }
             }
+            const matchesServerRate =
+              serverAuthoritativeRate !== null && Math.abs(snapTechRate - serverAuthoritativeRate) <= 0.015;
+            if (!matchesServerRate && !canTempManual) {
+              return res.status(403).json({
+                message: "Manual technician pay rates are disabled by your workspace policy. Use the tenant's verified compensation rate or contact a workspace administrator.",
+                field: "highestTechRate",
+              });
+            }
+            parsedSnap.serverVerifiedCompensationSource = matchesServerRate ? serverVerifiedSource : "temporary_manual_input";
+            input.calculationSnapshot = JSON.stringify(parsedSnap);
           }
         } catch {
           // Malformed JSON snapshots fall through to standard schema validation
@@ -1531,6 +1566,10 @@ export async function registerRoutes(
   // This endpoint is intentionally opaque: callers only learn that the prefetch was accepted.
   app.post("/api/servicetitan/prefetch-all-tech-rates", requireUserOrAdmin, async (req, res) => {
     res.status(202).end();
+    // Phase 5 Commercial Entitlement Enforcement: do not invoke ServiceTitan payroll sync for plans without autoTechCompSync (e.g. Starter)
+    if (!req.entitlements?.administratorExempt && req.entitlements?.features?.autoTechCompSync === false) {
+      return;
+    }
     // Resolve the tenant list for this user
     const user = req.user!;
     let tenantIds: number[];
@@ -1633,6 +1672,50 @@ export async function registerRoutes(
         : null;
     const manualFallbackUpdatedAt = tenant.manualTechRateUpdatedAt ? tenant.manualTechRateUpdatedAt.toISOString() : null;
     const forceRefresh = req.query.refresh === "true" || req.query.refresh === "1";
+    const autoSyncEntitled = Boolean(req.entitlements?.administratorExempt || req.entitlements?.features?.autoTechCompSync !== false);
+
+    // Phase 5 Commercial Entitlement Enforcement:
+    // Starter supports valid manually configured technician compensation without automatic ServiceTitan payroll sync.
+    if (!autoSyncEntitled) {
+      if (manualFallbackRate !== null) {
+        return res.json({
+          rate: manualFallbackRate,
+          source: "tenant_manual_fallback",
+          status: "manual_only_tier",
+          retrievedAt: manualFallbackUpdatedAt,
+          isStale: false,
+          ageMs: null,
+          activeTechCount: null,
+          positiveRateCount: null,
+          zeroRateCount: null,
+          missingRateCount: null,
+          warningMessage: "Starter plan uses manually configured technician compensation. Upgrade to Growth or above for automatic ServiceTitan technician compensation synchronization.",
+          errorMessage: null,
+          manualFallbackRate,
+          manualFallbackUpdatedAt,
+          allowManualOverride,
+          blocked: false,
+        });
+      }
+      return res.json({
+        rate: null,
+        source: "unavailable",
+        status: "manual_only_tier",
+        retrievedAt: null,
+        isStale: false,
+        ageMs: null,
+        activeTechCount: null,
+        positiveRateCount: null,
+        zeroRateCount: null,
+        missingRateCount: null,
+        warningMessage: "Starter plan supports manual technician compensation without automatic ServiceTitan sync. Configure a tenant manual technician pay rate or enter an authorized manual rate to complete hourly calculations.",
+        errorMessage: null,
+        manualFallbackRate: null,
+        manualFallbackUpdatedAt,
+        allowManualOverride,
+        blocked: true,
+      });
+    }
 
     const scope = {
       workspaceId: tenant.workspaceId,
@@ -1749,11 +1832,14 @@ export async function registerRoutes(
     }
 
     // If live ServiceTitan call failed with a temporary API error, check whether stale cached ServiceTitan data exists
+    // within the bounded maximum stale-cache age (MAX_STALE_TECH_RATE_AGE_MS = 24 hours). Indefinitely stale data is never used.
     if (live.status === "api_error") {
-      const staleMem = getStaleCachedTechRate(tenantId, scope);
+      const staleMem = getStaleCachedTechRate(tenantId, scope, MAX_STALE_TECH_RATE_AGE_MS);
       const storedRate = !staleMem ? await storage.getTenantLaborRate(req.workspace!.id, tenantId) : null;
-      const staleRate = staleMem?.rate ?? (storedRate && Number(storedRate.rate) > 0 ? Number(storedRate.rate) : null);
-      const staleAt = staleMem ? staleMem.cachedAt : storedRate ? storedRate.updatedAt.getTime() : null;
+      const storedAgeMs = storedRate ? Date.now() - storedRate.updatedAt.getTime() : Infinity;
+      const storedWithinStaleCap = storedRate && Number(storedRate.rate) > 0 && storedAgeMs <= MAX_STALE_TECH_RATE_AGE_MS;
+      const staleRate = staleMem?.rate ?? (storedWithinStaleCap ? Number(storedRate!.rate) : null);
+      const staleAt = staleMem ? staleMem.cachedAt : storedWithinStaleCap ? storedRate!.updatedAt.getTime() : null;
       if (staleRate !== null && staleRate > 0 && staleAt !== null) {
         const ageMs = Date.now() - staleAt;
         return res.json({
@@ -2544,6 +2630,13 @@ export async function registerRoutes(
       return res.status(403).json({ message: "You don't have permission to reprice the pricebook" });
     }
 
+    if (!req.entitlements?.administratorExempt && req.entitlements?.features?.bulkRepricing === false) {
+      return res.status(403).json({
+        code: "plan_entitlement_required",
+        message: "Bulk pricebook repricing requires Growth, Multi-Location / Pro, or Enterprise. Single-item ServiceTitan creation and Saved Quotes remain available on Starter.",
+      });
+    }
+
     // Phase 4: When System bulk push uses hourly labor, resolve technician compensation via the 4-tier hierarchy.
     let sysHighestTechRate: number | undefined;
     let sysCompSource = "unavailable";
@@ -2748,6 +2841,12 @@ export async function registerRoutes(
     const shouldRoundUp = Boolean(roundUp);
     const skipNoMaterials = Boolean(clientSkipNoMaterials);
 
+    if (!req.entitlements?.administratorExempt && req.entitlements?.features?.bulkRepricing === false) {
+      return res.status(403).json({
+        code: "plan_entitlement_required",
+        message: "Bulk repair pricebook repricing requires Growth, Multi-Location / Pro, or Enterprise. Single-item ServiceTitan creation and Saved Quotes remain available on Starter.",
+      });
+    }
     // Resolve and lock technician pay rate at submission time following the 4-tier Compensation Resolution Hierarchy.
     // Never silently substitute the customer labor billing rate for technician hourly compensation.
     const cachedTech = getCachedTechRate(tenantId, {
@@ -3086,6 +3185,12 @@ export async function registerRoutes(
       }
       if (!isPushPermissionAllowed(req.user?.role, req.user?.pushPermission, "revert")) {
         return res.status(403).json({ message: "You don't have permission to revert pricebook pushes" });
+      }
+      if (!req.entitlements?.administratorExempt && req.entitlements?.features?.controlledRollback === false) {
+        return res.status(403).json({
+          code: "plan_entitlement_required",
+          message: "Controlled pricebook rollback requires Growth, Multi-Location / Pro, or Enterprise.",
+        });
       }
       
       const historyItem = await storage.getPushHistoryItem(id);

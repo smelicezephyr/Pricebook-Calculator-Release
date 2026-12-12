@@ -19,7 +19,10 @@ export interface RateEntry {
   warningMessage?: string | null;
 }
 
-export const TECH_RATE_CACHE_TTL_MS = 60 * 60 * 1000;
+export const TECH_RATE_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour fresh cache
+// Phase 5 Compensation Data Integrity: bounded maximum stale-cache age (24 hours default).
+// Stale compensation data older than this cap is never served; owner confirmation is required before commercial activation.
+export const MAX_STALE_TECH_RATE_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours max stale age
 
 const cache = new Map<number, RateEntry>();
 
@@ -53,7 +56,11 @@ export function getCachedTechRate(tenantDbId: number, scope?: TechRateCacheScope
   return entry;
 }
 
-export function getStaleCachedTechRate(tenantDbId: number, scope?: TechRateCacheScope): (RateEntry & { ageMs: number }) | null {
+export function getStaleCachedTechRate(
+  tenantDbId: number,
+  scope?: TechRateCacheScope,
+  maxStaleAgeMs: number = MAX_STALE_TECH_RATE_AGE_MS,
+): (RateEntry & { ageMs: number }) | null {
   const entry = cache.get(tenantDbId);
   if (!entry) return null;
   const requestedFingerprint = computeTechRateScopeFingerprint(scope);
@@ -63,6 +70,10 @@ export function getStaleCachedTechRate(tenantDbId: number, scope?: TechRateCache
   }
   const ageMs = Date.now() - entry.cachedAt;
   if (ageMs <= TECH_RATE_CACHE_TTL_MS) return null;
+  if (ageMs > maxStaleAgeMs) {
+    cache.delete(tenantDbId);
+    return null;
+  }
   return { ...entry, ageMs };
 }
 

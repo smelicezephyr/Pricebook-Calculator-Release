@@ -8,7 +8,7 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { errorText } from "@/lib/platformAdmin";
-import type { PlanId } from "@/lib/billing";
+import { isPlanWithUnlimitedSeats, type PlanId } from "@shared/billing";
 import {
   getProviderBilling, quoteWorkspace, confirmWorkspace, cancelSubscription, openBillingPortal, expireCheckout, reconcileBilling,
   type BillingQuote, type BillingSelection, type ProviderBilling,
@@ -136,7 +136,8 @@ export default function WorkspaceStripeBilling({ workspaceId, owner }: { workspa
   const sub = d.subscription;
   const plan = d.plans.find((p) => p.planId === planId) ?? null;
   const individual = planId === "individual";
-  const seatN = individual ? 0 : parseCount(seats);
+  const unlimitedSeats = planId ? isPlanWithUnlimitedSeats(planId) : false;
+  const seatN = individual || unlimitedSeats ? 0 : parseCount(seats);
   const tenantN = parseCount(tenants);
   const inputErrors: string[] = [];
   if (seatN === "invalid") inputErrors.push(`Additional seats must be a whole number from 0 to ${MAX.toLocaleString()}.`);
@@ -284,8 +285,8 @@ export default function WorkspaceStripeBilling({ workspaceId, owner }: { workspa
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
                 <Label htmlFor="add-seats" className="text-xs">Additional user seats</Label>
-                <Input id="add-seats" inputMode="numeric" disabled={individual} value={individual ? "0" : seats} onChange={(e) => setSeats(e.target.value)} className="font-mono" data-testid="input-additional-seats" />
-                <p className="text-[11px] text-muted-foreground">{individual ? "Individual is fixed at one licensed owner; extra seats are not available." : ip?.seatCents != null ? `${fmtCents(ip.seatCents)} each per ${interval === "annual" ? "year" : "month"}` : "Seat price not set"}</p>
+                <Input id="add-seats" inputMode="numeric" disabled={individual || unlimitedSeats} value={individual || unlimitedSeats ? "0" : seats} onChange={(e) => setSeats(e.target.value)} className="font-mono" data-testid="input-additional-seats" />
+                <p className="text-[11px] text-muted-foreground">{individual ? "Individual is fixed at one licensed owner; extra seats are not available." : unlimitedSeats ? "Unlimited user seats are included in this plan." : ip?.seatCents != null ? `${fmtCents(ip.seatCents)} each per ${interval === "annual" ? "year" : "month"}` : "Seat price not set"}</p>
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="add-tenants" className="text-xs">Additional ServiceTitan tenants</Label>

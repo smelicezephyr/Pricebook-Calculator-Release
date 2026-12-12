@@ -20,9 +20,20 @@ import {
 } from "@/lib/billing";
 import ProviderAdminTools from "./ProviderAdminTools";
 
+import { isPlanWithUnlimitedSeats } from "@shared/billing";
+
 export const BILLING_QUERY_KEY = ["platform-admin", "billing"] as const;
-const PLANS: PlanId[] = ["individual", "business", "enterprise"];
-const planLabel = (p: PlanId | null) => (p ? p[0].toUpperCase() + p.slice(1) : "None");
+const PLANS: PlanId[] = ["starter", "growth", "pro", "enterprise", "consultant_partner", "individual", "business"];
+const PLAN_LABELS: Record<PlanId, string> = {
+  starter: "Starter",
+  growth: "Growth",
+  pro: "Multi-Location / Pro",
+  enterprise: "Enterprise / PE",
+  consultant_partner: "Consultant Partner",
+  individual: "Individual (Legacy)",
+  business: "Business (Legacy)",
+};
+const planLabel = (p: PlanId | null) => (p ? PLAN_LABELS[p] ?? p : "None");
 
 /* ---------- money helpers (exact, no floats) ---------- */
 export function dollarsToCents(s: string): number | null | "invalid" {
@@ -67,12 +78,13 @@ function buildPricing(plan: PlanId, f: PriceForm): { pricing: PriceDefinition; e
   const errors: string[] = [];
   const pick = <T,>(v: T | "invalid", label: string): T | null => { if (v === "invalid") { errors.push(`${label} is not valid.`); return null; } return v; };
   const individual = plan === "individual";
+  const unlimitedSeats = isPlanWithUnlimitedSeats(plan);
   const pricing: PriceDefinition = {
     ...blankPricing(),
     includedSeats: individual ? 1 : pick(intOrNull(f.seats, 1), "Included seats"),
     includedTenants: pick(intOrNull(f.tenants, 0), "Included tenants"),
-    monthly: { baseCents: pick(dollarsToCents(f.mBase), "Monthly base"), seatCents: individual ? null : pick(dollarsToCents(f.mSeat), "Monthly seat"), tenantCents: pick(dollarsToCents(f.mTenant), "Monthly tenant") },
-    annual: { baseCents: pick(dollarsToCents(f.aBase), "Annual base"), seatCents: individual ? null : pick(dollarsToCents(f.aSeat), "Annual seat"), tenantCents: pick(dollarsToCents(f.aTenant), "Annual tenant") },
+    monthly: { baseCents: pick(dollarsToCents(f.mBase), "Monthly base"), seatCents: individual || unlimitedSeats ? null : pick(dollarsToCents(f.mSeat), "Monthly seat"), tenantCents: pick(dollarsToCents(f.mTenant), "Monthly tenant") },
+    annual: { baseCents: pick(dollarsToCents(f.aBase), "Annual base"), seatCents: individual || unlimitedSeats ? null : pick(dollarsToCents(f.aSeat), "Annual seat"), tenantCents: pick(dollarsToCents(f.aTenant), "Annual tenant") },
   };
   return { pricing, errors };
 }

@@ -1,6 +1,7 @@
 import {randomUUID} from "node:crypto";
 import {pool} from "./db";
-import {billingAudit} from "./billingState";
+import {billingAudit, evaluateDowngradeGovernanceConflicts} from "./billingState";
+import {isPlanWithUnlimitedSeats, type PlanId} from "@shared/billing";
 import {getUncachableStripeClient} from "./stripeClient";
 import {stripeRuntime} from "./stripeRuntime";
 import {resolveTerms,quoteTotal,stripeLineItems,projectId,type Selection,type Terms} from "./stripeCatalog";
@@ -19,8 +20,14 @@ export async function checkCapacity(workspaceId:number,selection:Selection,terms
     (SELECT count(DISTINCT user_id)::int FROM (SELECT user_id FROM workspace_memberships WHERE workspace_id=$1
       UNION SELECT owner_user_id FROM workspaces WHERE id=$1) m) seats,
     (SELECT count(DISTINCT tenant_id)::int FROM tenants WHERE workspace_id=$1) tenants`,[workspaceId]);
-  if(usage.seats>terms.pricing.includedSeats!+selection.additionalSeats)throw new BillingActionError("Remove excess workspace memberships before reducing licensed seats.");
+  if(!isPlanWithUnlimitedSeats(selection.planId) && usage.seats>terms.pricing.includedSeats!+selection.additionalSeats)throw new BillingActionError("Remove excess workspace memberships before reducing licensed seats.");
   if(usage.tenants>terms.pricing.includedTenants!+selection.additionalTenants)throw new BillingActionError("Remove excess tenant connections before reducing licensed tenants. No data has been deleted.");
+  const conflicts = await evaluateDowngradeGovernanceConflicts(workspaceId, selection.planId);
+  if (conflicts.length > 0) {
+    throw new BillingActionError(
+      `Plan change paused to protect existing financial governance controls: ${conflicts.map((c) => `${c.control} (${c.detail})`).join("; ")}. ${conflicts[0].resolution}`,
+    );
+  }
 }
 export async function termsForSelection(workspaceId:number,selection:Selection,applyLatest=false){
   const {rows:[current]}=await pool.query("SELECT * FROM billing_workspace_subscriptions WHERE workspace_id=$1",[workspaceId]);
@@ -221,8 +228,17 @@ export async function portal(workspaceId:number){
 export async function providerBilling(workspaceId:number):Promise<ProviderBilling>{
   const checkoutAllowed=await customerCheckoutAllowed(workspaceId);
   const plans=[];
-  for(const planId of ["individual","business"] as const){try{const terms=await resolveTerms(workspaceId,planId);quoteTotal(terms,{planId,interval:"monthly",additionalSeats:0,additionalTenants:0});
-    plans.push({planId,label:planId==="individual"?"Individual":"Business",pricing:terms.pricing,termsKey:terms.key});}catch{/* unconfigured plans are not published offers */}}
+  const planLabels: Record<PlanId, string> = {
+    starter: "Starter",
+    growth: "Growth",
+    pro: "Multi-Location / Pro",
+    enterprise: "Enterprise / PE",
+    consultant_partner: "Consultant Partner",
+    individual: "Individual (Legacy)",
+    business: "Business (Legacy)",
+  };
+  for(const planId of ["starter","growth","pro","consultant_partner","individual","business"] as const){try{const terms=await resolveTerms(workspaceId,planId);quoteTotal(terms,{planId,interval:"monthly",additionalSeats:0,additionalTenants:0});
+    plans.push({planId,label:planLabels[planId],pricing:terms.pricing,termsKey:terms.key});}catch{/* unconfigured plans are not published offers */}}
   const {rows:[row]}=await pool.query("SELECT * FROM billing_workspace_subscriptions WHERE workspace_id=$1",[workspaceId]);
   const {rows:[intent]}=await pool.query("SELECT state FROM billing_checkout_intents WHERE workspace_id=$1",[workspaceId]);
   const {rows:[reconciliation]}=await pool.query("SELECT last_error FROM billing_reconciliation WHERE workspace_id=$1",[workspaceId]);

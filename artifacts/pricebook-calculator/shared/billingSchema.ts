@@ -5,6 +5,8 @@ import type { PriceDefinition } from "./billing";
 export const billingPlans = pgTable("billing_plans", {
   id: text("id").primaryKey(), label: text("label").notNull(),
   available: boolean("available").notNull().default(false),
+  tierOrder: integer("tier_order").notNull().default(100),
+  isLegacy: boolean("is_legacy").notNull().default(false),
 });
 export const billingPriceVersions = pgTable("billing_price_versions", {
   id: serial("id").primaryKey(), planId: text("plan_id").notNull().references(()=>billingPlans.id),

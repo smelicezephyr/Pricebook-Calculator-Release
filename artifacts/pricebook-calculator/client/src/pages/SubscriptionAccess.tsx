@@ -10,6 +10,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useAuth } from "@/contexts/AuthContext";
 import { errorText } from "@/lib/platformAdmin";
 import WorkspaceStripeBilling from "@/components/billing/WorkspaceStripeBilling";
+import CommercialPricingCatalog from "@/components/billing/CommercialPricingCatalog";
 import { getCustomerBilling, switchBillingWorkspace, createBillingWorkspace, type CustomerBilling } from "@/lib/billing";
 
 const ROOT = import.meta.env.BASE_URL.replace(/\/$/, "") + "/";
@@ -112,6 +113,8 @@ export default function SubscriptionAccess() {
                   </p>
                 </section>
               )}
+
+              <CommercialPricingCatalog />
 
               <section className="rounded-2xl border border-border bg-card shadow-sm p-5 space-y-3">
                 <h2 className="text-sm font-semibold">Your workspaces</h2>

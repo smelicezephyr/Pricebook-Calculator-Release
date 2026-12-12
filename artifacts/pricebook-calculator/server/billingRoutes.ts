@@ -37,7 +37,7 @@ export function registerBillingAdmin(app:Express){
   router.use(requireSuperAdmin,platformCsrf,(_req,res,next)=>{res.setHeader("Cache-Control","no-store");next();});
   router.get("/",asyncRoute(async(_req,res)=>{
     const [plans,versions,workspaces,subscriptions,agreements,audit,launch]=await Promise.all([
-      pool.query("SELECT * FROM billing_plans ORDER BY CASE id WHEN 'individual' THEN 1 WHEN 'business' THEN 2 ELSE 3 END"),
+      pool.query("SELECT * FROM billing_plans ORDER BY tier_order ASC, id ASC"),
       pool.query("SELECT * FROM billing_price_versions WHERE pricing_mode=$1 ORDER BY revision DESC",[pricingMode()]),
       pool.query("SELECT w.id,w.name,u.email owner_email FROM workspaces w JOIN users u ON u.id=w.owner_user_id ORDER BY w.name"),
       pool.query(`SELECT s.*,w.name workspace_name,u.email owner_email
@@ -54,12 +54,16 @@ export function registerBillingAdmin(app:Express){
     };
     res.json({
       pricingMode:pricingMode(),
-      plans:plans.rows.map(p=>({...p,versions:versions.rows.filter(v=>v.plan_id===p.id).map(camel)})),
+      plans:plans.rows.map(p=>({...camel(p),versions:versions.rows.filter(v=>v.plan_id===p.id).map(camel)})),
       workspaces:workspaces.rows.map(camel),subscriptions:subscriptions.rows.map(camel),
       agreements:agreements.rows.map(camel),audit:audit.rows.map(camel),
       launch:camel(launch.rows[0]),
       stripe:{connected:stripeRuntime.connected,mode:"test",message:stripeRuntime.message},
       metrics:{activeSubscriptions:subscriptions.rows.filter(s=>s.status==="active").length,
+        starter:subscriptions.rows.filter(s=>s.plan_id==="starter"&&s.status!=="none").length,
+        growth:subscriptions.rows.filter(s=>s.plan_id==="growth"&&s.status!=="none").length,
+        pro:subscriptions.rows.filter(s=>s.plan_id==="pro"&&s.status!=="none").length,
+        consultantPartner:subscriptions.rows.filter(s=>s.plan_id==="consultant_partner"&&s.status!=="none").length,
         individual:subscriptions.rows.filter(s=>s.plan_id==="individual"&&s.status!=="none").length,
         business:subscriptions.rows.filter(s=>s.plan_id==="business"&&s.status!=="none").length,
         enterprise:subscriptions.rows.filter(s=>s.status==="enterprise_provisioned").length,
@@ -67,7 +71,7 @@ export function registerBillingAdmin(app:Express){
         mrrCents:stripeRuntime.syncReady?Math.round(paid.reduce((n,s)=>n+recurring(s)/(s.billing_interval==="annual"?12:1),0)):null,
         arrCents:stripeRuntime.syncReady?paid.reduce((n,s)=>n+recurring(s)*(s.billing_interval==="annual"?1:12),0):null},
       readiness:[
-        {id:"pricing",label:"Configured plan pricing",state:["individual","business"].every(p=>approved.some(v=>v.plan_id===p))?"passed":"pending",detail:"Both self-service plans need explicitly approved monthly/annual prices and allowances."},
+        {id:"pricing",label:"Configured plan pricing",state:(["starter","growth","pro"].every(p=>approved.some(v=>v.plan_id===p))||["individual","business"].every(p=>approved.some(v=>v.plan_id===p)))?"passed":"pending",detail:"Self-service plans (Starter, Growth, Multi-Location / Pro) need explicitly approved monthly/annual prices and allowances."},
         {id:"stripe",label:"Stripe test integration and verified webhooks",state:stripeRuntime.syncReady&&stripeRuntime.webhookReady?"passed":"blocked",detail:stripeRuntime.message},
         {id:"checkout",label:"Checkout, renewals and billing recovery",state:"pending",detail:"Provider-backed tests must pass before launch."},
         {id:"collaboration",label:"Invitations and concurrent seat/tenant licensing",state:"pending",detail:"Collaboration and licensing verification remains a later implementation phase."},
