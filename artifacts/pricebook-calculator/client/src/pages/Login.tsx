@@ -55,9 +55,12 @@ export default function Login({
             </p>
           </div>
 
-          <p className="text-xs text-slate-400">
-            Pricing tools for service businesses
-          </p>
+          <div className="flex items-center justify-between text-xs text-slate-400">
+            <span>Pricing tools for service businesses</span>
+            <a href="/pricing" className="font-medium text-blue-200 hover:text-white underline underline-offset-2" data-testid="link-login-pricing">
+              View pricing plans
+            </a>
+          </div>
         </section>
 
         <section className="flex items-center justify-center p-6 sm:p-10 lg:p-14">

@@ -45,6 +45,23 @@ export async function initializeBillingFoundation() {
   await pool.query(`ALTER TABLE tenant_labor_rates ADD COLUMN IF NOT EXISTS active_tech_count integer`);
   await pool.query(`ALTER TABLE tenant_labor_rates ADD COLUMN IF NOT EXISTS missing_rate_tech_count integer`);
   await pool.query(`ALTER TABLE tenant_labor_rates ADD COLUMN IF NOT EXISTS zero_rate_tech_count integer`);
+  // Phase 5 Completion: Managed pricebook item capacity, priority queue tiers, and one-time onboarding tracking
+  await pool.query(`CREATE TABLE IF NOT EXISTS managed_pricebook_items (
+    id serial PRIMARY KEY,
+    workspace_id integer NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    tenant_id integer NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    external_service_id text NOT NULL,
+    status text NOT NULL DEFAULT 'reserved',
+    first_operation_type text NOT NULL DEFAULT 'create',
+    last_operation_at timestamp with time zone NOT NULL DEFAULT now(),
+    created_at timestamp with time zone NOT NULL DEFAULT now()
+  )`);
+  await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS managed_pricebook_items_ws_tenant_svc_uidx ON managed_pricebook_items (workspace_id, tenant_id, external_service_id)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS managed_pricebook_items_ws_status_idx ON managed_pricebook_items (workspace_id, status)`);
+  await pool.query(`ALTER TABLE push_history ADD COLUMN IF NOT EXISTS priority_tier integer NOT NULL DEFAULT 0`);
+  await pool.query(`ALTER TABLE push_history ADD COLUMN IF NOT EXISTS effective_plan_id text`);
+  await pool.query(`ALTER TABLE billing_workspace_subscriptions ADD COLUMN IF NOT EXISTS onboarding_fee_billed_at timestamp with time zone`);
+  await pool.query(`ALTER TABLE billing_workspace_subscriptions ADD COLUMN IF NOT EXISTS onboarding_fee_amount_cents integer`);
   // Preserve existing single-workspace member permissions, never copy them to new memberships.
   await pool.query(`UPDATE workspace_memberships m SET app_role=u.role,push_permission=u.push_permission
     FROM users u WHERE u.id=m.user_id AND m.role='member' AND m.app_role IS NULL
@@ -154,8 +171,8 @@ export const enforceWorkspaceSubscription:RequestHandler=async(req,res,next)=>{
     const customerPreview=!!preview&&preview.workspaceId===req.workspace.id&&preview.expiresAt>Date.now();
     req.entitlements=await workspaceEntitlements(req.workspace.id,
       req.user.platformRole==="super_admin"&&req.user.appStatus==="active",customerPreview);
-    // Only self-account, workspace selection and billing recovery remain available unpaid.
-    if(/^\/(auth(?:\/|$)|billing(?:\/|$)|version$|__clerk(?:\/|$))/.test(req.path))return next();
+    // Only public pricing, self-account, workspace selection and billing recovery remain available unpaid.
+    if(/^\/(auth(?:\/|$)|billing(?:\/|$)|public(?:\/|$)|version$|__clerk(?:\/|$))/.test(req.path))return next();
     if(!req.entitlements.hasAccess)return res.status(402).json({code:"workspace_subscription_required",message:req.entitlements.reason,workspaceId:req.workspace.id});
     if(!req.entitlements.administratorExempt&&req.method==="POST"&&req.path==="/tenants" &&
       (req.entitlements.tenantLimit===null||req.entitlements.tenantsUsed>=req.entitlements.tenantLimit)){

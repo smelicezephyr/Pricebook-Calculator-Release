@@ -26,6 +26,22 @@ import {
 } from "./externalTenantLock";
 import { classifyError } from "./pushQueue";
 import { getCachedTechRate, getStaleCachedTechRate, setCachedTechRate, clearCachedTechRate, TECH_RATE_CACHE_TTL_MS, MAX_STALE_TECH_RATE_AGE_MS } from "./techRateCache";
+import {
+  reserveManagedItemCapacity,
+  markManagedItemActive,
+  markManagedItemAmbiguous,
+  releaseManagedItemReservations,
+  getManagedItemUsage,
+} from "./managedItemCapacity";
+import {
+  COMMERCIAL_CATALOG_VERSION,
+  COMMERCIAL_PLAN_CATALOG,
+  COMMERCIAL_FEATURE_COMPARISON,
+  COMMERCIAL_PRICING_FAQS,
+  GUIDED_ONBOARDING_POLICY,
+  resolveOnboardingFeeEligibility,
+  planIdSchema,
+} from "@shared/billing";
 import { registerWorkspaceRoutes } from "./workspaceRoutes";
 import { encryptCredential } from "./credentialEncryption";
 import { requireWorkspaceOwner } from "./workspaceAuth";
@@ -164,6 +180,144 @@ export async function registerRoutes(
     }
     if (req.path.includes("backfill")) return res.status(410).json({ message: "Legacy global backfills are not available in private workspaces." });
     next();
+  });
+
+  // ── Public Commercial Pricing & Server-Authoritative Plan Selection Intent ──
+  // Accessible without authentication. Uses the authoritative COMMERCIAL_PLAN_CATALOG
+  // and live read-only launch flags (never exposes credentials or activates Stripe Checkout).
+  app.get("/api/public/pricing", async (_req, res) => {
+    try {
+      const { rows: [launch] } = await pool.query(
+        `SELECT public_registration_open, customer_checkout_enabled, live_billing_enabled, production_enforcement_enabled
+         FROM billing_launch_state WHERE id = 1`,
+      );
+      res.setHeader("Cache-Control", "no-store");
+      res.json({
+        catalogVersion: COMMERCIAL_CATALOG_VERSION,
+        plans: COMMERCIAL_PLAN_CATALOG,
+        featureComparison: COMMERCIAL_FEATURE_COMPARISON,
+        guidedOnboarding: GUIDED_ONBOARDING_POLICY,
+        faqs: COMMERCIAL_PRICING_FAQS,
+        launch: {
+          publicRegistrationOpen: Boolean(launch?.public_registration_open),
+          customerCheckoutEnabled: Boolean(launch?.customer_checkout_enabled),
+          liveBillingEnabled: Boolean(launch?.live_billing_enabled),
+          productionEnforcementEnabled: Boolean(launch?.production_enforcement_enabled),
+        },
+      });
+    } catch (err: any) {
+      res.status(500).json({ message: "Unable to load commercial pricing catalog." });
+    }
+  });
+
+  // Validates a pricing selection strictly server-side (never trusts client-supplied amounts or Stripe price IDs).
+  // When commercial launch controls are closed, blocks Checkout creation with an explicit availability notice.
+  app.post("/api/public/pricing/intent", async (req, res) => {
+    try {
+      const schema = z.object({
+        planId: planIdSchema,
+        catalogVersion: z.string().min(1),
+        interval: z.enum(["monthly", "annual"]),
+        additionalTenants: z.number().int().min(0).max(500).default(0),
+        includeOnboarding: z.boolean().default(false),
+        onboardingFeeCents: z.number().int().min(0).max(150000).optional(),
+      }).strict();
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          code: "invalid_pricing_selection",
+          message: parsed.error.errors[0]?.message ?? "Invalid plan selection.",
+        });
+      }
+      const { planId, catalogVersion, interval, additionalTenants, includeOnboarding, onboardingFeeCents } = parsed.data;
+      if (catalogVersion !== COMMERCIAL_CATALOG_VERSION) {
+        return res.status(409).json({
+          code: "catalog_version_mismatch",
+          message: `Pricing catalog version '${catalogVersion}' is outdated. Refresh to load '${COMMERCIAL_CATALOG_VERSION}'.`,
+          currentCatalogVersion: COMMERCIAL_CATALOG_VERSION,
+        });
+      }
+      if (!(planId in COMMERCIAL_PLAN_CATALOG)) {
+        return res.status(400).json({
+          code: "legacy_plan_not_self_serve",
+          message: "Legacy plans are not available for new self-service subscriptions.",
+        });
+      }
+      const spec = COMMERCIAL_PLAN_CATALOG[planId as keyof typeof COMMERCIAL_PLAN_CATALOG];
+      if (spec.purchaseModel !== "self_service") {
+        return res.status(409).json({
+          code: "negotiated_plan_required",
+          message:
+            spec.purchaseModel === "negotiated"
+              ? "Enterprise / PE subscriptions require a negotiated agreement. Contact our team to scope your multi-brand deployment."
+              : "Consultant Partner enrollment is approval-based ($399/mo base + $75/mo per authorized client ServiceTitan tenant).",
+        });
+      }
+      if (additionalTenants > 0 && planId !== "pro") {
+        return res.status(400).json({
+          code: "additional_tenants_not_supported",
+          message: "Additional ServiceTitan tenant add-ons are available on Multi-Location / Pro subscriptions.",
+        });
+      }
+
+      const baseCents = interval === "annual" ? spec.annualBaseCents : spec.monthlyBaseCents;
+      const extraTenantRate = interval === "annual" ? spec.additionalTenantAnnualCents : spec.additionalTenantMonthlyCents;
+      if (baseCents === null) {
+        return res.status(400).json({ code: "interval_unavailable", message: `The ${interval} interval is not available for ${spec.label}.` });
+      }
+      const recurringTotalCents = baseCents + additionalTenants * (extraTenantRate ?? 0);
+      const onboarding = resolveOnboardingFeeEligibility({
+        planId,
+        interval,
+        includeOnboarding,
+        configuredFeeCents: onboardingFeeCents,
+      });
+      if (!onboarding.eligible) {
+        return res.status(400).json({ code: "invalid_onboarding_fee", message: onboarding.error ?? "Invalid onboarding selection." });
+      }
+
+      const { rows: [launch] } = await pool.query(
+        `SELECT public_registration_open, customer_checkout_enabled FROM billing_launch_state WHERE id = 1`,
+      );
+      const checkoutOpen = Boolean(launch?.public_registration_open && launch?.customer_checkout_enabled);
+      const resolvedSelection = {
+        planId,
+        catalogVersion: COMMERCIAL_CATALOG_VERSION,
+        interval,
+        includedTenants: spec.includedTenants,
+        additionalTenants,
+        totalTenants: spec.includedTenants + additionalTenants,
+        recurringTotalCents,
+        onboarding,
+      };
+      if (!checkoutOpen) {
+        return res.status(403).json({
+          code: "checkout_closed",
+          message: "Public registration and self-service Checkout are currently closed during pre-launch validation. Existing workspace owners may sign in to view workspace billing.",
+          resolvedSelection,
+        });
+      }
+
+      return res.json({
+        ready: true,
+        resolvedSelection,
+        nextPath: `/subscription?plan=${encodeURIComponent(planId)}&interval=${encodeURIComponent(interval)}&additionalTenants=${additionalTenants}&catalogVersion=${encodeURIComponent(COMMERCIAL_CATALOG_VERSION)}`,
+      });
+    } catch (err: any) {
+      res.status(500).json({ message: "Unable to validate pricing selection." });
+    }
+  });
+
+  // Administrator usage visibility for distinct managed ServiceTitan pricebook items
+  app.get("/api/billing/managed-items/usage", requireAuth, async (req, res) => {
+    try {
+      if (!req.workspace) return res.status(403).json({ message: "Workspace access required." });
+      const limit = req.entitlements?.administratorExempt ? null : (req.entitlements?.features?.pricebookItemLimit ?? null);
+      const usage = await getManagedItemUsage(req.workspace.id, limit);
+      res.json(usage);
+    } catch (err: any) {
+      res.status(500).json({ message: "Unable to retrieve managed pricebook item usage." });
+    }
   });
 
   // ── Google OAuth ────────────────────────────────────────────────────────────
@@ -1955,8 +2109,12 @@ export async function registerRoutes(
     }
     const tenantId = Number(req.params.tenantId);
     const serviceId = Number(req.params.serviceId);
-    if (isNaN(tenantId) || isNaN(serviceId)) {
+    if (isNaN(tenantId) || isNaN(serviceId) || !Number.isInteger(serviceId) || serviceId <= 0) {
       return res.status(400).json({ message: "Invalid ID" });
+    }
+    // Single-item endpoint scope verification: reject array/batch payloads so bulk operations cannot masquerade as single-item repricing
+    if (Array.isArray(req.body) || Array.isArray((req.body as any)?.serviceIds) || Array.isArray((req.body as any)?.items)) {
+      return res.status(400).json({ message: "This endpoint reprices a single ServiceTitan service item only." });
     }
     const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
@@ -1965,11 +2123,44 @@ export async function registerRoutes(
     if (!(await canAccessTenant(req, tenantId))) {
       return res.status(403).json({ message: "You don't have access to this tenant" });
     }
+
+    // Phase 5 Managed Pricebook Item Capacity: single-item repricing is allowed on Starter (and all plans),
+    // subject to distinct managed service limits (500 Starter, 5,000 Growth, unlimited Pro/Enterprise).
+    // Repricing an already managed service consumes 0 additional capacity.
+    const itemLimit = req.entitlements?.administratorExempt ? null : (req.entitlements?.features?.pricebookItemLimit ?? null);
+    const capacity = await reserveManagedItemCapacity({
+      workspaceId: req.workspace!.id,
+      tenantId,
+      externalServiceIds: [String(serviceId)],
+      limit: itemLimit,
+      operationType: "reprice",
+    });
+    if (!capacity.allowed) {
+      return res.status(409).json({
+        code: "managed_item_limit_reached",
+        message: capacity.message,
+        currentCount: capacity.currentCount,
+        limit: capacity.limit,
+      });
+    }
+
     try {
       const api = new ServiceTitanAPI(tenant);
       const updated = await api.updateService(serviceId, req.body);
+      await markManagedItemActive({
+        workspaceId: req.workspace!.id,
+        tenantId,
+        externalServiceId: String(serviceId),
+        operationType: "reprice",
+      });
       res.json(updated);
     } catch (err: any) {
+      const classified = classifyError(err);
+      if (classified.isAmbiguous) {
+        await markManagedItemAmbiguous({ workspaceId: req.workspace!.id, tenantId, externalServiceId: String(serviceId) });
+      } else {
+        await releaseManagedItemReservations({ workspaceId: req.workspace!.id, tenantId, externalServiceIds: capacity.newlyReserved });
+      }
       res.status(500).json({ message: err.message });
     }
   });
@@ -2067,6 +2258,24 @@ export async function registerRoutes(
       return res.status(400).json({ message: err.message });
     }
 
+    const itemLimit = req.entitlements?.administratorExempt ? null : (req.entitlements?.features?.pricebookItemLimit ?? null);
+    const provisionalKey = `pending-create:${Date.now()}:${validatedBody.code}`;
+    const capacity = await reserveManagedItemCapacity({
+      workspaceId: req.workspace!.id,
+      tenantId,
+      externalServiceIds: [provisionalKey],
+      limit: itemLimit,
+      operationType: "create",
+    });
+    if (!capacity.allowed) {
+      return res.status(409).json({
+        code: "managed_item_limit_reached",
+        message: capacity.message,
+        currentCount: capacity.currentCount,
+        limit: capacity.limit,
+      });
+    }
+
     const reservationAttempt = await acquireExternalTenantReservation({
       externalTenantId: tenant.tenantId,
       environment: (tenant as any).isIntegration ? "integration" : "production",
@@ -2077,6 +2286,7 @@ export async function registerRoutes(
       initiatedByUserId: req.user?.id ?? null,
     });
     if (!reservationAttempt.acquired) {
+      await releaseManagedItemReservations({ workspaceId: req.workspace!.id, tenantId, externalServiceIds: [provisionalKey] });
       return res.status(409).json({
         message:
           reservationAttempt.conflict.status === "ambiguous_reconciliation_required"
@@ -2088,21 +2298,34 @@ export async function registerRoutes(
     const { externalTenantKey, ownerToken } = reservationAttempt.reservation;
     try {
       if (!(await verifyExternalTenantReservation(externalTenantKey, ownerToken))) {
+        await releaseManagedItemReservations({ workspaceId: req.workspace!.id, tenantId, externalServiceIds: [provisionalKey] });
         return res.status(409).json({ message: "External tenant reservation ownership was lost before dispatch." });
       }
       const api = new ServiceTitanAPI(tenant);
       const service = await api.createService(validatedBody);
+      await releaseManagedItemReservations({ workspaceId: req.workspace!.id, tenantId, externalServiceIds: [provisionalKey] });
+      const createdId = (service as any)?.id;
+      if (createdId !== undefined && createdId !== null) {
+        await markManagedItemActive({
+          workspaceId: req.workspace!.id,
+          tenantId,
+          externalServiceId: String(createdId),
+          operationType: "create",
+        });
+      }
       await releaseExternalTenantReservation(externalTenantKey, ownerToken);
       res.status(201).json(service);
     } catch (err: any) {
       const classified = classifyError(err);
       if (classified.isAmbiguous) {
+        await markManagedItemAmbiguous({ workspaceId: req.workspace!.id, tenantId, externalServiceId: provisionalKey });
         await markExternalTenantReservationAmbiguous(
           externalTenantKey,
           ownerToken,
           `Ambiguous createService outcome: ${err.message}`,
         );
       } else {
+        await releaseManagedItemReservations({ workspaceId: req.workspace!.id, tenantId, externalServiceIds: [provisionalKey] });
         await releaseExternalTenantReservation(externalTenantKey, ownerToken);
       }
       console.error(`[CreateService] Error creating service:`, err.message);

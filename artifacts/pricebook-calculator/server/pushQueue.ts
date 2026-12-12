@@ -30,6 +30,8 @@ export const DEFAULT_LEASE_DURATION_MS = parseBoundedInt(
 );
 
 export const MAX_JOB_ATTEMPTS = 3;
+// Anti-starvation threshold: lower-tier jobs waiting longer than this receive priority parity
+export const DEFAULT_PRIORITY_STARVATION_GUARD_MS = 5 * 60 * 1000;
 
 // Stable advisory lock key for atomic push job claiming across autoscale instances
 const PUSH_CLAIM_LOCK_KEY = 948271;
@@ -476,11 +478,12 @@ class PushQueue extends EventEmitter {
    */
   async claimNextJob(
     workerId: string = this.workerId,
-    options?: { maxConcurrent?: number; leaseDurationMs?: number; now?: Date },
+    options?: { maxConcurrent?: number; leaseDurationMs?: number; now?: Date; starvationGuardMs?: number },
   ): Promise<ClaimedPushJob | null> {
     const maxConcurrent = options?.maxConcurrent ?? MAX_CONCURRENT_PUSHES;
     const leaseDurationMs = options?.leaseDurationMs ?? DEFAULT_LEASE_DURATION_MS;
     const now = options?.now ?? new Date();
+    const starvationGuardMs = options?.starvationGuardMs ?? DEFAULT_PRIORITY_STARVATION_GUARD_MS;
     const leaseExpiresAt = new Date(now.getTime() + leaseDurationMs);
 
     const client = await pool.connect();
@@ -511,10 +514,13 @@ class PushQueue extends EventEmitter {
         return null;
       }
 
-      // Fair workspace scheduling:
-      // 1. Prefer workspaces with fewer currently active jobs
-      // 2. Prefer workspaces whose most recent started_at is oldest (or never started)
-      // 3. FIFO within the same fairness tier
+      // Fair priority workspace scheduling with anti-starvation guard:
+      // 1. Prefer workspaces with fewer currently active jobs (per-workspace fairness)
+      // 2. Prefer Pro/Enterprise priority jobs (priority_tier > 0) UNLESS a lower-tier job has
+      //    waited longer than starvationGuardMs (prevents lower-tier starvation)
+      // 3. Prefer workspaces whose most recent started_at is oldest (or never started)
+      // 4. FIFO within the same fairness tier
+      const starvationCutoff = new Date(now.getTime() - starvationGuardMs);
       const { rows: candidates } = await client.query(
         `WITH active_jobs AS (
            SELECT ph.tenant_id, ph.workspace_id, t.tenant_id AS external_tenant_id
@@ -548,12 +554,17 @@ class PushQueue extends EventEmitter {
            )
          ORDER BY
            COALESCE(wac.active_cnt, 0) ASC,
+           CASE
+             WHEN COALESCE(ph.priority_tier, 0) > 0 THEN 1
+             WHEN ph.created_at <= $2 THEN 1
+             ELSE 0
+           END DESC,
            wls.last_started_at ASC NULLS FIRST,
            ph.created_at ASC,
            ph.id ASC
          LIMIT 1
          FOR UPDATE OF ph SKIP LOCKED`,
-        [now],
+        [now, starvationCutoff],
       );
 
       if (candidates.length === 0) {

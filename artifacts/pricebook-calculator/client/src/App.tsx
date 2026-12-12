@@ -33,6 +33,7 @@ import AdminUsers from "@/pages/AdminUsers";
 import AdminHistory from "@/pages/AdminHistory";
 import AdminDashboard from "@/pages/AdminDashboard";
 import Login from "@/pages/Login";
+import Pricing from "@/pages/Pricing";
 import Onboarding from "@/pages/Onboarding";
 import WorkspaceTeam from "@/pages/WorkspaceTeam";
 import AcceptInvitation from "@/pages/AcceptInvitation";
@@ -238,9 +239,14 @@ function Router() {
     return <AcceptInvitation />;
   }
 
+  if (location === "/pricing") {
+    return <Pricing />;
+  }
+
   if (!user) {
     return (
       <Switch>
+        <Route path="/pricing" component={Pricing} />
         <Route path="/sign-in/*?" component={SignInPage} />
         <Route path="/sign-up/*?" component={SignUpPage} />
         <Route path="/login">
