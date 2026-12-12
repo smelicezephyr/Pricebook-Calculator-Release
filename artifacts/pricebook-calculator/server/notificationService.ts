@@ -24,6 +24,19 @@ export const OPTIONAL_PREFERENCE_CATEGORIES = [
   "operational_alerts",
 ] as const;
 
+/** States that permanently hold or consume a development test-send budget reservation. */
+export const BUDGET_CONSUMING_STATES = [
+  "reserved",
+  "sending",
+  "accepted",
+  "delivered",
+  "deferred",
+  "failed",
+  "bounced",
+  "complained",
+  "reconciliation_required",
+] as const;
+
 function sha256(val: string): string {
   return createHash("sha256").update(val.trim().toLowerCase()).digest("hex");
 }
@@ -38,23 +51,37 @@ export function maskEmail(email: string): string {
 
 /**
  * Resolves server-side email delivery mode.
- * Production mode is HARD-LOCKED OFF during Phase 6C regardless of any frontend or header input.
+ * Production mode is HARD-LOCKED OFF regardless of any frontend, header, or admin input.
  */
 export function resolveEmailConfig() {
+  const isProductionEnv = process.env.NODE_ENV === "production";
   const rawMode = (process.env.EMAIL_DELIVERY_MODE ?? "suppressed").trim().toLowerCase();
   const effectiveMode: EmailDeliveryMode =
-    rawMode === "mock" || rawMode === "test_allowlist" ? rawMode : "suppressed";
+    isProductionEnv
+      ? "suppressed"
+      : rawMode === "mock" || rawMode === "test_allowlist"
+        ? rawMode
+        : "suppressed";
   const allowlist = (process.env.EMAIL_TEST_RECIPIENT_ALLOWLIST ?? "")
     .split(",")
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 
+  const fromAddress = process.env.RESEND_FROM_EMAIL?.trim() || PROPOSED_RESEND_FROM;
+  const fromEmailPart = fromAddress.match(/<([^>]+)>/)?.[1] ?? fromAddress;
+  const fromDomain = fromEmailPart.split("@")[1]?.toLowerCase() ?? "";
+  const replyToAddress = process.env.RESEND_REPLY_TO?.trim() || null;
+
   return {
+    isDevelopmentEnv: !isProductionEnv,
     apiKeyConfigured: Boolean(process.env.RESEND_API_KEY?.trim()),
     fromAddressConfigured: Boolean(process.env.RESEND_FROM_EMAIL?.trim()),
-    fromAddress: process.env.RESEND_FROM_EMAIL?.trim() || PROPOSED_RESEND_FROM,
-    replyToConfigured: Boolean(process.env.RESEND_REPLY_TO?.trim()),
-    replyToAddress: process.env.RESEND_REPLY_TO?.trim() || null,
+    fromAddress,
+    fromDomain,
+    senderDomainMatchesApproved: fromDomain === APPROVED_RESEND_DOMAIN,
+    replyToConfigured: Boolean(replyToAddress),
+    replyToAddress,
+    replyToMasked: replyToAddress ? maskEmail(replyToAddress) : null,
     webhookSecretConfigured: Boolean(process.env.RESEND_WEBHOOK_SECRET?.trim()),
     approvedDomain: APPROVED_RESEND_DOMAIN,
     domainVerificationStatus: (process.env.RESEND_DOMAIN_VERIFIED === "true" ? "verified_by_owner" : "unverified") as "verified_by_owner" | "unverified",
@@ -62,6 +89,7 @@ export function resolveEmailConfig() {
     productionDeliveryLocked: true,
     allowlistCount: allowlist.length,
     allowlist,
+    allowlistMasked: allowlist.map(maskEmail),
     maxTestSendBudget: MAX_PHASE6C_TEST_SENDS,
   };
 }
@@ -113,7 +141,7 @@ const defaultResendTransport: EmailTransport = {
       }
       return { ok: false, status: res.status, errorClass: `provider_4xx_${res.status}`, retryable: false };
     } catch {
-      // Network timeout or ambiguous failure: never blindly resend without reconciliation
+      // Network timeout or ambiguous failure: retain reservation and require reconciliation
       return { ok: false, status: 0, errorClass: "ambiguous_network_error", retryable: false };
     }
   },
@@ -124,19 +152,48 @@ export function setEmailTransportForTests(transport: EmailTransport | null) {
   activeTransport = transport ?? defaultResendTransport;
 }
 
-/**
- * Calculates exponential backoff with deterministic jitter cap for transient retryable failures.
- */
 export function computeRetryDelayMs(attemptCount: number): number {
   const baseMs = 5_000;
-  const exp = Math.min(600_000, baseMs * Math.pow(2, Math.max(0, attemptCount - 1)));
-  return exp;
+  return Math.min(600_000, baseMs * Math.pow(2, Math.max(0, attemptCount - 1)));
 }
 
 /**
- * Durable PostgreSQL outbox scheduling with idempotent business_event_key,
- * suppression-list checking, allowlist enforcement, test-send budget protection,
- * and strict historical suppressed-job lock (allow_auto_replay = false).
+ * Queries server-authoritative test-send budget metrics for a given environment scope.
+ * Never substitutes total outbox record count for consumed test capacity.
+ */
+export async function getTestBudgetSummary(environmentScope = "development") {
+  const { rows: [row] } = await pool.query(
+    `SELECT
+       COUNT(*) FILTER (WHERE delivery_mode = 'test_allowlist' AND state = ANY($2::text[]))::int AS reserved_or_consumed,
+       COUNT(*) FILTER (WHERE delivery_mode = 'test_allowlist' AND state = 'accepted')::int AS accepted_count,
+       COUNT(*) FILTER (WHERE delivery_mode = 'test_allowlist' AND state = 'delivered')::int AS delivered_count,
+       COUNT(*) FILTER (WHERE delivery_mode = 'test_allowlist' AND state = 'failed')::int AS failed_count,
+       COUNT(*) FILTER (WHERE delivery_mode = 'test_allowlist' AND state = 'reconciliation_required')::int AS reconciliation_required_count
+     FROM notification_outbox
+     WHERE environment = $1`,
+    [environmentScope, [...BUDGET_CONSUMING_STATES]],
+  );
+  const reservedOrConsumed = Number(row?.reserved_or_consumed ?? 0);
+  return {
+    totalAuthorizedBudget: MAX_PHASE6C_TEST_SENDS,
+    reservedOrConsumed,
+    remaining: Math.max(0, MAX_PHASE6C_TEST_SENDS - reservedOrConsumed),
+    acceptedCount: Number(row?.accepted_count ?? 0),
+    deliveredCount: Number(row?.delivered_count ?? 0),
+    failedCount: Number(row?.failed_count ?? 0),
+    reconciliationRequiredCount: Number(row?.reconciliation_required_count ?? 0),
+  };
+}
+
+/**
+ * Durable PostgreSQL outbox scheduling with ATOMIC database-level budget enforcement:
+ * - Transaction-scoped `pg_advisory_xact_lock` serializes budget check + reservation across
+ *   concurrent requests, processes, workflow restarts, and separate DB connections.
+ * - Transaction commits BEFORE any external network call (lock is never held during I/O).
+ * - Duplicate business_event_key never consumes a second reservation.
+ * - Failed, deferred, and reconciliation_required rows retain their reservation permanently.
+ * - Suppressed and mock notifications never consume the actual test-send budget.
+ * - Fails closed if the DB reservation cannot be established.
  */
 export async function scheduleNotification(params: {
   businessEventKey: string;
@@ -145,15 +202,24 @@ export async function scheduleNotification(params: {
   templateData: Record<string, unknown>;
   correlationId?: string;
   overrideModeForTest?: EmailDeliveryMode;
+  environmentScopeForTest?: string;
 }): Promise<{
   outboxId: number;
   duplicate: boolean;
+  reservedBudget: boolean;
   state: string;
   deliveryMode: EmailDeliveryMode;
   providerMessageId: string | null;
   errorClass: string | null;
 }> {
   const cfg = resolveEmailConfig();
+  const envScope = params.environmentScopeForTest ?? "development";
+
+  // Hard-block production environment unconditionally
+  if (!cfg.isDevelopmentEnv && !params.environmentScopeForTest) {
+    throw new Error("Transactional email delivery is disabled in production.");
+  }
+
   const mode = params.overrideModeForTest && params.overrideModeForTest !== "production"
     ? params.overrideModeForTest
     : cfg.deliveryMode;
@@ -161,112 +227,178 @@ export async function scheduleNotification(params: {
   const recipientHash = sha256(recipientNorm);
   const masked = maskEmail(recipientNorm);
 
-  // Check idempotent business_event_key first
-  const { rows: [existing] } = await pool.query(
-    `SELECT id, state, delivery_mode, provider_message_id, last_error_class
-     FROM notification_outbox WHERE business_event_key = $1`,
-    [params.businessEventKey],
-  );
-  if (existing) {
-    return {
-      outboxId: existing.id,
-      duplicate: true,
-      state: existing.state,
-      deliveryMode: existing.delivery_mode,
-      providerMessageId: existing.provider_message_id,
-      errorClass: existing.last_error_class,
-    };
-  }
-
-  // Check bounce/complaint suppression list before attempting any delivery
-  const { rows: [suppressedRecipient] } = await pool.query(
-    `SELECT reason FROM notification_suppression_list WHERE recipient_hash = $1 AND resolved_at IS NULL`,
-    [recipientHash],
-  );
-  if (suppressedRecipient) {
-    const { rows: [ins] } = await pool.query(
-      `INSERT INTO notification_outbox (
-         business_event_key, notification_type, recipient_email_masked, recipient_hash,
-         template_version, environment, delivery_mode, state, last_error_class, correlation_id, allow_auto_replay
-       )
-       VALUES ($1, $2, $3, $4, $5, 'development', $6, 'suppressed', $7, $8, false)
-       RETURNING id`,
-      [params.businessEventKey, params.notificationType, masked, recipientHash, EMAIL_TEMPLATE_VERSION, mode, `recipient_${suppressedRecipient.reason}`, params.correlationId ?? null],
+  // Non-budget paths (suppressed / mock) still deduplicate on business_event_key
+  if (mode === "suppressed" || mode === "mock") {
+    const { rows: [existing] } = await pool.query(
+      `SELECT id, state, delivery_mode, provider_message_id, last_error_class
+       FROM notification_outbox WHERE business_event_key = $1`,
+      [params.businessEventKey],
     );
-    return { outboxId: ins.id, duplicate: false, state: "suppressed", deliveryMode: mode, providerMessageId: null, errorClass: `recipient_${suppressedRecipient.reason}` };
-  }
+    if (existing) {
+      return {
+        outboxId: existing.id,
+        duplicate: true,
+        reservedBudget: false,
+        state: existing.state,
+        deliveryMode: existing.delivery_mode,
+        providerMessageId: existing.provider_message_id,
+        errorClass: existing.last_error_class,
+      };
+    }
 
-  // Suppressed mode (default in dev): persist durably with allow_auto_replay = false so future credential activation NEVER replays it
-  if (mode === "suppressed") {
-    const { rows: [ins] } = await pool.query(
-      `INSERT INTO notification_outbox (
-         business_event_key, notification_type, recipient_email_masked, recipient_hash,
-         template_version, environment, delivery_mode, state, correlation_id, allow_auto_replay
-       )
-       VALUES ($1, $2, $3, $4, $5, 'development', 'suppressed', 'suppressed', $6, false)
-       RETURNING id`,
-      [params.businessEventKey, params.notificationType, masked, recipientHash, EMAIL_TEMPLATE_VERSION, params.correlationId ?? null],
+    const { rows: [suppressedRecipient] } = await pool.query(
+      `SELECT reason FROM notification_suppression_list WHERE recipient_hash = $1 AND resolved_at IS NULL`,
+      [recipientHash],
     );
-    return { outboxId: ins.id, duplicate: false, state: "suppressed", deliveryMode: "suppressed", providerMessageId: null, errorClass: null };
-  }
+    if (suppressedRecipient) {
+      const { rows: [ins] } = await pool.query(
+        `INSERT INTO notification_outbox (
+           business_event_key, notification_type, recipient_email_masked, recipient_hash,
+           template_version, environment, delivery_mode, state, last_error_class, correlation_id, allow_auto_replay
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'suppressed', $8, $9, false)
+         RETURNING id`,
+        [params.businessEventKey, params.notificationType, masked, recipientHash, EMAIL_TEMPLATE_VERSION, envScope, mode, `recipient_${suppressedRecipient.reason}`, params.correlationId ?? null],
+      );
+      return { outboxId: ins.id, duplicate: false, reservedBudget: false, state: "suppressed", deliveryMode: mode, providerMessageId: null, errorClass: `recipient_${suppressedRecipient.reason}` };
+    }
 
-  const rendered = renderEmailTemplate(params.notificationType, params.templateData);
+    if (mode === "suppressed") {
+      const { rows: [ins] } = await pool.query(
+        `INSERT INTO notification_outbox (
+           business_event_key, notification_type, recipient_email_masked, recipient_hash,
+           template_version, environment, delivery_mode, state, correlation_id, allow_auto_replay
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, 'suppressed', 'suppressed', $7, false)
+         RETURNING id`,
+        [params.businessEventKey, params.notificationType, masked, recipientHash, EMAIL_TEMPLATE_VERSION, envScope, params.correlationId ?? null],
+      );
+      return { outboxId: ins.id, duplicate: false, reservedBudget: false, state: "suppressed", deliveryMode: "suppressed", providerMessageId: null, errorClass: null };
+    }
 
-  // Mock mode: render and verify template + persist durable outbox without external network calls
-  if (mode === "mock") {
+    // mock mode
+    const rendered = renderEmailTemplate(params.notificationType, params.templateData);
     const mockId = `mock_${sha256(params.businessEventKey).slice(0, 12)}`;
     const { rows: [ins] } = await pool.query(
       `INSERT INTO notification_outbox (
          business_event_key, notification_type, recipient_email_masked, recipient_hash,
          template_version, environment, delivery_mode, state, attempt_count, provider_message_id, correlation_id, allow_auto_replay
        )
-       VALUES ($1, $2, $3, $4, $5, 'development', 'mock', 'accepted', 1, $6, $7, false)
+       VALUES ($1, $2, $3, $4, $5, $6, 'mock', 'accepted', 1, $7, $8, false)
        RETURNING id`,
-      [params.businessEventKey, params.notificationType, masked, recipientHash, rendered.version, mockId, params.correlationId ?? null],
+      [params.businessEventKey, params.notificationType, masked, recipientHash, rendered.version, envScope, mockId, params.correlationId ?? null],
     );
-    return { outboxId: ins.id, duplicate: false, state: "accepted", deliveryMode: "mock", providerMessageId: mockId, errorClass: null };
+    return { outboxId: ins.id, duplicate: false, reservedBudget: false, state: "accepted", deliveryMode: "mock", providerMessageId: mockId, errorClass: null };
   }
 
-  // test_allowlist mode: strict allowlist + 5-message test-send budget enforcement
-  if (!cfg.allowlist.includes(recipientNorm)) {
-    const { rows: [ins] } = await pool.query(
+  // === test_allowlist MODE: ATOMIC DATABASE RESERVATION BEFORE ANY EXTERNAL PROVIDER CALL ===
+  const rendered = renderEmailTemplate(params.notificationType, params.templateData);
+  const lockKey = `notification-test-budget:${envScope}`;
+
+  let reservedOutboxId: number | null = null;
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [lockKey]);
+
+    // 1) Duplicate business_event_key returns existing row without consuming additional budget
+    const { rows: [existing] } = await client.query(
+      `SELECT id, state, delivery_mode, provider_message_id, last_error_class
+       FROM notification_outbox WHERE business_event_key = $1`,
+      [params.businessEventKey],
+    );
+    if (existing) {
+      await client.query("COMMIT");
+      return {
+        outboxId: existing.id,
+        duplicate: true,
+        reservedBudget: false,
+        state: existing.state,
+        deliveryMode: existing.delivery_mode,
+        providerMessageId: existing.provider_message_id,
+        errorClass: existing.last_error_class,
+      };
+    }
+
+    // 2) Server-side recipient allowlist check BEFORE consuming budget
+    if (!cfg.allowlist.includes(recipientNorm)) {
+      const { rows: [ins] } = await client.query(
+        `INSERT INTO notification_outbox (
+           business_event_key, notification_type, recipient_email_masked, recipient_hash,
+           template_version, environment, delivery_mode, state, last_error_class, correlation_id, allow_auto_replay
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, 'test_allowlist', 'suppressed', 'recipient_not_allowlisted', $7, false)
+         RETURNING id`,
+        [params.businessEventKey, params.notificationType, masked, recipientHash, rendered.version, envScope, params.correlationId ?? null],
+      );
+      await client.query("COMMIT");
+      return { outboxId: ins.id, duplicate: false, reservedBudget: false, state: "suppressed", deliveryMode: "test_allowlist", providerMessageId: null, errorClass: "recipient_not_allowlisted" };
+    }
+
+    // 3) Bounce/complaint suppression check BEFORE consuming budget
+    const { rows: [suppressedRecipient] } = await client.query(
+      `SELECT reason FROM notification_suppression_list WHERE recipient_hash = $1 AND resolved_at IS NULL`,
+      [recipientHash],
+    );
+    if (suppressedRecipient) {
+      const { rows: [ins] } = await client.query(
+        `INSERT INTO notification_outbox (
+           business_event_key, notification_type, recipient_email_masked, recipient_hash,
+           template_version, environment, delivery_mode, state, last_error_class, correlation_id, allow_auto_replay
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, 'test_allowlist', 'suppressed', $7, $8, false)
+         RETURNING id`,
+        [params.businessEventKey, params.notificationType, masked, recipientHash, rendered.version, envScope, `recipient_${suppressedRecipient.reason}`, params.correlationId ?? null],
+      );
+      await client.query("COMMIT");
+      return { outboxId: ins.id, duplicate: false, reservedBudget: false, state: "suppressed", deliveryMode: "test_allowlist", providerMessageId: null, errorClass: `recipient_${suppressedRecipient.reason}` };
+    }
+
+    // 4) Atomic cumulative budget check across ALL budget-consuming states (failed & reconciliation_required keep their slot)
+    const { rows: [budgetRow] } = await client.query(
+      `SELECT COUNT(*)::int AS used
+       FROM notification_outbox
+       WHERE environment = $1 AND delivery_mode = 'test_allowlist' AND state = ANY($2::text[])`,
+      [envScope, [...BUDGET_CONSUMING_STATES]],
+    );
+    if (Number(budgetRow?.used ?? 0) >= cfg.maxTestSendBudget) {
+      const { rows: [ins] } = await client.query(
+        `INSERT INTO notification_outbox (
+           business_event_key, notification_type, recipient_email_masked, recipient_hash,
+           template_version, environment, delivery_mode, state, last_error_class, correlation_id, allow_auto_replay
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, 'test_allowlist', 'suppressed', 'test_send_budget_exceeded', $7, false)
+         RETURNING id`,
+        [params.businessEventKey, params.notificationType, masked, recipientHash, rendered.version, envScope, params.correlationId ?? null],
+      );
+      await client.query("COMMIT");
+      return { outboxId: ins.id, duplicate: false, reservedBudget: false, state: "suppressed", deliveryMode: "test_allowlist", providerMessageId: null, errorClass: "test_send_budget_exceeded" };
+    }
+
+    // 5) Atomically insert 'reserved' row and COMMIT before releasing lock and calling provider!
+    const { rows: [row] } = await client.query(
       `INSERT INTO notification_outbox (
          business_event_key, notification_type, recipient_email_masked, recipient_hash,
-         template_version, environment, delivery_mode, state, last_error_class, correlation_id, allow_auto_replay
+         template_version, environment, delivery_mode, state, attempt_count, correlation_id, allow_auto_replay
        )
-       VALUES ($1, $2, $3, $4, $5, 'development', 'test_allowlist', 'suppressed', 'recipient_not_allowlisted', $6, false)
+       VALUES ($1, $2, $3, $4, $5, $6, 'test_allowlist', 'reserved', 0, $7, false)
        RETURNING id`,
-      [params.businessEventKey, params.notificationType, masked, recipientHash, rendered.version, params.correlationId ?? null],
+      [params.businessEventKey, params.notificationType, masked, recipientHash, rendered.version, envScope, params.correlationId ?? null],
     );
-    return { outboxId: ins.id, duplicate: false, state: "suppressed", deliveryMode: "test_allowlist", providerMessageId: null, errorClass: "recipient_not_allowlisted" };
+    reservedOutboxId = row.id;
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    // Fail closed: never invoke provider if database reservation failed
+    throw err;
+  } finally {
+    client.release();
   }
 
-  const { rows: [budgetRow] } = await pool.query(
-    `SELECT COUNT(*)::int AS sent
-     FROM notification_outbox
-     WHERE delivery_mode = 'test_allowlist' AND state IN ('accepted', 'delivered', 'sending', 'reconciliation_required')`,
-  );
-  if (Number(budgetRow?.sent ?? 0) >= cfg.maxTestSendBudget) {
-    const { rows: [ins] } = await pool.query(
-      `INSERT INTO notification_outbox (
-         business_event_key, notification_type, recipient_email_masked, recipient_hash,
-         template_version, environment, delivery_mode, state, last_error_class, correlation_id, allow_auto_replay
-       )
-       VALUES ($1, $2, $3, $4, $5, 'development', 'test_allowlist', 'suppressed', 'test_send_budget_exceeded', $6, false)
-       RETURNING id`,
-      [params.businessEventKey, params.notificationType, masked, recipientHash, rendered.version, params.correlationId ?? null],
-    );
-    return { outboxId: ins.id, duplicate: false, state: "suppressed", deliveryMode: "test_allowlist", providerMessageId: null, errorClass: "test_send_budget_exceeded" };
-  }
-
-  const { rows: [row] } = await pool.query(
-    `INSERT INTO notification_outbox (
-       business_event_key, notification_type, recipient_email_masked, recipient_hash,
-       template_version, environment, delivery_mode, state, attempt_count, correlation_id, allow_auto_replay
-     )
-     VALUES ($1, $2, $3, $4, $5, 'development', 'test_allowlist', 'sending', 1, $6, false)
-     RETURNING id`,
-    [params.businessEventKey, params.notificationType, masked, recipientHash, rendered.version, params.correlationId ?? null],
+  // === OUTSIDE TRANSACTION: Perform external provider call with Idempotency-Key ===
+  await pool.query(
+    `UPDATE notification_outbox SET state = 'sending', attempt_count = 1, updated_at = now() WHERE id = $1`,
+    [reservedOutboxId],
   );
 
   const sendResult = await activeTransport.send({
@@ -292,12 +424,13 @@ export async function scheduleNotification(params: {
     `UPDATE notification_outbox
      SET state = $2, provider_message_id = $3, last_error_class = $4, next_attempt_at = $5, updated_at = now()
      WHERE id = $1`,
-    [row.id, finalState, sendResult.messageId ?? null, sendResult.errorClass ?? null, nextAttempt],
+    [reservedOutboxId, finalState, sendResult.messageId ?? null, sendResult.errorClass ?? null, nextAttempt],
   );
 
   return {
-    outboxId: row.id,
+    outboxId: reservedOutboxId!,
     duplicate: false,
+    reservedBudget: true,
     state: finalState,
     deliveryMode: "test_allowlist",
     providerMessageId: sendResult.messageId ?? null,
@@ -306,9 +439,80 @@ export async function scheduleNotification(params: {
 }
 
 /**
- * Verifies Resend (Svix) HMAC-SHA256 webhook signatures with 5-minute replay tolerance.
- * Rejects unsigned, malformed, or expired webhook requests.
+ * Retries a previously reserved/deferred notification reusing the EXACT original outbox reservation
+ * and original provider Idempotency-Key (never consumes a second budget slot).
+ * Refuses to retry reconciliation_required, bounced, complained, or max_attempts-exhausted rows.
  */
+export async function retryReservedNotification(params: {
+  outboxId: number;
+  recipientEmail: string;
+  templateData: Record<string, unknown>;
+}): Promise<{
+  retried: boolean;
+  state: string;
+  attemptCount: number;
+  providerMessageId: string | null;
+  errorClass: string | null;
+}> {
+  const cfg = resolveEmailConfig();
+  const { rows: [row] } = await pool.query(
+    `SELECT * FROM notification_outbox WHERE id = $1`,
+    [params.outboxId],
+  );
+  if (!row) throw new Error("Outbox reservation not found.");
+  if (row.state !== "deferred" && row.state !== "reserved") {
+    return {
+      retried: false,
+      state: row.state,
+      attemptCount: Number(row.attempt_count),
+      providerMessageId: row.provider_message_id,
+      errorClass: "state_not_retryable",
+    };
+  }
+  if (Number(row.attempt_count) >= Number(row.max_attempts)) {
+    await pool.query(`UPDATE notification_outbox SET state = 'failed', last_error_class = 'max_attempts_exhausted', updated_at = now() WHERE id = $1`, [row.id]);
+    return { retried: false, state: "failed", attemptCount: Number(row.attempt_count), providerMessageId: null, errorClass: "max_attempts_exhausted" };
+  }
+
+  const nextAttemptCount = Number(row.attempt_count) + 1;
+  await pool.query(`UPDATE notification_outbox SET state = 'sending', attempt_count = $2, updated_at = now() WHERE id = $1`, [row.id, nextAttemptCount]);
+
+  const rendered = renderEmailTemplate(row.notification_type as NotificationType, params.templateData);
+  const sendResult = await activeTransport.send({
+    to: params.recipientEmail.trim().toLowerCase(),
+    from: cfg.fromAddress,
+    replyTo: cfg.replyToAddress,
+    subject: rendered.subject,
+    html: rendered.html,
+    text: rendered.text,
+    idempotencyKey: row.business_event_key,
+  });
+
+  const finalState = sendResult.ok
+    ? "accepted"
+    : sendResult.errorClass === "ambiguous_network_error"
+      ? "reconciliation_required"
+      : sendResult.retryable && nextAttemptCount < Number(row.max_attempts)
+        ? "deferred"
+        : "failed";
+  const nextRetryAt = finalState === "deferred" ? new Date(Date.now() + computeRetryDelayMs(nextAttemptCount)) : null;
+
+  await pool.query(
+    `UPDATE notification_outbox
+     SET state = $2, provider_message_id = COALESCE($3, provider_message_id), last_error_class = $4, next_attempt_at = $5, updated_at = now()
+     WHERE id = $1`,
+    [row.id, finalState, sendResult.messageId ?? null, sendResult.errorClass ?? null, nextRetryAt],
+  );
+
+  return {
+    retried: true,
+    state: finalState,
+    attemptCount: nextAttemptCount,
+    providerMessageId: sendResult.messageId ?? null,
+    errorClass: sendResult.errorClass ?? null,
+  };
+}
+
 export function verifyResendWebhookSignature(params: {
   rawBody: string;
   svixId: string | undefined;
@@ -343,9 +547,6 @@ export function verifyResendWebhookSignature(params: {
   return { valid: false, reason: "Invalid webhook signature." };
 }
 
-/**
- * Processes an authenticated Resend delivery webhook event idempotently.
- */
 export async function processResendDeliveryEvent(params: {
   providerEventId: string;
   eventType: string;
@@ -397,46 +598,108 @@ export async function processResendDeliveryEvent(params: {
 }
 
 export function registerNotificationRoutes(app: Express) {
-  // Platform Super Admin: Readiness status, templates, and masked delivery history
+  // Platform Super Admin: Full readiness, server-authoritative budget, warnings, templates & delivery audit history
   app.get("/api/platform-admin/notifications/status", requireSuperAdmin, async (_req, res) => {
     try {
       const cfg = resolveEmailConfig();
+      const budget = await getTestBudgetSummary("development");
+      const primaryRecipient = cfg.allowlist[0] ?? null;
+      let recipientSuppressed = false;
+      if (primaryRecipient) {
+        const { rows: [sup] } = await pool.query(
+          `SELECT id FROM notification_suppression_list WHERE recipient_hash = $1 AND resolved_at IS NULL`,
+          [sha256(primaryRecipient)],
+        );
+        recipientSuppressed = Boolean(sup);
+      }
+
       const { rows: history } = await pool.query(
         `SELECT id, business_event_key, notification_type, recipient_email_masked, template_version,
                 delivery_mode, state, attempt_count, provider_message_id, last_error_class, created_at, updated_at
-         FROM notification_outbox ORDER BY created_at DESC LIMIT 100`,
+         FROM notification_outbox
+         WHERE environment = 'development'
+         ORDER BY created_at DESC LIMIT 100`,
       );
       const { rows: [lastTest] } = await pool.query(
         `SELECT updated_at, provider_message_id FROM notification_outbox
-         WHERE delivery_mode = 'test_allowlist' AND state IN ('accepted', 'delivered')
+         WHERE environment = 'development' AND delivery_mode = 'test_allowlist' AND state IN ('accepted', 'delivered')
          ORDER BY updated_at DESC LIMIT 1`,
       );
+
+      const disabledReasons: string[] = [];
+      const warnings: string[] = [];
+      if (!cfg.isDevelopmentEnv) disabledReasons.push("Controlled testing is only permitted in the development environment.");
+      if (cfg.deliveryMode !== "test_allowlist") disabledReasons.push(`Delivery mode is currently '${cfg.deliveryMode}'. Change EMAIL_DELIVERY_MODE to 'test_allowlist' after owner approval to enable controlled testing.`);
+      if (!cfg.apiKeyConfigured) {
+        disabledReasons.push("RESEND_API_KEY is not configured in Replit Secrets.");
+        warnings.push("Add a domain-scoped sending-only RESEND_API_KEY to Replit Secrets.");
+      }
+      if (!cfg.fromAddressConfigured || !cfg.senderDomainMatchesApproved) {
+        disabledReasons.push(`Sender address must use approved domain ${cfg.approvedDomain}.`);
+        warnings.push(`Configure RESEND_FROM_EMAIL using @${cfg.approvedDomain}.`);
+      }
+      if (cfg.domainVerificationStatus !== "verified_by_owner") {
+        disabledReasons.push("Sending domain verification has not been confirmed (RESEND_DOMAIN_VERIFIED=true).");
+        warnings.push("Verify DNS records for notify.pricebook-calc.com in Resend and set RESEND_DOMAIN_VERIFIED=true.");
+      }
+      if (cfg.allowlistCount !== 1) {
+        disabledReasons.push("Exactly one approved test recipient must be configured in EMAIL_TEST_RECIPIENT_ALLOWLIST.");
+        warnings.push("Configure a single owner-controlled test recipient in EMAIL_TEST_RECIPIENT_ALLOWLIST.");
+      }
+      if (recipientSuppressed) disabledReasons.push("The approved test recipient is currently on the bounce/complaint suppression list.");
+      if (budget.remaining <= 0) disabledReasons.push(`Cumulative development test budget (${budget.totalAuthorizedBudget}) is exhausted.`);
+      if (!cfg.webhookSecretConfigured) {
+        warnings.push("RESEND_WEBHOOK_SECRET is not configured. Outbound connectivity tests work without it, but verified delivery/bounce webhook reporting requires webhook setup.");
+      }
+
       res.json({
         readiness: {
+          isDevelopmentEnv: cfg.isDevelopmentEnv,
           apiKeyConfigured: cfg.apiKeyConfigured,
           fromAddressConfigured: cfg.fromAddressConfigured,
           fromAddress: cfg.fromAddress,
+          senderDomainMatchesApproved: cfg.senderDomainMatchesApproved,
           approvedDomain: cfg.approvedDomain,
           domainVerificationStatus: cfg.domainVerificationStatus,
+          domainVerificationNote:
+            cfg.domainVerificationStatus === "verified_by_owner"
+              ? "Confirmed by owner configuration (not independently queried via Resend admin API; sending-only key preserved)."
+              : "Not yet verified.",
           replyToConfigured: cfg.replyToConfigured,
-          replyToAddress: cfg.replyToAddress,
+          replyToMasked: cfg.replyToMasked,
           webhookSecretConfigured: cfg.webhookSecretConfigured,
-          testRecipientConfigured: cfg.allowlistCount > 0,
+          testRecipientConfigured: cfg.allowlistCount === 1,
+          testRecipientMasked: cfg.allowlistMasked[0] ?? null,
+          testRecipientSuppressed: recipientSuppressed,
           deliveryMode: cfg.deliveryMode,
           productionDeliveryLocked: true,
           maxTestSendBudget: cfg.maxTestSendBudget,
+          canSendControlledTest: disabledReasons.length === 0,
+          disabledReasons,
+          warnings,
           lastSuccessfulControlledTest: lastTest?.updated_at ?? null,
         },
+        budget,
         availableTypes: NOTIFICATION_TYPES,
         templateVersion: EMAIL_TEMPLATE_VERSION,
-        history,
+        history: history.map((h: any) => ({
+          ...h,
+          reconciliationStatus:
+            h.state === "reconciliation_required"
+              ? "reconciliation_required"
+              : h.state === "accepted"
+                ? "accepted_awaiting_delivery_event"
+                : h.state === "delivered"
+                  ? "verified_delivered"
+                  : "not_applicable",
+        })),
       });
     } catch {
       res.status(500).json({ message: "Unable to load notification status." });
     }
   });
 
-  // Platform Super Admin: Render synthetic preview of any notification template (no email sent)
+  // Platform Super Admin: Render synthetic preview of any notification template (never sends email)
   app.get("/api/platform-admin/notifications/preview/:type", requireSuperAdmin, (req, res) => {
     const rawType = req.params.type as NotificationType;
     if (!NOTIFICATION_TYPES.includes(rawType)) {
@@ -459,36 +722,54 @@ export function registerNotificationRoutes(app: Express) {
     res.json(rendered);
   });
 
-  // Platform Super Admin: Controlled test email send (strictly gated on all Section 31 checks)
+  // Platform Super Admin: Controlled connectivity test send
+  // Recipient is STRICTLY server-determined from EMAIL_TEST_RECIPIENT_ALLOWLIST (no arbitrary recipient accepted).
   app.post("/api/platform-admin/notifications/test-send", requireSuperAdmin, async (req, res) => {
     try {
       const cfg = resolveEmailConfig();
       const schema = z.object({
-        notificationType: z.enum(NOTIFICATION_TYPES),
-        recipientEmail: z.string().trim().email().max(160),
+        notificationType: z.enum(["connectivity_test"]).default("connectivity_test"),
+        idempotencyKey: z.string().trim().min(8).max(120).optional(),
       }).strict();
-      const parsed = schema.safeParse(req.body);
-      if (!parsed.success) return res.status(400).json({ message: parsed.error.errors[0]?.message ?? "Invalid test-send request." });
+      const parsed = schema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        return res.status(400).json({ message: "Only server-directed connectivity_test notifications are permitted here; recipient cannot be supplied by client." });
+      }
 
-      if (!cfg.apiKeyConfigured || cfg.domainVerificationStatus !== "verified_by_owner" || cfg.deliveryMode !== "test_allowlist") {
+      if (
+        !cfg.isDevelopmentEnv ||
+        !cfg.apiKeyConfigured ||
+        !cfg.senderDomainMatchesApproved ||
+        cfg.domainVerificationStatus !== "verified_by_owner" ||
+        cfg.deliveryMode !== "test_allowlist" ||
+        cfg.allowlistCount !== 1
+      ) {
         return res.status(409).json({
-          message: "Controlled test delivery requires RESEND_API_KEY, owner-verified notify.pricebook-calc.com domain, EMAIL_DELIVERY_MODE=test_allowlist, and an allowlisted test recipient.",
+          message: "Controlled test delivery is blocked: requires development environment, EMAIL_DELIVERY_MODE=test_allowlist, RESEND_API_KEY, verified notify.pricebook-calc.com sender, and exactly one allowlisted test recipient.",
         });
       }
 
+      const serverRecipient = cfg.allowlist[0];
+      const eventKey = parsed.data.idempotencyKey
+        ? `controlled-test:${parsed.data.idempotencyKey}`
+        : `controlled-test:connectivity_test:${Date.now()}`;
+
       const result = await scheduleNotification({
-        businessEventKey: `controlled-test:${parsed.data.notificationType}:${Date.now()}`,
+        businessEventKey: eventKey,
         notificationType: parsed.data.notificationType,
-        recipientEmail: parsed.data.recipientEmail,
+        recipientEmail: serverRecipient,
         templateData: { firstName: "Owner", companyName: "Synthetic Mechanical Co.", planName: "Growth" },
       });
-      res.json(result);
+
+      const budget = await getTestBudgetSummary("development");
+      const status = result.errorClass === "test_send_budget_exceeded" || result.errorClass?.startsWith("recipient_") ? 409 : 200;
+      return res.status(status).json({ ...result, budget });
     } catch {
       res.status(500).json({ message: "Unable to process controlled test email." });
     }
   });
 
-  // Workspace user optional notification preferences (never allows disabling required transactional/security emails)
+  // Workspace user optional notification preferences
   app.get("/api/notifications/preferences", async (req: Request, res) => {
     if (!req.isAuthenticated?.() || !req.user?.id) return res.status(401).json({ message: "Not authenticated" });
     const { rows } = await pool.query(

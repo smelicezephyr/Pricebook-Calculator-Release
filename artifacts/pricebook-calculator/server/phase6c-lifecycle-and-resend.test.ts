@@ -335,9 +335,17 @@ test("P6C-5. Platform Admin notification routes enforce Super Admin RBAC and Mig
     const blockedSend = await fetch(`${base}/api/platform-admin/notifications/test-send`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-test-role": "super_admin" },
-      body: JSON.stringify({ notificationType: "connectivity_test", recipientEmail: "test@example.invalid" }),
+      body: JSON.stringify({ notificationType: "connectivity_test" }),
     });
     assert.equal(blockedSend.status, 409);
+
+    // Client-supplied recipientEmail is strictly rejected (400)
+    const arbitraryRecipient = await fetch(`${base}/api/platform-admin/notifications/test-send`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-test-role": "super_admin" },
+      body: JSON.stringify({ notificationType: "connectivity_test", recipientEmail: "arbitrary@example.invalid" }),
+    });
+    assert.equal(arbitraryRecipient.status, 400);
 
     // Unsigned Resend webhook rejected (401)
     const badWh = await fetch(`${base}/api/webhooks/resend`, {

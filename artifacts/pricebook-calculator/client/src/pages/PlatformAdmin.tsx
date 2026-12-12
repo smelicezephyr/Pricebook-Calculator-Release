@@ -3,7 +3,7 @@ import { Link } from "wouter";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft, Building2, Users, PlugZap, ListChecks, ScrollText, SlidersHorizontal, LayoutGrid,
-  Search, AlertTriangle, RefreshCw, ChevronLeft, ChevronRight, LifeBuoy, X, ShieldCheck, Eye, Handshake, Tag,
+  Search, AlertTriangle, RefreshCw, ChevronLeft, ChevronRight, LifeBuoy, X, ShieldCheck, Eye, Handshake, Tag, Mail,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -22,6 +22,7 @@ import clsx from "clsx";
 import BillingAdminPanel from "@/components/billing/BillingAdminPanel";
 import SalesPartnershipsPanel from "@/components/platform/SalesPartnershipsPanel";
 import PromotionalCampaignsPanel from "@/components/platform/PromotionalCampaignsPanel";
+import NotificationsAdminPanel from "@/components/platform/NotificationsAdminPanel";
 import { customerBillingRequest } from "@/lib/billing";
 
 /* ---------- types ---------- */
@@ -72,6 +73,7 @@ const SECTIONS = [
   { id: "audit", label: "Audit Logs", icon: ScrollText },
   { id: "settings", label: "Platform Settings", icon: SlidersHorizontal },
   { id: "billing", label: "Billing", icon: ShieldCheck },
+  { id: "notifications", label: "Notifications", icon: Mail },
   { id: "promotions", label: "Promotional Campaigns", icon: Tag },
   { id: "sales", label: "Sales & Partnerships", icon: Handshake },
 ] as const;
@@ -914,6 +916,7 @@ export default function PlatformAdmin() {
         {section === "audit" && <AuditSection />}
         {section === "settings" && <SettingsSection confirm={setSpec} />}
         {section === "billing" && <BillingAdminPanel />}
+        {section === "notifications" && <NotificationsAdminPanel />}
         {section === "promotions" && <PromotionalCampaignsPanel />}
         {section === "sales" && <SalesPartnershipsPanel />}
       </main>
