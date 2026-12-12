@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Skeleton } from "@/components/ui/skeleton";
-import { errorText, fmtDate, PlatformApiError } from "@/lib/platformAdmin";
+import { errorText, fmtDate, paGet, PlatformApiError } from "@/lib/platformAdmin";
 import type { PlanId } from "@/lib/billing";
 import {
   getProviderAdmin, syncPriceVersion, syncAgreement, quoteAdminWorkspace, confirmAdminWorkspace,
@@ -37,6 +37,8 @@ export default function ProviderAdminTools({ workspaces, priceVersions, agreemen
 }) {
   const qc = useQueryClient();
   const q = useQuery<ProviderAdminStatus>({ queryKey: [...KEY], queryFn: getProviderAdmin, refetchOnWindowFocus: false });
+  const driftQ = useQuery<any>({ queryKey: ["platform-admin", "billing", "provider", "drift"], queryFn: () => paGet("/billing/provider/drift"), refetchOnWindowFocus: false });
+  const previewQ = useQuery<any>({ queryKey: ["platform-admin", "billing", "provider", "sync-preview"], queryFn: () => paGet("/billing/provider/sync-preview"), refetchOnWindowFocus: false });
   const invalidate = () => Promise.all([qc.invalidateQueries({ queryKey: ["platform-admin", "billing"] }), qc.invalidateQueries({ queryKey: ["billing"] })]);
   const [syncBusy, setSyncBusy] = useState<string | null>(null);
   const [syncMsg, setSyncMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -112,6 +114,25 @@ export default function ProviderAdminTools({ workspaces, priceVersions, agreemen
                       {s.mappedPrices.map((m) => <li key={`${m.pricingMode}-${m.stripeAccountId}-${m.termsKey}-${m.interval}-${m.component}`} className="flex justify-between gap-2"><span className="truncate">{m.pricingMode} · {m.stripeAccountId} · {m.termsKey} · {m.interval} · {m.component}</span><span className="text-muted-foreground truncate">{m.stripePriceId}</span></li>)}
                     </ul>
                   )}
+                </div>
+                {/* Read-Only Catalog Drift & Pre-Sync Resource Preview (Phase 6B Sections 18 & 19) */}
+                <div className="rounded-lg border border-border bg-muted/30 p-3 space-y-2 text-xs" data-testid="provider-drift-preview">
+                  <p className="font-semibold">Catalog Drift &amp; Sandbox Resource Budget (Read-Only)</p>
+                  {driftQ.data ? (
+                    <p className={driftQ.data.hasDrift ? "text-amber-800" : "text-emerald-700"}>
+                      Drift check: {driftQ.data.summary.matched} matched · {driftQ.data.summary.missing} missing · {driftQ.data.summary.mismatches} mismatches · {driftQ.data.summary.unexpected} unexpected
+                    </p>
+                  ) : <p className="text-muted-foreground">Loading drift status...</p>}
+                  {previewQ.data ? (
+                    <div className="space-y-1 text-muted-foreground">
+                      <p>
+                        Sandbox budget: <strong>{previewQ.data.currentInventory.activeProducts}/{previewQ.data.authorizedBudget.maxProducts}</strong> products · <strong>{previewQ.data.currentInventory.activePrices}/{previewQ.data.authorizedBudget.maxPrices}</strong> prices · <strong>{previewQ.data.currentInventory.cumulativeCheckoutSessions}/{previewQ.data.authorizedBudget.maxCheckoutSessions}</strong> Checkout sessions
+                      </p>
+                      <p>
+                        Legacy dependencies preserved: {previewQ.data.legacyDependencies.legacyProductsCount} products, {previewQ.data.legacyDependencies.legacyPricesCount} prices, {previewQ.data.legacyDependencies.activeTestSubscriptions} active subscriptions.
+                      </p>
+                    </div>
+                  ) : null}
                 </div>
               </div>
               <div className="space-y-3">

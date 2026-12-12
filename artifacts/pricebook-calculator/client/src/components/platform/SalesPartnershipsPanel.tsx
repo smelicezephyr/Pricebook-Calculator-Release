@@ -9,7 +9,7 @@ import { paGet, paSend, fmtDate, errorText } from "@/lib/platformAdmin";
 
 interface SalesInquiryRow {
   id: number;
-  inquiry_type: "enterprise" | "consultant_partner";
+  inquiry_type: "enterprise" | "consultant_partner" | "founding_customer";
   status: "new" | "contacted" | "qualified" | "proposal_sent" | "won" | "lost";
   first_name: string;
   last_name: string;
@@ -24,6 +24,10 @@ interface SalesInquiryRow {
   annual_revenue_range: string | null;
   requirements: string;
   internal_notes: string | null;
+  interested_plan_id: string | null;
+  preferred_interval: string | null;
+  additional_pro_tenants: number | null;
+  qualification_status: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -127,6 +131,7 @@ export default function SalesPartnershipsPanel() {
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="all">All types</SelectItem>
+            <SelectItem value="founding_customer">Founding Customer</SelectItem>
             <SelectItem value="enterprise">Enterprise / PE</SelectItem>
             <SelectItem value="consultant_partner">Consultant Partner</SelectItem>
           </SelectContent>
@@ -170,7 +175,11 @@ export default function SalesPartnershipsPanel() {
                         )}
                         <span className="font-semibold text-sm">{row.company_name}</span>
                         <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
-                          {row.inquiry_type === "enterprise" ? "Enterprise" : "Consultant Partner"}
+                          {row.inquiry_type === "founding_customer"
+                            ? "Founding Waitlist"
+                            : row.inquiry_type === "enterprise"
+                              ? "Enterprise"
+                              : "Consultant Partner"}
                         </span>
                       </div>
                       <p className="text-xs text-muted-foreground mt-0.5">
@@ -208,7 +217,13 @@ export default function SalesPartnershipsPanel() {
                 </p>
               </div>
               <div className="rounded-lg bg-muted/40 p-3 text-xs space-y-1">
-                {selected.inquiry_type === "enterprise" ? (
+                {selected.inquiry_type === "founding_customer" ? (
+                  <>
+                    <p><strong>Interested Plan:</strong> {selected.interested_plan_id ?? "—"} ({selected.preferred_interval ?? "—"})</p>
+                    <p><strong>ServiceTitan Tenants:</strong> {selected.tenant_count_label ?? "—"}{selected.additional_pro_tenants ? ` (+${selected.additional_pro_tenants} extra Pro)` : ""}</p>
+                    <p><strong>Qualification:</strong> {selected.qualification_status ?? "pending_review"}</p>
+                  </>
+                ) : selected.inquiry_type === "enterprise" ? (
                   <>
                     <p><strong>Tenants:</strong> {selected.tenant_count_label ?? "—"}</p>
                     {selected.job_title && <p><strong>Job Title:</strong> {selected.job_title}</p>}

@@ -46,8 +46,10 @@ export async function syncTerms(terms:Terms){
   const client=await pool.connect();
   try{
     await client.query("BEGIN");await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",[`stripe-catalog:${scope}:${terms.key}`]);
-    for(const interval of ["monthly","annual"] as const)for(const component of ["base","seat","tenant"] as const){
+    const intervals: ("monthly" | "annual")[] = terms.planId === "consultant_partner" ? ["monthly"] : ["monthly", "annual"];
+    for(const interval of intervals)for(const component of ["base","seat","tenant"] as const){
       if((terms.planId==="individual"||isPlanWithUnlimitedSeats(terms.planId))&&component==="seat")continue;
+      if((terms.planId==="starter"||terms.planId==="growth")&&component!=="base")continue;
       if((await client.query("SELECT id FROM billing_stripe_prices WHERE terms_key=$1 AND interval=$2 AND component=$3 AND pricing_mode='test' AND stripe_account_id=$4",[terms.key,interval,component,accountId])).rowCount)continue;
       const rate=terms.pricing[interval][`${component}Cents`];
       if(rate===null)throw new Error("Configure all required prices before synchronization.");

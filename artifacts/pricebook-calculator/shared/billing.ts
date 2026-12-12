@@ -402,6 +402,112 @@ export function computePlanPricingTotals(
   };
 }
 
+export interface ComputedFoundingPricing {
+  eligible: boolean;
+  discountPercent: number;
+  durationMonths: number;
+  standardMonthlyTotalCents: number | null;
+  standardAnnualTotalCents: number | null;
+  standardAnnualSavingsCents: number | null;
+  foundingBaseMonthlyCents: number | null;
+  foundingBaseAnnualCents: number | null;
+  foundingMonthlyTotalCents: number | null;
+  foundingAnnualTotalCents: number | null;
+  foundingAnnualMonthlyEquivalentCents: number | null;
+  foundingMonthlySavingsCents: number | null;
+  foundingAnnualSavingsVsStandardAnnualCents: number | null;
+  foundingAnnualSavingsVsStandardMonthlyCents: number | null;
+  foundingAnnualSavingsVsFoundingMonthlyCents: number | null;
+  additionalTenants: number;
+  totalTenants: number;
+  addOnExcludedFromDiscount: boolean;
+}
+
+export const FOUNDING_CAMPAIGN_KEY = "founding-customer-2026" as const;
+export const FOUNDING_DISCOUNT_PERCENT = 25 as const;
+export const FOUNDING_DURATION_MONTHS = 12 as const;
+export const FOUNDING_MAX_QUALIFYING_ORGS = 50 as const;
+export const FOUNDING_ELIGIBLE_PLANS: readonly ActivePlanId[] = ["starter", "growth", "pro"];
+
+/**
+ * Authoritative integer-cent Founding Customer pricing calculator.
+ * Applies 25% discount EXCLUSIVELY to eligible Starter, Growth, and Pro base subscriptions.
+ * Additional Pro tenants ($149/mo or $1,490/yr), Guided Onboarding, Enterprise, Consultant Partner,
+ * and legacy plans are NEVER discounted.
+ */
+export function computeFoundingPlanPricing(
+  tier: Pick<
+    CommercialTierSpec,
+    "id" | "includedTenants" | "monthlyBaseCents" | "annualBaseCents" | "additionalTenantMonthlyCents" | "additionalTenantAnnualCents"
+  >,
+  additionalTenantsRaw = 0,
+  discountPercent: number = FOUNDING_DISCOUNT_PERCENT,
+  durationMonths: number = FOUNDING_DURATION_MONTHS,
+): ComputedFoundingPricing {
+  const std = computePlanPricingTotals(tier, additionalTenantsRaw);
+  const eligible = FOUNDING_ELIGIBLE_PLANS.includes(tier.id);
+  const extraTenants = std.additionalTenants;
+  const extraMonthlyCents = extraTenants * (tier.additionalTenantMonthlyCents ?? 0);
+  const extraAnnualCents = extraTenants * (tier.additionalTenantAnnualCents ?? 0);
+
+  if (!eligible || tier.monthlyBaseCents === null || tier.annualBaseCents === null) {
+    return {
+      eligible: false,
+      discountPercent: 0,
+      durationMonths: 0,
+      standardMonthlyTotalCents: std.monthlyTotalCents,
+      standardAnnualTotalCents: std.annualTotalCents,
+      standardAnnualSavingsCents: std.annualSavingsCents,
+      foundingBaseMonthlyCents: tier.monthlyBaseCents,
+      foundingBaseAnnualCents: tier.annualBaseCents,
+      foundingMonthlyTotalCents: std.monthlyTotalCents,
+      foundingAnnualTotalCents: std.annualTotalCents,
+      foundingAnnualMonthlyEquivalentCents: std.annualMonthlyEquivalentCents,
+      foundingMonthlySavingsCents: 0,
+      foundingAnnualSavingsVsStandardAnnualCents: 0,
+      foundingAnnualSavingsVsStandardMonthlyCents: std.annualSavingsCents,
+      foundingAnnualSavingsVsFoundingMonthlyCents: std.annualSavingsCents,
+      additionalTenants: extraTenants,
+      totalTenants: std.totalTenants,
+      addOnExcludedFromDiscount: extraTenants > 0,
+    };
+  }
+
+  // Deterministic integer-cent rounding for 25% off base subscription only
+  const foundingBaseMonthlyCents = Math.round((tier.monthlyBaseCents * (100 - discountPercent)) / 100);
+  const foundingBaseAnnualCents = Math.round((tier.annualBaseCents * (100 - discountPercent)) / 100);
+
+  const foundingMonthlyTotalCents = foundingBaseMonthlyCents + extraMonthlyCents;
+  const foundingAnnualTotalCents = foundingBaseAnnualCents + extraAnnualCents;
+  const foundingAnnualMonthlyEquivalentCents = Math.round(foundingAnnualTotalCents / 12);
+
+  const foundingMonthlySavingsCents = std.monthlyTotalCents! - foundingMonthlyTotalCents;
+  const foundingAnnualSavingsVsStandardAnnualCents = std.annualTotalCents! - foundingAnnualTotalCents;
+  const foundingAnnualSavingsVsStandardMonthlyCents = std.monthlyTotalCents! * 12 - foundingAnnualTotalCents;
+  const foundingAnnualSavingsVsFoundingMonthlyCents = foundingMonthlyTotalCents * 12 - foundingAnnualTotalCents;
+
+  return {
+    eligible: true,
+    discountPercent,
+    durationMonths,
+    standardMonthlyTotalCents: std.monthlyTotalCents,
+    standardAnnualTotalCents: std.annualTotalCents,
+    standardAnnualSavingsCents: std.annualSavingsCents,
+    foundingBaseMonthlyCents,
+    foundingBaseAnnualCents,
+    foundingMonthlyTotalCents,
+    foundingAnnualTotalCents,
+    foundingAnnualMonthlyEquivalentCents,
+    foundingMonthlySavingsCents,
+    foundingAnnualSavingsVsStandardAnnualCents,
+    foundingAnnualSavingsVsStandardMonthlyCents,
+    foundingAnnualSavingsVsFoundingMonthlyCents,
+    additionalTenants: extraTenants,
+    totalTenants: std.totalTenants,
+    addOnExcludedFromDiscount: extraTenants > 0,
+  };
+}
+
 export interface FeatureComparisonRow {
   category: "Business Capacity" | "Pricing & Calculations" | "Pricebook Automation" | "Business Controls";
   feature: string;
@@ -481,6 +587,22 @@ export const COMMERCIAL_PRICING_FAQS: Array<{ q: string; a: string }> = [
   {
     q: "Is Pricebook Calc owned by or affiliated with ServiceTitan?",
     a: "No. Pricebook Calc is an independent software product built for home service contractors who use ServiceTitan. It is not owned by, endorsed by, or certified by ServiceTitan.",
+  },
+  {
+    q: "What is the Founding Customer Program and who is eligible?",
+    a: "The Founding Customer Program offers 25% off eligible Starter, Growth, and Multi-Location / Pro base subscriptions for the first 12 months, limited to 50 qualifying customer organizations. Founding customers may also share direct product feedback to help inform future development.",
+  },
+  {
+    q: "How long does the founding discount last, and what happens after the first year?",
+    a: "The 25% founding discount applies for the first 12 months of a qualifying paid subscription. After the first 12 months, the subscription renews at the applicable standard subscription price (for example, currently $790/year for Starter annual, $2,490/year for Growth annual, or $5,990/year for Pro annual), subject to applicable subscription terms.",
+  },
+  {
+    q: "Can annual billing receive the founding discount, and are additional tenants or onboarding discounted?",
+    a: "Yes — both monthly and annual billing are eligible, and the 25% founding discount applies on top of the standard annual base price. Additional Multi-Location / Pro tenants ($149/month or $1,490/year), optional Guided Onboarding fees, Enterprise agreements, and Consultant Partner plans are excluded from the founding discount.",
+  },
+  {
+    q: "Does joining the Founding Customer waitlist require payment or reserve a membership?",
+    a: "No payment is required to join the waitlist, and submitting the waitlist form does not create an account, charge a card, or automatically reserve a founding membership. Waitlist inquiries are reviewed in order as commercial enrollment opens.",
   },
 ];
 

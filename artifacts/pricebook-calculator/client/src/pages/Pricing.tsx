@@ -26,6 +26,7 @@ import {
   COMMERCIAL_PRICING_FAQS,
   GUIDED_ONBOARDING_POLICY,
   computePlanPricingTotals,
+  computeFoundingPlanPricing,
   type ActivePlanId,
   type FeatureComparisonRow,
 } from "@shared/billing";
@@ -134,6 +135,10 @@ export default function Pricing() {
   })();
 
   const [interval, setInterval] = useState<"monthly" | "annual">(initialInterval);
+  const [pricingMode, setPricingMode] = useState<"standard" | "founding">(() => {
+    if (typeof window === "undefined") return "founding";
+    return new URLSearchParams(window.location.search).get("promo") === "standard" ? "standard" : "founding";
+  });
   const [proExtraTenants, setProExtraTenants] = useState(() => {
     if (typeof window === "undefined") return 0;
     const n = Number(new URLSearchParams(window.location.search).get("extraTenants"));
@@ -147,8 +152,10 @@ export default function Pricing() {
   // Partner pricing estimator (informational only: $399 + $75 * client tenants)
   const [partnerClientTenants, setPartnerClientTenants] = useState(5);
 
-  // Inquiry modals (Enterprise & Consultant Partner) + Footer legal/support dialog
-  const [activeModal, setActiveModal] = useState<null | "enterprise" | "consultant_partner" | "privacy" | "terms" | "support">(null);
+  // Inquiry modals (Founding Waitlist, Enterprise, Consultant Partner) + Footer legal/support dialog
+  const [activeModal, setActiveModal] = useState<null | "founding_customer" | "enterprise" | "consultant_partner" | "privacy" | "terms" | "support">(null);
+  const [waitlistPlan, setWaitlistPlan] = useState<"starter" | "growth" | "pro">("growth");
+  const [waitlistConsent, setWaitlistConsent] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitResult, setSubmitResult] = useState<{ ok: boolean; message: string } | null>(null);
 
@@ -190,8 +197,9 @@ export default function Pricing() {
   };
   const checkoutOpen = launch.publicRegistrationOpen && launch.customerCheckoutEnabled;
 
-  const openInquiryModal = (kind: "enterprise" | "consultant_partner") => {
+  const openInquiryModal = (kind: "founding_customer" | "enterprise" | "consultant_partner", preselectedPlan?: "starter" | "growth" | "pro") => {
     setSubmitResult(null);
+    if (preselectedPlan) setWaitlistPlan(preselectedPlan);
     setActiveModal(kind);
   };
 
@@ -227,36 +235,53 @@ export default function Pricing() {
 
   const handleInquirySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (activeModal !== "enterprise" && activeModal !== "consultant_partner") return;
+    if (activeModal !== "founding_customer" && activeModal !== "enterprise" && activeModal !== "consultant_partner") return;
     setSubmitting(true);
     setSubmitResult(null);
     try {
       const payload =
-        activeModal === "enterprise"
+        activeModal === "founding_customer"
           ? {
-              inquiryType: "enterprise" as const,
+              inquiryType: "founding_customer" as const,
               firstName,
               lastName,
               businessEmail,
               companyName,
               jobTitle,
               tenantCountLabel,
+              interestedPlanId: waitlistPlan,
+              preferredInterval: interval,
+              additionalProTenants: waitlistPlan === "pro" ? proExtraTenants : 0,
               annualRevenueRange,
               requirements,
+              contactConsent: waitlistConsent,
               websiteTrap: "",
             }
-          : {
-              inquiryType: "consultant_partner" as const,
-              firstName,
-              lastName,
-              businessEmail,
-              companyName,
-              companyWebsite,
-              currentClientTenants: partnerClientTenants,
-              anticipatedClientTenants: anticipatedClientTenants.trim() ? Number(anticipatedClientTenants) : null,
-              requirements,
-              websiteTrap: "",
-            };
+          : activeModal === "enterprise"
+            ? {
+                inquiryType: "enterprise" as const,
+                firstName,
+                lastName,
+                businessEmail,
+                companyName,
+                jobTitle,
+                tenantCountLabel,
+                annualRevenueRange,
+                requirements,
+                websiteTrap: "",
+              }
+            : {
+                inquiryType: "consultant_partner" as const,
+                firstName,
+                lastName,
+                businessEmail,
+                companyName,
+                companyWebsite,
+                currentClientTenants: partnerClientTenants,
+                anticipatedClientTenants: anticipatedClientTenants.trim() ? Number(anticipatedClientTenants) : null,
+                requirements,
+                websiteTrap: "",
+              };
 
       const res = await fetch("/api/public/inquiries", {
         method: "POST",
@@ -362,34 +387,99 @@ export default function Pricing() {
                 Every plan includes our complete financial pricing engine. Upgrade as your business grows.
               </p>
 
-              {/* Monthly / Annual Billing Toggle */}
-              <div className="mt-7 inline-flex items-center rounded-xl border border-white/15 bg-white/10 p-1" role="tablist" aria-label="Billing interval">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={interval === "monthly"}
-                  onClick={() => setInterval("monthly")}
-                  data-testid="toggle-interval-monthly"
-                  className={clsx(
-                    "rounded-lg px-4 py-2 text-xs font-semibold transition-all sm:text-sm min-h-[40px]",
-                    interval === "monthly" ? "bg-white text-slate-950 shadow-sm" : "text-slate-200 hover:text-white",
-                  )}
-                >
-                  Monthly billing
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={interval === "annual"}
-                  onClick={() => setInterval("annual")}
-                  data-testid="toggle-interval-annual"
-                  className={clsx(
-                    "rounded-lg px-4 py-2 text-xs font-semibold transition-all sm:text-sm min-h-[40px]",
-                    interval === "annual" ? "bg-white text-slate-950 shadow-sm" : "text-slate-200 hover:text-white",
-                  )}
-                >
-                  Annual billing · 2 months free
-                </button>
+              {/* Billing Interval & Promotional Pricing Mode Controls */}
+              <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
+                <div className="inline-flex items-center rounded-xl border border-white/15 bg-white/10 p-1" role="tablist" aria-label="Billing interval">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={interval === "monthly"}
+                    onClick={() => setInterval("monthly")}
+                    data-testid="toggle-interval-monthly"
+                    className={clsx(
+                      "rounded-lg px-4 py-2 text-xs font-semibold transition-all sm:text-sm min-h-[40px]",
+                      interval === "monthly" ? "bg-white text-slate-950 shadow-sm" : "text-slate-200 hover:text-white",
+                    )}
+                  >
+                    Monthly billing
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={interval === "annual"}
+                    onClick={() => setInterval("annual")}
+                    data-testid="toggle-interval-annual"
+                    className={clsx(
+                      "rounded-lg px-4 py-2 text-xs font-semibold transition-all sm:text-sm min-h-[40px]",
+                      interval === "annual" ? "bg-white text-slate-950 shadow-sm" : "text-slate-200 hover:text-white",
+                    )}
+                  >
+                    Annual billing · 2 months free
+                  </button>
+                </div>
+
+                <div className="inline-flex items-center rounded-xl border border-blue-400/40 bg-blue-950/60 p-1" role="tablist" aria-label="Pricing mode">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={pricingMode === "founding"}
+                    onClick={() => setPricingMode("founding")}
+                    data-testid="toggle-mode-founding"
+                    className={clsx(
+                      "rounded-lg px-3.5 py-2 text-xs font-semibold transition-all sm:text-sm min-h-[40px]",
+                      pricingMode === "founding" ? "bg-blue-600 text-white shadow-sm" : "text-blue-200 hover:text-white",
+                    )}
+                  >
+                    Founding Offer · 25% off (12 mo)
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={pricingMode === "standard"}
+                    onClick={() => setPricingMode("standard")}
+                    data-testid="toggle-mode-standard"
+                    className={clsx(
+                      "rounded-lg px-3.5 py-2 text-xs font-semibold transition-all sm:text-sm min-h-[40px]",
+                      pricingMode === "standard" ? "bg-white text-slate-950 shadow-sm" : "text-blue-200 hover:text-white",
+                    )}
+                  >
+                    Standard Pricing
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Prominent Founding Customer Program Banner (Section 7) */}
+            <div
+              className="mt-8 rounded-2xl border border-blue-400/35 bg-gradient-to-r from-blue-900/70 via-slate-900/90 to-indigo-950/80 p-6 sm:p-7 shadow-xl"
+              data-testid="section-founding-program"
+            >
+              <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
+                <div className="max-w-2xl space-y-2">
+                  <p className="text-[11px] font-bold uppercase tracking-[0.18em] text-blue-300">
+                    FOUNDING CUSTOMER PROGRAM
+                  </p>
+                  <h2 className="text-xl font-bold tracking-tight text-white sm:text-2xl">
+                    Build a more profitable business with us.
+                  </h2>
+                  <p className="text-sm text-slate-200">
+                    Join the first generation of contractors taking control of their ServiceTitan pricebooks. Get{" "}
+                    <strong className="text-white">25% off your first 12 months</strong> on Starter, Growth, or Multi-Location / Pro base subscriptions, and share direct product feedback to help shape future development.
+                  </p>
+                  <p className="text-xs text-blue-200/90">
+                    Limited to 50 qualifying customer organizations · Additional Pro tenants, Guided Onboarding, Enterprise, and Consultant Partner plans are excluded · No payment required today. Subscriptions become available when commercial enrollment opens.
+                  </p>
+                </div>
+                <div className="shrink-0">
+                  <Button
+                    type="button"
+                    onClick={() => openInquiryModal("founding_customer", "growth")}
+                    className="w-full lg:w-auto min-h-[44px] bg-blue-600 hover:bg-blue-500 text-white font-semibold gap-2 px-5"
+                    data-testid="cta-founding-waitlist"
+                  >
+                    Join the Founding Customer Waitlist <ArrowRight className="h-4 w-4" />
+                  </Button>
+                </div>
               </div>
             </div>
 
@@ -402,6 +492,8 @@ export default function Pricing() {
                 const isPro = tierId === "pro";
                 const isEnterprise = tierId === "enterprise";
                 const computed = computePlanPricingTotals(tier, isPro ? proExtraTenants : 0);
+                const founding = computeFoundingPlanPricing(tier, isPro ? proExtraTenants : 0);
+                const showFounding = pricingMode === "founding" && founding.eligible;
 
                 return (
                   <article
@@ -437,7 +529,7 @@ export default function Pricing() {
                       </div>
 
                       {/* Horizontally Aligned Price Block */}
-                      <div className="mt-4 border-y border-slate-100 py-4 min-h-[112px]">
+                      <div className="mt-4 border-y border-slate-100 py-4 min-h-[138px]">
                         {isEnterprise ? (
                           <div>
                             <div className="flex items-baseline gap-1.5">
@@ -447,7 +539,58 @@ export default function Pricing() {
                               Starting at $1,500+/month · 5+ tenants
                             </p>
                             <p className="mt-1 text-xs text-slate-500">
-                              Custom-scoped allowances &amp; SLA
+                              Custom-scoped allowances &amp; SLA · Excluded from Founding offer
+                            </p>
+                          </div>
+                        ) : showFounding && interval === "annual" ? (
+                          <div>
+                            <div className="flex items-center gap-2 text-xs">
+                              <span className="line-through text-slate-400 tabular-nums">
+                                {fmtWholeDollars(founding.standardAnnualTotalCents)}/yr
+                              </span>
+                              <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                                25% off base · 1st 12 mo
+                              </span>
+                            </div>
+                            <div className="mt-1 flex items-baseline gap-1">
+                              <span className="text-3xl font-bold tracking-tight tabular-nums" data-testid={`price-equiv-${tier.id}`}>
+                                {fmtExactDollars(founding.foundingAnnualMonthlyEquivalentCents)}
+                              </span>
+                              <span className="text-xs font-medium text-slate-500">/mo equiv.</span>
+                            </div>
+                            <p className="mt-1 text-xs font-medium text-slate-800 tabular-nums" data-testid={`price-annual-billed-${tier.id}`}>
+                              {fmtExactDollars(founding.foundingAnnualTotalCents)} billed for the first year
+                            </p>
+                            <p className="mt-0.5 text-[11px] leading-4 text-slate-500 tabular-nums">
+                              Renews at standard annual price, currently {fmtWholeDollars(founding.standardAnnualTotalCents)}/year, subject to subscription terms.
+                            </p>
+                            {isPro && proExtraTenants > 0 && (
+                              <p className="mt-0.5 text-[11px] font-medium text-blue-800">
+                                Additional tenants billed at standard $1,490/yr each.
+                              </p>
+                            )}
+                          </div>
+                        ) : showFounding && interval === "monthly" ? (
+                          <div>
+                            <div className="flex items-center gap-2 text-xs">
+                              <span className="line-through text-slate-400 tabular-nums">
+                                {fmtWholeDollars(founding.standardMonthlyTotalCents)}/mo
+                              </span>
+                              <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                                25% off base · 1st 12 mo
+                              </span>
+                            </div>
+                            <div className="mt-1 flex items-baseline gap-1">
+                              <span className="text-3xl font-bold tracking-tight tabular-nums" data-testid={`price-amount-${tier.id}`}>
+                                {fmtExactDollars(founding.foundingMonthlyTotalCents)}
+                              </span>
+                              <span className="text-xs font-medium text-slate-500">/month</span>
+                            </div>
+                            <p className="mt-1 text-xs font-medium text-slate-700 tabular-nums" data-testid={`price-annual-alt-${tier.id}`}>
+                              Or {fmtExactDollars(founding.foundingAnnualTotalCents)} billed for first year
+                            </p>
+                            <p className="mt-0.5 text-[11px] leading-4 text-slate-500 tabular-nums">
+                              Renews at standard monthly price, currently {fmtWholeDollars(founding.standardMonthlyTotalCents)}/month, after 12 months.
                             </p>
                           </div>
                         ) : interval === "annual" ? (
@@ -564,6 +707,16 @@ export default function Pricing() {
                           data-testid={`cta-plan-${tier.id}`}
                         >
                           {copy.activeCta} <ArrowRight className="h-4 w-4" />
+                        </Button>
+                      ) : showFounding ? (
+                        <Button
+                          type="button"
+                          onClick={() => openInquiryModal("founding_customer", tier.id as "starter" | "growth" | "pro")}
+                          variant={isGrowth ? "default" : "outline"}
+                          className={clsx("w-full min-h-[44px] gap-1.5 font-semibold", isGrowth && "bg-blue-700 hover:bg-blue-800 text-white")}
+                          data-testid={`cta-plan-${tier.id}`}
+                        >
+                          Join Founding Waitlist <ArrowRight className="h-4 w-4" />
                         </Button>
                       ) : (
                         <Button
@@ -864,17 +1017,21 @@ export default function Pricing() {
               <X className="h-5 w-5" />
             </button>
 
-            {activeModal === "enterprise" || activeModal === "consultant_partner" ? (
+            {activeModal === "founding_customer" || activeModal === "enterprise" || activeModal === "consultant_partner" ? (
               <div>
                 <h3 className="text-lg font-bold text-slate-950">
-                  {activeModal === "enterprise"
-                    ? "Contact Enterprise Sales"
-                    : "Consultant Partner Program Inquiry"}
+                  {activeModal === "founding_customer"
+                    ? "Join the Founding Customer Waitlist"
+                    : activeModal === "enterprise"
+                      ? "Contact Enterprise Sales"
+                      : "Consultant Partner Program Inquiry"}
                 </h3>
                 <p className="mt-1 text-xs leading-5 text-slate-600">
-                  {activeModal === "enterprise"
-                    ? "Enterprise / PE agreements are custom-scoped for multi-brand operators (starting at $1,500+/month). Submitting an inquiry does not create an account or charge a card."
-                    : `Monthly partner program: $399/month base + $75/month per authorized client ServiceTitan tenant (estimated ${fmtWholeDollars(partnerEstimateCents)}/month for ${partnerClientTenants} client tenants). Enrollment requires manual approval and explicit client workspace authorization.`}
+                  {activeModal === "founding_customer"
+                    ? "25% off your first 12 months on Starter, Growth, or Multi-Location / Pro base subscriptions (limited to 50 qualifying customer organizations). Joining the waitlist is an expression of interest — no payment is required and no account is created."
+                    : activeModal === "enterprise"
+                      ? "Enterprise / PE agreements are custom-scoped for multi-brand operators (starting at $1,500+/month). Submitting an inquiry does not create an account or charge a card."
+                      : `Monthly partner program: $399/month base + $75/month per authorized client ServiceTitan tenant (estimated ${fmtWholeDollars(partnerEstimateCents)}/month for ${partnerClientTenants} client tenants). Enrollment requires manual approval and explicit client workspace authorization.`}
                 </p>
 
                 {submitResult?.ok ? (
@@ -910,7 +1067,73 @@ export default function Pricing() {
                       <Input id="inq-company" required value={companyName} onChange={(e) => setCompanyName(e.target.value)} maxLength={140} />
                     </div>
 
-                    {activeModal === "enterprise" ? (
+                    {activeModal === "founding_customer" ? (
+                      <>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <div>
+                            <Label htmlFor="inq-plan">Interested plan *</Label>
+                            <select
+                              id="inq-plan"
+                              value={waitlistPlan}
+                              onChange={(e) => setWaitlistPlan(e.target.value as "starter" | "growth" | "pro")}
+                              className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
+                            >
+                              <option value="starter">Starter</option>
+                              <option value="growth">Growth (Recommended)</option>
+                              <option value="pro">Multi-Location / Pro</option>
+                            </select>
+                          </div>
+                          <div>
+                            <Label htmlFor="inq-wl-tenants">ServiceTitan tenants *</Label>
+                            <select
+                              id="inq-wl-tenants"
+                              value={tenantCountLabel}
+                              onChange={(e) => setTenantCountLabel(e.target.value)}
+                              className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
+                            >
+                              <option value="1 location">1 location</option>
+                              <option value="2–3 locations">2–3 locations</option>
+                              <option value="4–5 locations">4–5 locations</option>
+                              <option value="6+ locations">6+ locations</option>
+                            </select>
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <div>
+                            <Label htmlFor="inq-title">Job title (optional)</Label>
+                            <Input id="inq-title" value={jobTitle} onChange={(e) => setJobTitle(e.target.value)} maxLength={100} />
+                          </div>
+                          <div>
+                            <Label htmlFor="inq-rev">Annual revenue (optional)</Label>
+                            <select
+                              id="inq-rev"
+                              value={annualRevenueRange}
+                              onChange={(e) => setAnnualRevenueRange(e.target.value)}
+                              className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
+                            >
+                              <option value="">Prefer not to say</option>
+                              <option value="Under $2M">Under $2M</option>
+                              <option value="$2M–$10M">$2M–$10M</option>
+                              <option value="$10M–$25M">$10M–$25M</option>
+                              <option value="$25M+">$25M+</option>
+                            </select>
+                          </div>
+                        </div>
+                        <label className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            required
+                            checked={waitlistConsent}
+                            onChange={(e) => setWaitlistConsent(e.target.checked)}
+                            className="mt-0.5 h-4 w-4"
+                            data-testid="checkbox-waitlist-consent"
+                          />
+                          <span>
+                            I agree to be contacted when Founding Customer enrollment opens and acknowledge the draft Privacy Policy and promotional terms (no payment or binding commitment today).
+                          </span>
+                        </label>
+                      </>
+                    ) : activeModal === "enterprise" ? (
                       <>
                         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                           <div>
@@ -982,14 +1205,16 @@ export default function Pricing() {
 
                     <div>
                       <Label htmlFor="inq-req">
-                        {activeModal === "enterprise"
-                          ? "Pricing and automation requirements *"
-                          : "Consulting services and business requirements *"}
+                        {activeModal === "founding_customer"
+                          ? "Primary pricing or pricebook challenges (optional)"
+                          : activeModal === "enterprise"
+                            ? "Pricing and automation requirements *"
+                            : "Consulting services and business requirements *"}
                       </Label>
                       <Textarea
                         id="inq-req"
-                        required
-                        minLength={10}
+                        required={activeModal !== "founding_customer"}
+                        minLength={activeModal === "founding_customer" ? undefined : 10}
                         maxLength={2000}
                         rows={3}
                         value={requirements}

@@ -49,9 +49,27 @@ export const partnerInquirySchema = z.object({
   anticipatedClientTenants: z.number().int().min(0).max(500).nullable().optional().default(null),
 }).strict();
 
+export const foundingWaitlistSchema = z.object({
+  firstName: z.string().trim().min(1, "First name is required").max(80),
+  lastName: z.string().trim().min(1, "Last name is required").max(80),
+  businessEmail: z.string().trim().email("Enter a valid business email address").max(160),
+  companyName: z.string().trim().min(1, "Company name is required").max(140),
+  jobTitle: z.string().trim().max(100).optional().default(""),
+  tenantCountLabel: z.string().trim().min(1, "Select or enter your current ServiceTitan tenant count").max(60),
+  interestedPlanId: z.enum(["starter", "growth", "pro"]),
+  preferredInterval: z.enum(["monthly", "annual"]),
+  additionalProTenants: z.number().int().min(0).max(50).optional().default(0),
+  annualRevenueRange: z.string().trim().max(60).optional().default(""),
+  requirements: z.string().trim().max(2000).optional().default(""),
+  contactConsent: z.literal(true, { errorMap: () => ({ message: "Please confirm contact consent and privacy acknowledgment." }) }),
+  websiteTrap: z.string().max(200).optional().default(""),
+  inquiryType: z.literal("founding_customer"),
+}).strict();
+
 export const publicInquirySchema = z.discriminatedUnion("inquiryType", [
   enterpriseInquirySchema,
   partnerInquirySchema,
+  foundingWaitlistSchema,
 ]);
 
 // Simple in-memory sliding window rate limiter (5 submissions per 15 minutes per IP hash)
@@ -81,7 +99,7 @@ function checkRateLimit(ipHash: string, now = Date.now()): boolean {
 export interface InquiryNotificationHook {
   notify: (payload: {
     inquiryId: number;
-    inquiryType: "enterprise" | "consultant_partner";
+    inquiryType: "enterprise" | "consultant_partner" | "founding_customer";
     businessEmail: string;
     companyName: string;
   }) => Promise<{ delivered: boolean; mode: "mocked" | "suppressed" }>;
@@ -155,18 +173,36 @@ export function registerSalesInquiries(app: Express) {
       }
 
       const isEnterprise = data.inquiryType === "enterprise";
-      const estimatedMonthlyCents = !isEnterprise
+      const isPartner = data.inquiryType === "consultant_partner";
+      const isFounding = data.inquiryType === "founding_customer";
+      const estimatedMonthlyCents = isPartner
         ? computePartnerEstimateMonthlyCents(data.currentClientTenants)
         : null;
+
+      let campaignId: number | null = null;
+      let campaignVersionId: number | null = null;
+      if (isFounding) {
+        const { rows: [camp] } = await pool.query(
+          `SELECT c.id AS campaign_id, v.id AS version_id
+           FROM promotional_campaigns c
+           LEFT JOIN promotional_campaign_versions v ON v.campaign_id = c.id AND v.state = 'approved'
+           WHERE c.campaign_key = 'founding-customer-2026'
+           ORDER BY v.version_number DESC LIMIT 1`,
+        );
+        campaignId = camp?.campaign_id ?? null;
+        campaignVersionId = camp?.version_id ?? null;
+      }
 
       const { rows: [created] } = await pool.query(
         `INSERT INTO sales_inquiries (
            inquiry_type, status, first_name, last_name, business_email,
            company_name, job_title, company_website, tenant_count_label,
            current_client_tenants, anticipated_client_tenants, estimated_monthly_cents,
-           annual_revenue_range, requirements, dedup_hash, source_ip_hash
+           annual_revenue_range, requirements, interested_plan_id, preferred_interval,
+           additional_pro_tenants, contact_consent, campaign_id, campaign_version_id,
+           dedup_hash, source_ip_hash
          )
-         VALUES ($1, 'new', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+         VALUES ($1, 'new', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
          RETURNING id, inquiry_type, status, created_at`,
         [
           data.inquiryType,
@@ -174,14 +210,20 @@ export function registerSalesInquiries(app: Express) {
           data.lastName,
           emailNorm,
           data.companyName,
-          isEnterprise ? (data.jobTitle || null) : null,
-          !isEnterprise ? (data.companyWebsite || null) : null,
-          isEnterprise ? data.tenantCountLabel : null,
-          !isEnterprise ? data.currentClientTenants : null,
-          !isEnterprise ? (data.anticipatedClientTenants ?? null) : null,
+          isEnterprise || isFounding ? (data.jobTitle || null) : null,
+          isPartner ? (data.companyWebsite || null) : null,
+          isEnterprise || isFounding ? data.tenantCountLabel : null,
+          isPartner ? data.currentClientTenants : null,
+          isPartner ? (data.anticipatedClientTenants ?? null) : null,
           estimatedMonthlyCents,
-          isEnterprise ? (data.annualRevenueRange || null) : null,
-          data.requirements,
+          isEnterprise || isFounding ? (data.annualRevenueRange || null) : null,
+          data.requirements || "Founding Customer waitlist inquiry",
+          isFounding ? data.interestedPlanId : null,
+          isFounding ? data.preferredInterval : null,
+          isFounding && data.interestedPlanId === "pro" ? data.additionalProTenants : 0,
+          isFounding ? true : false,
+          campaignId,
+          campaignVersionId,
           dedupHash,
           ipHash,
         ],
@@ -200,9 +242,11 @@ export function registerSalesInquiries(app: Express) {
         inquiryId: created.id,
         inquiryType: created.inquiry_type,
         status: created.status,
-        message: isEnterprise
-          ? "Thank you. Your Enterprise inquiry has been recorded. Enterprise agreements are custom-scoped and our team will follow up directly."
-          : "Thank you. Your Consultant Partner inquiry has been recorded. Partner enrollment requires manual administrator approval and explicit client authorization.",
+        message: isFounding
+          ? "You're on the Founding Customer waitlist. We'll contact you when enrollment becomes available. No payment has been collected."
+          : isEnterprise
+            ? "Thank you. Your Enterprise inquiry has been recorded. Enterprise agreements are custom-scoped and our team will follow up directly."
+            : "Thank you. Your Consultant Partner inquiry has been recorded. Partner enrollment requires manual administrator approval and explicit client authorization.",
       });
     } catch (err: any) {
       return res.status(500).json({ message: "Unable to record your inquiry right now. Please try again later." });
@@ -212,7 +256,7 @@ export function registerSalesInquiries(app: Express) {
   // Platform Super Admin: Sales & Partnerships listing with search and filtering
   app.get("/api/platform-admin/inquiries", requireSuperAdmin, async (req, res) => {
     try {
-      const typeFilter = typeof req.query.type === "string" && ["enterprise", "consultant_partner"].includes(req.query.type)
+      const typeFilter = typeof req.query.type === "string" && ["enterprise", "consultant_partner", "founding_customer"].includes(req.query.type)
         ? req.query.type
         : null;
       const statusFilter = typeof req.query.status === "string" && (INQUIRY_STATUSES as readonly string[]).includes(req.query.status)
@@ -240,7 +284,10 @@ export function registerSalesInquiries(app: Express) {
         `SELECT id, inquiry_type, status, first_name, last_name, business_email,
                 company_name, job_title, company_website, tenant_count_label,
                 current_client_tenants, anticipated_client_tenants, estimated_monthly_cents,
-                annual_revenue_range, requirements, internal_notes, created_at, updated_at
+                annual_revenue_range, requirements, internal_notes,
+                interested_plan_id, preferred_interval, additional_pro_tenants,
+                qualification_status, campaign_id, campaign_version_id,
+                linked_workspace_id, linked_subscription_id, created_at, updated_at
          FROM sales_inquiries
          ${clause}
          ORDER BY created_at DESC

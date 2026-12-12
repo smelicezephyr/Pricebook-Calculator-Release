@@ -20,6 +20,8 @@ import { refreshPlatformIdentity } from "./platformSecurity";
 import { registerPlatformAdmin } from "./platformAdmin";
 import { initializeBillingFoundation, enforceWorkspaceSubscription } from "./billingState";
 import { registerSalesInquiries } from "./salesInquiries";
+import { registerPromotionalCampaignRoutes } from "./promotionalCampaigns";
+import { registerStripeCatalogGovernance } from "./stripeCatalogGovernance";
 import { registerBillingAdmin, registerCustomerBilling } from "./billingRoutes";
 import {initializeStripe,WebhookHandlers} from "./stripeRuntime";
 import {startBillingReconciler} from "./stripeFulfillment";
@@ -179,6 +181,8 @@ app.use((req, res, next) => {
   registerStripeBilling(app,"admin");
   registerPlatformAdmin(app);
   registerSalesInquiries(app);
+  registerPromotionalCampaignRoutes(app);
+  registerStripeCatalogGovernance(app);
   app.use("/api", attachWorkspace);
   app.use("/api", (req, res, next) => {
     const publicApiPaths = new Set([
