@@ -70,14 +70,40 @@ prices; further catalog expansion requires another explicit approval.**
     verified Clerk test account. No alternate login is permitted, no extra
     owned workspace should be created, and public registration must stay closed.
 
-## 3. Hosted payment scenarios
+## 4. Consolidated Authenticated Acceptance Workflows (Phases 3–6C)
 
-Only after the preconditions are satisfied, complete each authorized hosted
-payment once, using Stripe's standard successful **test** card:
+Execute one workflow at a time in the **development** environment using marked test fixtures. Never use live payment cards, live ServiceTitan writes, or actual customer email addresses.
 
-| Workspace | Selection | Expected recurring test price |
-|---|---|---|
-|76|Individual annual|$120/year|
+### Workflow A — Financial Engine, After Hours & Compensation Controls (Phases 3–4)
+- **Roles:** Workspace Owner / Admin, Manager, User.
+- **Verify:**
+  1. Workspace switching & isolation; personal default tenant persists across reload; Clerk login session attribution records once per session.
+  2. Quote duplication & explicit recalculation preserve historical quote snapshots verbatim; Manager/User quote visibility & push permission matrix (`none`, `reprice_only`, `add_new_only`, `both`, `admin`) enforced server-side.
+  3. Independent After Hours technician pay multiplier & selling-price multiplier reconcile forward/reverse parity; compensation source precedence (ServiceTitan -> 1h fresh cache -> max 24h stale on transient error -> admin fallback); hourly pricing blocked when no positive technician pay exists.
+  4. Server-authoritative minimum gross margin enforcement blocks below-floor pushes.
+
+### Workflow B — Commercial Tiers, Managed Items & Inquiries (Phases 5–6A)
+- **Roles:** Signed-out visitor, Starter/Growth/Pro customer fixture, Platform Super Admin.
+- **Verify:**
+  1. Starter single-item repricing & 500-item cap; Growth 5,000-item cap & authoritative inactive/deleted item capacity release (preserving historical quotes); durable push queue anti-starvation & cross-workspace tenant lock.
+  2. Enterprise & Consultant Partner inquiry forms on `/pricing` record into `Sales & Partnerships` without creating accounts or charging cards; Partner enrollment requires manual Platform Admin approval and explicit client workspace isolation.
+
+### Workflow C — Founding Customer Program & 4 Owner-Operated Sandbox Checkout Scenarios (Phases 6B–6C)
+- **Authorized Remaining Checkout Budget:** 4 sessions (`15/19` used on `acct_1UVzWR8FS570URzt`).
+- **Pre-Verified Live Stripe Invoice Previews (`stripe.invoices.createPreview`):**
+  1. **Scenario 1 — Standard Growth Monthly:** `price_1UlthN8FS570URztksM8Syl2` → `$249.00` subtotal, `$0` discount.
+  2. **Scenario 2 — Founding Starter Monthly:** `price_1UlthJ8FS570URztkxSszYNe` + coupon `qoAuQ1Jm` → `$79.00` subtotal, `-$19.75` discount, `$59.25` discounted subtotal.
+  3. **Scenario 3 — Founding Growth Annual:** `price_1UlthO8FS570URzt50Ec0jK6` + coupon `qoAuQ1Jm` → `$2,490.00` subtotal, `-$622.50` discount, `$1,867.50` discounted subtotal (Guided Onboarding waived).
+  4. **Scenario 4 — Founding Pro Annual + 2 Additional Tenants:** `price_1UlthS8FS570URzt1RY8EwOu` (qty 1) + `price_1UlthW8FS570URztVw6YiKyZ` (qty 2) + coupon `qoAuQ1Jm` → `$5,990.00` base (`-$1,497.50` discount) + `$2,980.00` extra tenants (`$0` discount) = `$7,472.50` discounted subtotal (5 tenants authorized, Guided Onboarding waived).
+- **Verify in Platform Admin:** Founding waitlist submission, atomic 50-org cap, Promotional Campaigns panel, manual reinstatement review (verifying original expiration preserved & `max_redemptions=50` conflict flagged), and prorated Monthly↔Annual transition preview.
+
+### Workflow D — Resend Transactional Email Readiness & Controlled Test Delivery (Phase 6C)
+- **Preconditions (Manual Owner Setup):** Configure DNS for `notify.pricebook-calc.com`, add restricted sending-only `RESEND_API_KEY` to Replit Secrets, set `RESEND_FROM_EMAIL`, `RESEND_REPLY_TO`, `RESEND_DOMAIN_VERIFIED=true`, `EMAIL_DELIVERY_MODE=test_allowlist`, and `EMAIL_TEST_RECIPIENT_ALLOWLIST=<owner-approved-test-email>`.
+- **Verify in Platform Admin (`Billing -> Provider Admin Tools`):**
+  1. Readiness panel displays configured status, domain status, `test_allowlist` mode, and `Production Locked Off`.
+  2. Inspect HTML & plain-text template previews with synthetic data across Founding, Sales, Workspace, and Billing templates.
+  3. Execute up to 5 controlled test sends strictly to the approved allowlisted recipient; confirm provider acceptance, masked delivery history, and inbox receipt separately. Confirm historical suppressed jobs remain un-sent.
+
 |77|Business monthly|$24/month|
 |78|Business annual|$240/year|
 |79|Individual + tenant|$15/month|

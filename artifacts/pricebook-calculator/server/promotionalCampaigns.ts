@@ -382,6 +382,210 @@ export async function prepareScopedFoundingInvitation(params: {
   };
 }
 
+/**
+ * Pure, deterministic, auditable promotional billing interval transition preview (Sections 14 & 15).
+ * Allocation method: exact_calendar_day_ratio = remainingPromoDays / newBillingPeriodDays (base subscription only).
+ * Never restarts or extends the original 12-month promotional window.
+ * Provider execution remains safely gated until Stripe subscription schedule / invoice-item proration is verified.
+ */
+export function computePromotionalIntervalTransitionPreview(params: {
+  planId: "starter" | "growth" | "pro";
+  currentInterval: "monthly" | "annual";
+  requestedInterval: "monthly" | "annual";
+  additionalTenants?: number;
+  promoStartsAt: Date;
+  promoExpiresAt: Date;
+  transitionDate: Date;
+  discountPercent?: number;
+  existingPaidCreditCents?: number;
+}) {
+  const discountPct = params.discountPercent ?? 25;
+  const extraTenants = params.planId === "pro" ? Math.max(0, Math.floor(params.additionalTenants ?? 0)) : 0;
+  const tier = COMMERCIAL_PLAN_CATALOG[params.planId];
+  const stdAnnualBaseCents = tier.annualBaseCents!;
+  const stdMonthlyBaseCents = tier.monthlyBaseCents!;
+  const extraAnnualCents = extraTenants * (tier.additionalTenantAnnualCents ?? 0);
+  const extraMonthlyCents = extraTenants * (tier.additionalTenantMonthlyCents ?? 0);
+
+  const msPerDay = 86_400_000;
+  const remainingMs = Math.max(0, params.promoExpiresAt.getTime() - params.transitionDate.getTime());
+  const remainingPromoDays = Math.floor(remainingMs / msPerDay);
+  const newPeriodDays = params.requestedInterval === "annual" ? 365 : 30;
+  const eligibleRatio = remainingPromoDays > 0 ? Math.min(1, remainingPromoDays / newPeriodDays) : 0;
+
+  const currentBaseCents = params.currentInterval === "annual" ? stdAnnualBaseCents : stdMonthlyBaseCents;
+  const currentAddOnCents = params.currentInterval === "annual" ? extraAnnualCents : extraMonthlyCents;
+  const requestedBaseCents = params.requestedInterval === "annual" ? stdAnnualBaseCents : stdMonthlyBaseCents;
+  const requestedAddOnCents = params.requestedInterval === "annual" ? extraAnnualCents : extraMonthlyCents;
+
+  // Prorated promotional discount applies EXCLUSIVELY to the portion of eligible base coverage inside remaining promo window
+  const fullDiscountCents = Math.round((requestedBaseCents * discountPct) / 100);
+  const applicablePromotionalAdjustmentCents = Math.round(fullDiscountCents * eligibleRatio);
+  const existingPaidCreditCents = Math.max(0, Math.round(params.existingPaidCreditCents ?? 0));
+  const netBeforeTaxCents = Math.max(0, requestedBaseCents + requestedAddOnCents - applicablePromotionalAdjustmentCents - existingPaidCreditCents);
+
+  const nextRenewalDate = new Date(params.transitionDate);
+  if (params.requestedInterval === "annual") {
+    nextRenewalDate.setUTCFullYear(nextRenewalDate.getUTCFullYear() + 1);
+  } else {
+    nextRenewalDate.setUTCMonth(nextRenewalDate.getUTCMonth() + 1);
+  }
+
+  return {
+    allocationMethod: "exact_calendar_day_ratio" as const,
+    originalPromoStartsAt: params.promoStartsAt.toISOString(),
+    originalPromoExpiresAt: params.promoExpiresAt.toISOString(),
+    transitionDate: params.transitionDate.toISOString(),
+    remainingPromoDays,
+    newPeriodDays,
+    eligibleCoverageRatio: Number(eligibleRatio.toFixed(6)),
+    currentInterval: params.currentInterval,
+    requestedInterval: params.requestedInterval,
+    currentSubscriptionTotalCents: currentBaseCents + currentAddOnCents,
+    requestedSubscriptionStandardTotalCents: requestedBaseCents + requestedAddOnCents,
+    eligibleBaseChargeCents: requestedBaseCents,
+    ineligibleAddOnChargeCents: requestedAddOnCents,
+    existingPaidCreditCents,
+    applicablePromotionalAdjustmentCents,
+    estimatedAmountDueBeforeTaxCents: netBeforeTaxCents,
+    taxNote: "Applicable taxes are calculated authoritatively by Stripe at invoice time.",
+    nextRenewalDate: nextRenewalDate.toISOString(),
+    futureStandardRenewalPriceCents: requestedBaseCents + requestedAddOnCents,
+    preservesOriginalExpiration: true,
+    restartsPromotionalPeriod: false,
+    providerExecutionBlocked: params.currentInterval !== params.requestedInterval,
+    providerBlockReason:
+      params.currentInterval === "monthly" && params.requestedInterval === "annual"
+        ? "Stripe repeating coupons discount the entire annual invoice (25% off full year) rather than prorating only remaining promo days. Provider execution remains gated pending an approved Stripe Subscription Schedule / Invoice Item adjustment."
+        : params.currentInterval === "annual" && params.requestedInterval === "monthly"
+          ? "Annual-to-monthly transition requires verified handling of unused annual paid coverage without silent credits/refunds. Provider execution remains gated pending explicit refund/credit policy."
+          : null,
+  };
+}
+
+/**
+ * Platform Admin manual Founding Customer reinstatement review (Sections 12 & 13).
+ * Preserves original membership, campaign version, start/expiration timestamps, and 50-org cap.
+ * Rejects expired memberships and flags Stripe max_redemptions=50 provider conflict safely.
+ */
+export async function reviewFoundingReinstatement(params: {
+  enrollmentId: number;
+  actorUserId: number | null;
+  actorName: string;
+  reason: string;
+  now?: Date;
+}): Promise<{
+  approvedForAdminReview: boolean;
+  executionStatus: "approved_pending_provider_mechanism" | "rejected";
+  code?: string;
+  message: string;
+  providerRedemptionConflict: boolean;
+  originalPromoStartsAt?: string;
+  originalPromoExpiresAt?: string;
+  remainingDays?: number;
+}> {
+  const now = params.now ?? new Date();
+  if (!params.reason || params.reason.trim().length < 10) {
+    return {
+      approvedForAdminReview: false,
+      executionStatus: "rejected",
+      code: "reason_required",
+      message: "An explicit administrative reason (at least 10 characters) is required for reinstatement.",
+      providerRedemptionConflict: false,
+    };
+  }
+
+  const { rows: [enr] } = await pool.query(
+    `SELECT e.*, pm.stripe_coupon_id
+     FROM promotional_enrollments e
+     LEFT JOIN promotional_provider_mappings pm ON pm.campaign_version_id = e.campaign_version_id AND pm.pricing_mode = 'test'
+     WHERE e.id = $1`,
+    [params.enrollmentId],
+  );
+  if (!enr) {
+    return {
+      approvedForAdminReview: false,
+      executionStatus: "rejected",
+      code: "enrollment_not_found",
+      message: "Original founding enrollment not found.",
+      providerRedemptionConflict: false,
+    };
+  }
+  if (!enr.promo_starts_at || !enr.promo_expires_at) {
+    return {
+      approvedForAdminReview: false,
+      executionStatus: "rejected",
+      code: "never_redeemed",
+      message: "Only a previously redeemed founding membership can be reinstated.",
+      providerRedemptionConflict: false,
+    };
+  }
+  if (enr.state === "redeemed") {
+    return {
+      approvedForAdminReview: false,
+      executionStatus: "rejected",
+      code: "already_active",
+      message: "This organization already has an active founding membership; duplicate benefits are prevented.",
+      providerRedemptionConflict: false,
+    };
+  }
+
+  const startsAt = new Date(enr.promo_starts_at);
+  const expiresAt = new Date(enr.promo_expires_at);
+  if (now.getTime() >= expiresAt.getTime()) {
+    return {
+      approvedForAdminReview: false,
+      executionStatus: "rejected",
+      code: "promotional_period_expired",
+      message: "Original 12-month promotional period has already expired and cannot be reinstated or extended.",
+      providerRedemptionConflict: false,
+      originalPromoStartsAt: startsAt.toISOString(),
+      originalPromoExpiresAt: expiresAt.toISOString(),
+      remainingDays: 0,
+    };
+  }
+
+  const remainingDays = Math.max(1, Math.floor((expiresAt.getTime() - now.getTime()) / 86_400_000));
+  // Stripe's max_redemptions=50 coupon increments times_redeemed on every new subscription attachment.
+  // Re-attaching qoAuQ1Jm would consume a 2nd provider redemption out of 50!
+  const providerRedemptionConflict = Boolean(enr.stripe_coupon_id);
+
+  await pool.query(
+    `INSERT INTO promotional_reinstatement_audit (
+       enrollment_id, campaign_id, campaign_version_id, actor_user_id, actor_name,
+       reason, original_promo_starts_at, original_promo_expires_at,
+       provider_redemption_conflict, execution_status, details
+     )
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'approved_pending_provider_mechanism', $10::jsonb)`,
+    [
+      enr.id, enr.campaign_id, enr.campaign_version_id, params.actorUserId, params.actorName,
+      params.reason.trim(), startsAt, expiresAt, providerRedemptionConflict,
+      JSON.stringify({ remainingDays, stripeCouponId: enr.stripe_coupon_id ?? null }),
+    ],
+  );
+
+  await pool.query(
+    `INSERT INTO promotional_audit_log (campaign_id, campaign_version_id, enrollment_id, actor_user_id, actor_name, action, details)
+     VALUES ($1, $2, $3, $4, $5, 'reinstatement_reviewed', $6::jsonb)`,
+    [
+      enr.campaign_id, enr.campaign_version_id, enr.id, params.actorUserId, params.actorName,
+      JSON.stringify({ remainingDays, providerRedemptionConflict, originalPromoExpiresAt: expiresAt.toISOString() }),
+    ],
+  );
+
+  return {
+    approvedForAdminReview: true,
+    executionStatus: "approved_pending_provider_mechanism",
+    providerRedemptionConflict,
+    originalPromoStartsAt: startsAt.toISOString(),
+    originalPromoExpiresAt: expiresAt.toISOString(),
+    remainingDays,
+    message: providerRedemptionConflict
+      ? `Reinstatement review recorded for remaining ${remainingDays} days through ${expiresAt.toISOString().slice(0, 10)}. Automated Stripe coupon re-application is gated because re-applying coupon ${enr.stripe_coupon_id} (max_redemptions=50) would consume a second provider redemption slot.`
+      : `Reinstatement review recorded for remaining ${remainingDays} days through ${expiresAt.toISOString().slice(0, 10)}.`,
+  };
+}
+
 export function registerPromotionalCampaignRoutes(app: Express) {
   // Platform Super Admin: Full promotional campaign overview, versions, provider mappings, enrollments & test-mode analytics
   app.get("/api/platform-admin/promotions", requireSuperAdmin, async (_req, res) => {
@@ -569,6 +773,69 @@ export function registerPromotionalCampaignRoutes(app: Express) {
       res.status(201).json(inv);
     } catch (err: any) {
       res.status(500).json({ message: err.message ?? "Unable to prepare invitation." });
+    }
+  });
+
+  // Platform Admin: Manual Founding Customer reinstatement review (Sections 12 & 13)
+  app.post("/api/platform-admin/promotions/enrollments/:id/reinstatement-review", requireSuperAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ message: "Invalid enrollment ID." });
+      const schema = z.object({ reason: z.string().trim().min(10).max(500) }).strict();
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ message: parsed.error.errors[0]?.message ?? "Administrative reason (min 10 chars) is required." });
+
+      const result = await reviewFoundingReinstatement({
+        enrollmentId: id,
+        actorUserId: req.user?.id ?? null,
+        actorName: req.user?.name ?? "Platform Admin",
+        reason: parsed.data.reason,
+      });
+      return res.status(result.approvedForAdminReview ? 200 : 400).json(result);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message ?? "Unable to process reinstatement review." });
+    }
+  });
+
+  // Platform Admin: Auditable Promotional Billing Interval Change Preview (Sections 14 & 15)
+  app.post("/api/platform-admin/promotions/transition-preview", requireSuperAdmin, async (req, res) => {
+    try {
+      const schema = z.object({
+        planId: z.enum(["starter", "growth", "pro"]),
+        currentInterval: z.enum(["monthly", "annual"]),
+        requestedInterval: z.enum(["monthly", "annual"]),
+        additionalTenants: z.number().int().min(0).max(50).optional().default(0),
+        promoStartsAt: z.string().datetime(),
+        promoExpiresAt: z.string().datetime(),
+        transitionDate: z.string().datetime().optional(),
+        existingPaidCreditCents: z.number().int().min(0).optional().default(0),
+      }).strict();
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ message: parsed.error.errors[0]?.message ?? "Invalid transition preview request." });
+
+      const preview = computePromotionalIntervalTransitionPreview({
+        planId: parsed.data.planId,
+        currentInterval: parsed.data.currentInterval,
+        requestedInterval: parsed.data.requestedInterval,
+        additionalTenants: parsed.data.additionalTenants,
+        promoStartsAt: new Date(parsed.data.promoStartsAt),
+        promoExpiresAt: new Date(parsed.data.promoExpiresAt),
+        transitionDate: parsed.data.transitionDate ? new Date(parsed.data.transitionDate) : new Date(),
+        existingPaidCreditCents: parsed.data.existingPaidCreditCents,
+      });
+
+      await pool.query(
+        `INSERT INTO promotional_transition_previews (plan_id, current_interval, requested_interval, additional_tenants, allocation_method, preview_payload, provider_execution_blocked, created_by_user_id)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)`,
+        [
+          parsed.data.planId, parsed.data.currentInterval, parsed.data.requestedInterval, parsed.data.additionalTenants,
+          preview.allocationMethod, JSON.stringify(preview), preview.providerExecutionBlocked, req.user?.id ?? null,
+        ],
+      );
+
+      res.json(preview);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message ?? "Unable to compute transition preview." });
     }
   });
 }

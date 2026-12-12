@@ -39,6 +39,13 @@ export default function ProviderAdminTools({ workspaces, priceVersions, agreemen
   const q = useQuery<ProviderAdminStatus>({ queryKey: [...KEY], queryFn: getProviderAdmin, refetchOnWindowFocus: false });
   const driftQ = useQuery<any>({ queryKey: ["platform-admin", "billing", "provider", "drift"], queryFn: () => paGet("/billing/provider/drift"), refetchOnWindowFocus: false });
   const previewQ = useQuery<any>({ queryKey: ["platform-admin", "billing", "provider", "sync-preview"], queryFn: () => paGet("/billing/provider/sync-preview"), refetchOnWindowFocus: false });
+  const notifQ = useQuery<any>({ queryKey: ["platform-admin", "notifications", "status"], queryFn: () => paGet("/notifications/status"), refetchOnWindowFocus: false });
+  const [previewType, setPreviewType] = useState("founding_waitlist_confirmation");
+  const tplPreviewQ = useQuery<any>({
+    queryKey: ["platform-admin", "notifications", "preview", previewType],
+    queryFn: () => paGet(`/notifications/preview/${previewType}`),
+    refetchOnWindowFocus: false,
+  });
   const invalidate = () => Promise.all([qc.invalidateQueries({ queryKey: ["platform-admin", "billing"] }), qc.invalidateQueries({ queryKey: ["billing"] })]);
   const [syncBusy, setSyncBusy] = useState<string | null>(null);
   const [syncMsg, setSyncMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -133,6 +140,48 @@ export default function ProviderAdminTools({ workspaces, priceVersions, agreemen
                       </p>
                     </div>
                   ) : null}
+                </div>
+                {/* Resend Transactional Notification Management (Phase 6C Section 30) */}
+                <div className="rounded-lg border border-border bg-muted/30 p-3 space-y-2.5 text-xs" data-testid="provider-notification-management">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="font-semibold">Transactional Email (Resend) Readiness</p>
+                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
+                      Production Locked Off
+                    </span>
+                  </div>
+                  {notifQ.data ? (
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-2 gap-1.5 text-[11px] text-muted-foreground">
+                        <span>API Key: <strong>{notifQ.data.readiness.apiKeyConfigured ? "Yes" : "No"}</strong></span>
+                        <span>Domain ({notifQ.data.readiness.approvedDomain}): <strong>{notifQ.data.readiness.domainVerificationStatus}</strong></span>
+                        <span>Mode: <strong>{notifQ.data.readiness.deliveryMode}</strong></span>
+                        <span>Test Recipient: <strong>{notifQ.data.readiness.testRecipientConfigured ? "Configured" : "Not configured"}</strong></span>
+                        <span>Reply-To: <strong>{notifQ.data.readiness.replyToConfigured ? "Configured" : "Not configured"}</strong></span>
+                        <span>Outbox Records: <strong>{notifQ.data.history.length}</strong></span>
+                      </div>
+                      <div className="pt-1 border-t border-border space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium">Template Preview (Synthetic Data)</span>
+                          <select
+                            value={previewType}
+                            onChange={(e) => setPreviewType(e.target.value)}
+                            className="h-7 rounded border border-input bg-background px-2 text-[11px]"
+                            aria-label="Notification template preview"
+                          >
+                            {(notifQ.data.availableTypes ?? []).map((t: string) => (
+                              <option key={t} value={t}>{t}</option>
+                            ))}
+                          </select>
+                        </div>
+                        {tplPreviewQ.data && (
+                          <div className="rounded border border-border bg-background p-2 space-y-1">
+                            <p className="font-medium text-foreground">Subject: {tplPreviewQ.data.subject}</p>
+                            <p className="text-[11px] text-muted-foreground whitespace-pre-line max-h-24 overflow-y-auto">{tplPreviewQ.data.text}</p>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ) : <p className="text-muted-foreground">Loading notification readiness...</p>}
                 </div>
               </div>
               <div className="space-y-3">

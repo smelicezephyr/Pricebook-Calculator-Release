@@ -22,6 +22,7 @@ import { initializeBillingFoundation, enforceWorkspaceSubscription } from "./bil
 import { registerSalesInquiries } from "./salesInquiries";
 import { registerPromotionalCampaignRoutes } from "./promotionalCampaigns";
 import { registerStripeCatalogGovernance } from "./stripeCatalogGovernance";
+import { registerNotificationRoutes } from "./notificationService";
 import { registerBillingAdmin, registerCustomerBilling } from "./billingRoutes";
 import {initializeStripe,WebhookHandlers} from "./stripeRuntime";
 import {startBillingReconciler} from "./stripeFulfillment";
@@ -183,6 +184,7 @@ app.use((req, res, next) => {
   registerSalesInquiries(app);
   registerPromotionalCampaignRoutes(app);
   registerStripeCatalogGovernance(app);
+  registerNotificationRoutes(app);
   app.use("/api", attachWorkspace);
   app.use("/api", (req, res, next) => {
     const publicApiPaths = new Set([

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { pool } from "./db";
 import { requireSuperAdmin } from "./platformSecurity";
+import { scheduleNotification } from "./notificationService";
 
 export const INQUIRY_STATUSES = [
   "new",
@@ -234,6 +235,20 @@ export function registerSalesInquiries(app: Express) {
         inquiryType: data.inquiryType,
         businessEmail: emailNorm,
         companyName: data.companyName,
+      }).catch(() => {});
+
+      // Durable outbox scheduling (strictly suppressed by default in dev; failure never rolls back inquiry)
+      const confirmationType = isFounding
+        ? "founding_waitlist_confirmation"
+        : isEnterprise
+          ? "enterprise_inquiry_confirmation"
+          : "partner_inquiry_confirmation";
+      await scheduleNotification({
+        businessEventKey: `inquiry-confirmation:${created.id}`,
+        notificationType: confirmationType,
+        recipientEmail: emailNorm,
+        templateData: { firstName: data.firstName, companyName: data.companyName },
+        correlationId: `inquiry:${created.id}`,
       }).catch(() => {});
 
       return res.status(201).json({

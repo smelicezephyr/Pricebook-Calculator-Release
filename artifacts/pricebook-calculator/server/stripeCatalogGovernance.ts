@@ -5,7 +5,7 @@ import { requireSuperAdmin } from "./platformSecurity";
 
 export const AUTHORIZED_SANDBOX_MAX_PRODUCTS = 18;
 export const AUTHORIZED_SANDBOX_MAX_PRICES = 34;
-export const AUTHORIZED_SANDBOX_MAX_CHECKOUT_SESSIONS = 15;
+export const AUTHORIZED_SANDBOX_MAX_CHECKOUT_SESSIONS = 19;
 
 export interface CatalogDriftItem {
   kind: "matched" | "missing" | "unexpected" | "amount_mismatch" | "interval_mismatch" | "product_mismatch" | "environment_mismatch" | "inactive" | "promo_mismatch";
