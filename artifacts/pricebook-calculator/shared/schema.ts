@@ -49,6 +49,10 @@ export const tenants = pgTable("tenants", {
   isActive: boolean("is_active").notNull().default(true),
   sortOrder: integer("sort_order").notNull().default(0),
   afterHoursMultiplier: real("after_hours_multiplier").notNull().default(1.5),
+  afterHoursTechPayMultiplier: real("after_hours_tech_pay_multiplier").notNull().default(1.5),
+  manualTechRateFallback: numeric("manual_tech_rate_fallback"),
+  manualTechRateUpdatedAt: timestamp("manual_tech_rate_updated_at"),
+  manualTechRateUpdatedByUserId: integer("manual_tech_rate_updated_by_user_id"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -201,6 +205,9 @@ export const tenantLaborRates = pgTable("tenant_labor_rates", {
   workspaceId: integer("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
   tenantId: integer("tenant_id").notNull().references(() => tenants.id, { onDelete: "cascade" }),
   highestTechRate: numeric("highest_tech_rate").notNull(),
+  activeTechCount: integer("active_tech_count"),
+  missingRateTechCount: integer("missing_rate_tech_count"),
+  zeroRateTechCount: integer("zero_rate_tech_count"),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 }, (table) => ({
   uniqueWorkspaceTenantRate: uniqueIndex("unique_workspace_tenant_labor_rate").on(table.workspaceId, table.tenantId),
@@ -262,6 +269,7 @@ export const settings = pgTable("settings", {
   // Optional workspace workflow preferences
   serviceCodePrefix: text("service_code_prefix").notNull().default(""),
   requirePriceReveal: boolean("require_price_reveal").notNull().default(false),
+  allowManualTechRateOverride: boolean("allow_manual_tech_rate_override").notNull().default(false),
 }, (table) => ({
   uniqueWorkspaceSettings: uniqueIndex("unique_workspace_settings").on(table.workspaceId),
 }));

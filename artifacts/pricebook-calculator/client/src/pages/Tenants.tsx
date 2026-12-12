@@ -196,6 +196,8 @@ export default function Tenants() {
       locationId: null,
       isActive: true,
       afterHoursMultiplier: 1.5,
+      afterHoursTechPayMultiplier: 1.5,
+      manualTechRateFallback: "",
     } as any);
     setIsOpen(true);
   };
@@ -212,6 +214,8 @@ export default function Tenants() {
       locationId: tenant.locationId ?? null,
       isActive: tenant.isActive,
       afterHoursMultiplier: (tenant as any).afterHoursMultiplier ?? 1.5,
+      afterHoursTechPayMultiplier: (tenant as any).afterHoursTechPayMultiplier ?? 1.5,
+      manualTechRateFallback: (tenant as any).manualTechRateFallback ?? "",
     } as any);
     setIsOpen(true);
   };
@@ -541,27 +545,80 @@ export default function Tenants() {
                   </FormItem>
                 )}
               />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <FormField
+                  control={form.control}
+                  name={"afterHoursMultiplier" as any}
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel className="flex items-center gap-1.5 text-red-600 font-bold">
+                        After Hours Selling Price Multiplier
+                      </FormLabel>
+                      <FormControl>
+                        <Input
+                          type="number"
+                          step="0.01"
+                          min="1"
+                          {...field}
+                          value={field.value ?? 1.5}
+                          onChange={(e) => field.onChange(parseFloat(e.target.value) || 1.5)}
+                          data-testid="input-after-hours-multiplier"
+                        />
+                      </FormControl>
+                      <FormDescription>
+                        Applied once to the normal-hours selling price when After Hours is active (default 1.5).
+                      </FormDescription>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
+                  name={"afterHoursTechPayMultiplier" as any}
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel className="flex items-center gap-1.5 font-bold">
+                        After Hours Technician Pay Multiplier
+                      </FormLabel>
+                      <FormControl>
+                        <Input
+                          type="number"
+                          step="0.01"
+                          min="1"
+                          {...field}
+                          value={field.value ?? 1.5}
+                          onChange={(e) => field.onChange(parseFloat(e.target.value) || 1.5)}
+                          data-testid="input-after-hours-tech-pay-multiplier"
+                        />
+                      </FormControl>
+                      <FormDescription>
+                        Applied to hourly technician pay before payroll burden in After Hours mode (default 1.5).
+                      </FormDescription>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+              </div>
               <FormField
                 control={form.control}
-                name={"afterHoursMultiplier" as any}
+                name={"manualTechRateFallback" as any}
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel className="flex items-center gap-1.5 text-red-600 font-bold">
-                      After Hours Pricing Multiplier
-                    </FormLabel>
+                    <FormLabel>Manual Technician Pay Fallback ($/hr, Optional)</FormLabel>
                     <FormControl>
                       <Input
                         type="number"
                         step="0.01"
-                        min="1"
+                        min="0"
+                        placeholder="0.00"
                         {...field}
-                        value={field.value ?? 1.5}
-                        onChange={(e) => field.onChange(parseFloat(e.target.value) || 1.5)}
-                        data-testid="input-after-hours-multiplier"
+                        value={field.value ?? ""}
+                        onChange={(e) => field.onChange(e.target.value === "" ? null : e.target.value)}
+                        data-testid="input-manual-tech-rate-fallback"
                       />
                     </FormControl>
                     <FormDescription>
-                      Final price is multiplied by this value when After Hours mode is active (e.g. 1.5 = 50% surcharge).
+                      Used only when ServiceTitan cannot return a valid positive hourly pay rate for this tenant. ServiceTitan automatically takes priority again once valid compensation is available.
                     </FormDescription>
                     <FormMessage />
                   </FormItem>

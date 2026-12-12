@@ -5,6 +5,7 @@ import { useCreateQuote } from "@/hooks/use-quotes";
 import { useAuth } from "@/contexts/AuthContext";
 import { useTenants } from "@/hooks/use-tenants";
 import { InputMoney } from "@/components/InputMoney";
+import { TechCompensationBanner } from "@/components/TechCompensationBanner";
 import { RevealPriceGate } from "@/components/RevealPriceGate";
 import { TenantTaxSelector } from "@/components/TenantTaxSelector";
 import { Button } from "@/components/ui/button";
@@ -72,7 +73,7 @@ export default function RepairCalculator() {
   const [selectedTenantId, setSelectedTenantId] = useState<number | null>(null);
   const [laborMode, setLaborMode] = useState<"dollars" | "percent">("dollars");
   const [hasInitialized, setHasInitialized] = useState(false);
-  const { settings, isLoading: settingsLoading } = useSettings(selectedTenantId);
+  const { settings, techCompensation, refreshTechRate, isLoading: settingsLoading } = useSettings(selectedTenantId);
 
   const markupOptions = Array.from({ length: 30 }, (_, i) => 300 - i * 10);
 
@@ -101,6 +102,13 @@ export default function RepairCalculator() {
 
   const selectedTenant = tenantList.find(t => t.id === selectedTenantId);
   const afterHoursPricingMultiplier = (selectedTenant as any)?.afterHoursMultiplier ?? 1.5;
+  const afterHoursTechPayMultiplier = (selectedTenant as any)?.afterHoursTechPayMultiplier ?? 1.5;
+  const resolvedCompensationSource =
+    techCompensation?.rate != null && techCompensation.rate > 0
+      ? techCompensation.source
+      : parseFloat(highestTechRate) > 0
+        ? "temporary_manual_input"
+        : "unavailable";
 
   const partsTotal = parseFloat(partsCost) || 0;
   const baseLaborRateVal = parseFloat(laborRate) || 0;
@@ -126,6 +134,7 @@ export default function RepairCalculator() {
     financingReportingPolicy: settings?.financingReportingPolicy ?? "legacy",
     afterHours,
     afterHoursPricingMultiplier,
+    afterHoursTechPayMultiplier,
     roundUp,
   });
 
@@ -179,6 +188,8 @@ export default function RepairCalculator() {
         laborMode,
         afterHours,
         afterHoursPricingMultiplier,
+        afterHoursTechPayMultiplier,
+        compensationSource: resolvedCompensationSource,
         roundUp,
         tenantId: selectedTenantId,
         financingRecoveryPolicy: settings?.financingRecoveryPolicy ?? "legacy",
@@ -265,10 +276,14 @@ export default function RepairCalculator() {
         laborHours: laborHoursVal,
         numTechs: parseFloat(numTechs) || 1,
         highestTechRate: parseFloat(highestTechRate) || 0,
+        compensationSource: resolvedCompensationSource,
+        laborBurdenPercent: workspaceBurdenPct,
         laborRate: parseFloat(laborRate) || 0,
         commissionPercent,
         financingFeePercent,
         afterHours,
+        afterHoursPricingMultiplier,
+        afterHoursTechPayMultiplier,
         roundUp,
       },
       outputs: {
@@ -529,8 +544,18 @@ export default function RepairCalculator() {
                   />
 
                   <p className="text-xs text-muted-foreground">
-                    ${parseFloat(settings?.laborHourlyRate ?? "0.00").toFixed(2)}/hr per technician
+                    {highestTechRateVal > 0
+                      ? `Tech pay: $${(highestTechRateVal * (afterHours ? afterHoursTechPayMultiplier : 1)).toFixed(2)}/hr (+${workspaceBurdenPct.toFixed(0)}% burden) · Billing: $${parseFloat(settings?.laborHourlyRate ?? "0.00").toFixed(2)}/hr`
+                      : `Billing rate: $${parseFloat(settings?.laborHourlyRate ?? "0.00").toFixed(2)}/hr`}
                   </p>
+                  <TechCompensationBanner
+                    compensation={techCompensation}
+                    tenantId={selectedTenantId}
+                    requiresCompensation={laborMode === "dollars" && laborHoursVal > 0}
+                    manualRateValue={highestTechRate}
+                    onManualRateChange={setHighestTechRate}
+                    onRefresh={refreshTechRate}
+                  />
                 </>
               )}
             </div>

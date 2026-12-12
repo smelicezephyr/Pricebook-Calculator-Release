@@ -28,6 +28,14 @@ export async function initializeBillingFoundation() {
   // Additive Clerk authentication session tracking for deduplicated login activity (RPT-02)
   await pool.query(`ALTER TABLE login_events ADD COLUMN IF NOT EXISTS clerk_session_id text`);
   await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS login_events_user_clerk_session_uidx ON login_events (user_id, clerk_session_id) WHERE clerk_session_id IS NOT NULL`);
+  await pool.query(`ALTER TABLE tenants ADD COLUMN IF NOT EXISTS after_hours_tech_pay_multiplier real NOT NULL DEFAULT 1.5`);
+  await pool.query(`ALTER TABLE tenants ADD COLUMN IF NOT EXISTS manual_tech_rate_fallback numeric`);
+  await pool.query(`ALTER TABLE tenants ADD COLUMN IF NOT EXISTS manual_tech_rate_updated_at timestamp`);
+  await pool.query(`ALTER TABLE tenants ADD COLUMN IF NOT EXISTS manual_tech_rate_updated_by_user_id integer REFERENCES users(id) ON DELETE SET NULL`);
+  await pool.query(`ALTER TABLE settings ADD COLUMN IF NOT EXISTS allow_manual_tech_rate_override boolean NOT NULL DEFAULT false`);
+  await pool.query(`ALTER TABLE tenant_labor_rates ADD COLUMN IF NOT EXISTS active_tech_count integer`);
+  await pool.query(`ALTER TABLE tenant_labor_rates ADD COLUMN IF NOT EXISTS missing_rate_tech_count integer`);
+  await pool.query(`ALTER TABLE tenant_labor_rates ADD COLUMN IF NOT EXISTS zero_rate_tech_count integer`);
   // Preserve existing single-workspace member permissions, never copy them to new memberships.
   await pool.query(`UPDATE workspace_memberships m SET app_role=u.role,push_permission=u.push_permission
     FROM users u WHERE u.id=m.user_id AND m.role='member' AND m.app_role IS NULL

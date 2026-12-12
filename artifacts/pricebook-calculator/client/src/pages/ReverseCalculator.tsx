@@ -149,6 +149,7 @@ export default function ReverseCalculator() {
     const utilityRebateVal = parseFloat(utilityRebate) || 0;
     const highestTechVal = parseFloat(settings.highestTechRate || "0") || 0;
     const res = calculateReverseSystemPrice({
+      formulaVersion: PRICING_FORMULA_VERSION,
       sellingPrice: priceVal,
       materialsCost: matVal,
       equipmentCost: equipVal,
@@ -210,13 +211,16 @@ export default function ReverseCalculator() {
   const repairFinancingRate = (parseFloat(repairFinancingFeePercent) || 0) / 100;
 
   const revRepair = calculateReverseRepairPrice({
+    formulaVersion: PRICING_FORMULA_VERSION,
     sellingPrice: repairPriceVal,
     partsCost: repairPartsTotal,
     salesTaxPercent: parseFloat(repairSalesTaxPercent) || 0,
     laborMode: repairLaborMode,
     laborHours: repairLaborHoursVal,
     numTechs: Math.max(1, Number(repairNumTechs) || 1),
-    highestTechRate: repairHighestTechRateVal * (copiedRepair?.afterHours ? 1.5 : 1),
+    highestTechRate: repairHighestTechRateVal,
+    afterHours: copiedRepair?.afterHours ?? false,
+    afterHoursTechPayMultiplier: copiedRepair?.afterHoursTechPayMultiplier ?? 1.5,
     laborBurdenPercent: workspaceBurdenPct,
     commissionPercent: parseFloat(repairCommissionPercent) || 0,
     financingFeePercent: parseFloat(repairFinancingFeePercent) || 0,
@@ -255,6 +259,7 @@ export default function ReverseCalculator() {
     commissionPercent: Number(repairCommissionPercent), financingFeePercent: Number(repairFinancingFeePercent),
     afterHours: copiedRepair?.afterHours ?? false,
     afterHoursPricingMultiplier: copiedRepair?.afterHoursPricingMultiplier,
+    afterHoursTechPayMultiplier: copiedRepair?.afterHoursTechPayMultiplier,
     financingRecoveryPolicy: settings?.financingRecoveryPolicy ?? "legacy",
     financingReportingPolicy: settings?.financingReportingPolicy ?? "legacy",
     roundUp: copiedRepair?.roundUp ?? false,

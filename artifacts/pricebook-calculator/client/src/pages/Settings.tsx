@@ -57,6 +57,7 @@ const INITIAL_PRICING_FORM_DEFAULTS = {
   financingReportingPolicy: "legacy" as const,
   serviceCodePrefix: "",
   requirePriceReveal: false,
+  allowManualTechRateOverride: false,
 };
 
 export default function Settings() {
@@ -140,6 +141,7 @@ export default function Settings() {
         financingReportingPolicy: settings.financingReportingPolicy ?? "legacy",
         serviceCodePrefix: settings.serviceCodePrefix ?? "",
         requirePriceReveal: settings.requirePriceReveal ?? false,
+        allowManualTechRateOverride: (settings as any).allowManualTechRateOverride ?? false,
       });
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -936,6 +938,27 @@ export default function Settings() {
                           checked={Boolean(field.value)}
                           onCheckedChange={field.onChange}
                           data-testid="switch-require-price-reveal"
+                        />
+                      </FormControl>
+                    </FormItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
+                  name={"allowManualTechRateOverride" as any}
+                  render={({ field }) => (
+                    <FormItem className="flex flex-row items-center justify-between rounded-lg border p-3.5 md:col-span-2">
+                      <div className="space-y-0.5 pr-4">
+                        <FormLabel>Allow Temporary Manual Technician Pay Rate</FormLabel>
+                        <FormDescription>
+                          When enabled, non-admin users may enter a temporary hourly technician pay rate for an individual calculation if ServiceTitan compensation and tenant fallback are unavailable. Persistent tenant fallbacks always remain administrator-only.
+                        </FormDescription>
+                      </div>
+                      <FormControl>
+                        <Switch
+                          checked={Boolean(field.value)}
+                          onCheckedChange={field.onChange}
+                          data-testid="switch-allow-manual-tech-rate"
                         />
                       </FormControl>
                     </FormItem>

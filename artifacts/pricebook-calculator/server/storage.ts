@@ -51,8 +51,19 @@ export interface IStorage {
   getTenantIdsByWorkspace(workspaceId: number): Promise<number[]>;
   getWorkspaceUserIds(workspaceId: number): Promise<number[]>;
   getTenantWithCredentials(tenantId: number, workspaceId?: number): Promise<ServiceTitanTenant | undefined>;
-  getTenantLaborRate(workspaceId: number, tenantId: number): Promise<{ rate: string; updatedAt: Date } | undefined>;
-  saveTenantLaborRate(workspaceId: number, tenantId: number, rate: number): Promise<void>;
+  getTenantLaborRate(workspaceId: number, tenantId: number): Promise<{
+    rate: string;
+    updatedAt: Date;
+    activeTechCount: number | null;
+    missingRateTechCount: number | null;
+    zeroRateTechCount: number | null;
+  } | undefined>;
+  saveTenantLaborRate(
+    workspaceId: number,
+    tenantId: number,
+    rate: number,
+    meta?: { activeTechCount?: number | null; missingRateTechCount?: number | null; zeroRateTechCount?: number | null },
+  ): Promise<void>;
 
   getSettings(workspaceId: number): Promise<Settings>;
   updateSettings(workspaceId: number, settings: InsertSettings): Promise<Settings>;
@@ -353,10 +364,19 @@ export class DatabaseStorage implements IStorage {
     return { ...tenant, clientSecret, appKey };
   }
 
-  async getTenantLaborRate(workspaceId: number, tenantId: number): Promise<{ rate: string; updatedAt: Date } | undefined> {
+  async getTenantLaborRate(workspaceId: number, tenantId: number): Promise<{
+    rate: string;
+    updatedAt: Date;
+    activeTechCount: number | null;
+    missingRateTechCount: number | null;
+    zeroRateTechCount: number | null;
+  } | undefined> {
     const [row] = await db.select({
       rate: tenantLaborRates.highestTechRate,
       updatedAt: tenantLaborRates.updatedAt,
+      activeTechCount: tenantLaborRates.activeTechCount,
+      missingRateTechCount: tenantLaborRates.missingRateTechCount,
+      zeroRateTechCount: tenantLaborRates.zeroRateTechCount,
     }).from(tenantLaborRates)
       .where(and(
         eq(tenantLaborRates.workspaceId, workspaceId),
@@ -366,7 +386,12 @@ export class DatabaseStorage implements IStorage {
     return row;
   }
 
-  async saveTenantLaborRate(workspaceId: number, tenantId: number, rate: number): Promise<void> {
+  async saveTenantLaborRate(
+    workspaceId: number,
+    tenantId: number,
+    rate: number,
+    meta?: { activeTechCount?: number | null; missingRateTechCount?: number | null; zeroRateTechCount?: number | null },
+  ): Promise<void> {
     const [tenant] = await db.select({ id: tenants.id }).from(tenants)
       .where(and(
         eq(tenants.id, tenantId),
@@ -375,16 +400,26 @@ export class DatabaseStorage implements IStorage {
       .limit(1);
     if (!tenant) throw new Error("Tenant not found in this workspace.");
 
+    const now = new Date();
     await db.insert(tenantLaborRates)
       .values({
         workspaceId,
         tenantId,
         highestTechRate: String(rate),
-        updatedAt: new Date(),
+        activeTechCount: meta?.activeTechCount ?? null,
+        missingRateTechCount: meta?.missingRateTechCount ?? null,
+        zeroRateTechCount: meta?.zeroRateTechCount ?? null,
+        updatedAt: now,
       })
       .onConflictDoUpdate({
         target: [tenantLaborRates.workspaceId, tenantLaborRates.tenantId],
-        set: { highestTechRate: String(rate), updatedAt: new Date() },
+        set: {
+          highestTechRate: String(rate),
+          activeTechCount: meta?.activeTechCount ?? null,
+          missingRateTechCount: meta?.missingRateTechCount ?? null,
+          zeroRateTechCount: meta?.zeroRateTechCount ?? null,
+          updatedAt: now,
+        },
       });
   }
 

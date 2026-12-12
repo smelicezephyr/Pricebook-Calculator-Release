@@ -4,6 +4,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { useCalculatorState } from "@/contexts/CalculatorContext";
 import { useCreateQuote } from "@/hooks/use-quotes";
 import { InputMoney } from "@/components/InputMoney";
+import { TechCompensationBanner } from "@/components/TechCompensationBanner";
 import { ResultsCard } from "@/components/ResultsCard";
 import { RevealPriceGate } from "@/components/RevealPriceGate";
 import { TenantTaxSelector } from "@/components/TenantTaxSelector";
@@ -72,7 +73,7 @@ export default function RepairGMCalculator() {
   const [targetGm, setTargetGm] = useState("");
   const [roundUp, setRoundUp] = useState(true);
   const [hasInitialized, setHasInitialized] = useState(false);
-  const { settings, isLoading: settingsLoading } = useSettings(selectedTenantId);
+  const { settings, techCompensation, refreshTechRate, isLoading: settingsLoading } = useSettings(selectedTenantId);
 
   useEffect(() => {
     if (settings && !hasInitialized) {
@@ -125,6 +126,13 @@ export default function RepairGMCalculator() {
 
   const selectedTenant = tenantList.find(t => t.id === selectedTenantId);
   const afterHoursPricingMultiplier = (selectedTenant as any)?.afterHoursMultiplier ?? 1.5;
+  const afterHoursTechPayMultiplier = (selectedTenant as any)?.afterHoursTechPayMultiplier ?? 1.5;
+  const resolvedCompensationSource =
+    techCompensation?.rate != null && techCompensation.rate > 0
+      ? techCompensation.source
+      : parseFloat(highestTechRate) > 0
+        ? "temporary_manual_input"
+        : "unavailable";
 
   const partsVal = parseFloat(partsCost) || 0;
   const laborRateVal = parseFloat(laborRate) || 0;
@@ -207,14 +215,15 @@ export default function RepairGMCalculator() {
       financingReportingPolicy: settings?.financingReportingPolicy ?? "legacy",
       afterHours,
       afterHoursPricingMultiplier,
+      afterHoursTechPayMultiplier,
       roundUp,
     });
 
-    const displayPrice = roundUp ? res.roundedPrice : res.price;
-    const estimatedLabor = res.burdenedLaborCost + res.burdenedCommission + res.salesTax + res.financingFee;
+    const displayPrice = res.compensationBlocked ? 0 : (roundUp ? res.roundedPrice : res.price);
+    const estimatedLabor = res.compensationBlocked ? 0 : (res.burdenedLaborCost + res.burdenedCommission + res.salesTax + res.financingFee);
     const totalHours = hoursVal * numTechsVal;
     const laborRateResult = laborMode === "dollars" && totalHours > 0
-      ? laborRateVal * (afterHours ? 1.5 : 1)
+      ? laborRateVal
       : 0;
     const mePercent = displayPrice > 0 ? (res.subtotal1 / displayPrice) * 100 : 0;
 
@@ -257,6 +266,8 @@ export default function RepairGMCalculator() {
         laborMode,
         afterHours,
         afterHoursPricingMultiplier,
+        afterHoursTechPayMultiplier,
+        compensationSource: resolvedCompensationSource,
         roundUp,
         tenantId: selectedTenantId,
         financingRecoveryPolicy: settings?.financingRecoveryPolicy ?? "legacy",
@@ -267,7 +278,7 @@ export default function RepairGMCalculator() {
   }, [
     partsVal, laborRateVal, highestTechRateVal, hoursVal, numTechsVal,
     salesTaxPercent, commissionPercent, financingFeePercent, targetGmVal, isTargetGmInvalid,
-    laborMode, afterHours, afterHoursPricingMultiplier, roundUp, settings,
+    laborMode, afterHours, afterHoursPricingMultiplier, afterHoursTechPayMultiplier, resolvedCompensationSource, roundUp, settings,
   ]);
 
   const downloadImage = async () => {
@@ -582,9 +593,17 @@ export default function RepairGMCalculator() {
                 />
                 <p className="text-xs text-muted-foreground">
                   {highestTechRateVal > 0
-                    ? `Tech pay: $${(highestTechRateVal * (afterHours ? 1.5 : 1)).toFixed(2)}/hr (+${workspaceBurdenPct.toFixed(0)}% burden) · Billing: $${parseFloat(laborRate).toFixed(2)}/hr`
-                    : `$${parseFloat(laborRate).toFixed(2)}/hr per technician`}
+                    ? `Tech pay: $${(highestTechRateVal * (afterHours ? afterHoursTechPayMultiplier : 1)).toFixed(2)}/hr (+${workspaceBurdenPct.toFixed(0)}% burden) · Billing: $${parseFloat(laborRate).toFixed(2)}/hr`
+                    : `Billing rate: $${parseFloat(laborRate).toFixed(2)}/hr`}
                 </p>
+                <TechCompensationBanner
+                  compensation={techCompensation}
+                  tenantId={selectedTenantId}
+                  requiresCompensation={laborMode === "dollars" && hoursVal > 0}
+                  manualRateValue={highestTechRate}
+                  onManualRateChange={setHighestTechRate}
+                  onRefresh={refreshTechRate}
+                />
               </div>
             )}
           </div>
@@ -719,7 +738,7 @@ export default function RepairGMCalculator() {
                   ? {
                       hours: hoursVal,
                       numTechs: numTechsVal,
-                      hourlyRate: (highestTechRateVal > 0 ? highestTechRateVal : laborRateVal) * (afterHours ? 1.5 : 1),
+                      hourlyRate: (highestTechRateVal > 0 ? highestTechRateVal : 0) * (afterHours ? afterHoursTechPayMultiplier : 1),
                       burdenPercent: workspaceBurdenPct,
                     }
                   : undefined

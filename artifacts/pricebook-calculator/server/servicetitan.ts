@@ -1013,6 +1013,231 @@ export class ServiceTitanAPI {
     return { rate: highestRate };
   }
 
+  /**
+   * Structured ServiceTitan technician compensation resolution using the existing supported endpoints:
+   * - Active technician listing: /settings/v2/tenant/{tenantId}/technicians (with /hrm/v2, /dispatch/v2, /jpm/v2 fallbacks)
+   * - Per-technician payroll settings when list omits hourlyRate: /payroll/v2/tenant/{tenantId}/technicians/{techId}/payroll-settings
+   * - Compensation field: hourlyRate
+   * Names and per-technician compensation are never logged, returned, or persisted.
+   */
+  async getTechnicianCompensationStatus(): Promise<{
+    status:
+      | "servicetitan_valid"
+      | "servicetitan_partial"
+      | "servicetitan_zero"
+      | "servicetitan_missing"
+      | "missing_permissions"
+      | "auth_failure"
+      | "api_error";
+    rate: number | null;
+    activeTechCount: number;
+    positiveRateCount: number;
+    zeroRateCount: number;
+    missingRateCount: number;
+    warningMessage: string | null;
+    errorMessage: string | null;
+  }> {
+    const classifyApiError = (err: unknown): "auth_failure" | "missing_permissions" | "api_error" => {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (/\b401\b|unauthorized|invalid_client|oauth|token/i.test(msg)) return "auth_failure";
+      if (/\b403\b|forbidden|permission|scope/i.test(msg)) return "missing_permissions";
+      return "api_error";
+    };
+
+    const techMap = new Map<number, number | null>();
+    const listEndpoints = [
+      `/settings/v2/tenant/${this.tenant.tenantId}/technicians`,
+      `/hrm/v2/tenant/${this.tenant.tenantId}/technicians`,
+      `/dispatch/v2/tenant/${this.tenant.tenantId}/technicians`,
+      `/jpm/v2/tenant/${this.tenant.tenantId}/technicians`,
+    ];
+
+    let listSucceeded = false;
+    let lastListError: unknown = null;
+
+    for (const source of listEndpoints) {
+      if (listSucceeded) break;
+      try {
+        let page = 1;
+        let hasMore = true;
+        while (hasMore && page <= 20) {
+          const resp = await this.request<any>(
+            `${source}?pageSize=200&page=${page}`,
+            {},
+            { operation: "technicians", idempotent: true },
+          );
+          const items: any[] = Array.isArray(resp)
+            ? resp
+            : (resp?.data ?? resp?.items ?? resp?.result ?? resp?.technicians ?? resp?.employees ?? []);
+          for (const rec of items) {
+            const id: number | undefined =
+              rec.id ?? rec.technicianId ?? rec.technician?.id ?? rec.employeeId;
+            if (rec.active === false || rec.isActive === false) continue;
+            const rate: number | null =
+              rec.hourlyRate != null ? Number(rec.hourlyRate) : null;
+            if (id != null) techMap.set(id, rate !== null && Number.isFinite(rate) && rate >= 0 ? rate : null);
+          }
+          listSucceeded = true;
+          hasMore = (resp?.hasMore ?? resp?.more ?? false) && items.length > 0;
+          page++;
+        }
+      } catch (err) {
+        lastListError = err;
+        if (techMap.size > 0) {
+          const errKind = classifyApiError(err);
+          return {
+            status: errKind,
+            rate: null,
+            activeTechCount: techMap.size,
+            positiveRateCount: 0,
+            zeroRateCount: 0,
+            missingRateCount: techMap.size,
+            warningMessage: null,
+            errorMessage: "Could not retrieve the complete active technician list from ServiceTitan. Check the tenant connection and try again.",
+          };
+        }
+      }
+    }
+
+    if (!listSucceeded) {
+      const errKind = classifyApiError(lastListError);
+      const errorMessage =
+        errKind === "auth_failure"
+          ? "ServiceTitan authentication failed for this tenant. Verify Client ID, Client Secret, and App Key."
+          : errKind === "missing_permissions"
+            ? "ServiceTitan denied access to technician records (HTTP 403). Enable Technicians and Payroll Settings read permissions in ServiceTitan."
+            : "Temporary ServiceTitan API error while retrieving technician compensation. Please retry shortly.";
+      return {
+        status: errKind,
+        rate: null,
+        activeTechCount: 0,
+        positiveRateCount: 0,
+        zeroRateCount: 0,
+        missingRateCount: 0,
+        warningMessage: null,
+        errorMessage,
+      };
+    }
+
+    if (techMap.size === 0) {
+      return {
+        status: "servicetitan_missing",
+        rate: null,
+        activeTechCount: 0,
+        positiveRateCount: 0,
+        zeroRateCount: 0,
+        missingRateCount: 0,
+        warningMessage: "ServiceTitan returned no active technician records for this tenant. Update technician records in ServiceTitan or enter a manual compensation rate to continue.",
+        errorMessage: null,
+      };
+    }
+
+    const positiveRates: number[] = [];
+    let zeroRateCount = 0;
+    let missingRateCount = 0;
+    const missingIds: number[] = [];
+
+    for (const [id, rate] of Array.from(techMap.entries())) {
+      if (rate === null) {
+        missingIds.push(id);
+      } else if (rate > 0) {
+        positiveRates.push(rate);
+      } else {
+        zeroRateCount++;
+      }
+    }
+
+    if (missingIds.length > 0) {
+      const BATCH = 5;
+      for (let i = 0; i < missingIds.length; i += BATCH) {
+        const batch = missingIds.slice(i, i + BATCH);
+        const settled = await Promise.allSettled(
+          batch.map(async (techId) => {
+            const settings = await this.request<any>(
+              `/payroll/v2/tenant/${this.tenant.tenantId}/technicians/${techId}/payroll-settings`,
+              {},
+              { operation: "technicians", idempotent: true },
+            );
+            if (settings?.hourlyRate == null) return null;
+            const rate = Number(settings.hourlyRate);
+            return Number.isFinite(rate) && rate >= 0 ? rate : null;
+          }),
+        );
+        for (const r of settled) {
+          if (r.status === "rejected") {
+            const errKind = classifyApiError(r.reason);
+            const errorMessage =
+              errKind === "auth_failure"
+                ? "ServiceTitan authentication failed while reading technician payroll settings."
+                : errKind === "missing_permissions"
+                  ? "ServiceTitan denied access to technician payroll settings (HTTP 403). Enable Payroll Settings read access in ServiceTitan."
+                  : "Temporary ServiceTitan API error while reading technician payroll settings. Please retry shortly.";
+            return {
+              status: errKind,
+              rate: null,
+              activeTechCount: techMap.size,
+              positiveRateCount: positiveRates.length,
+              zeroRateCount,
+              missingRateCount: missingIds.length,
+              warningMessage: null,
+              errorMessage,
+            };
+          }
+          if (r.value === null) {
+            missingRateCount++;
+          } else if (r.value > 0) {
+            positiveRates.push(r.value);
+          } else {
+            zeroRateCount++;
+          }
+        }
+      }
+    }
+
+    const activeTechCount = techMap.size;
+    if (positiveRates.length === 0) {
+      const isZero = zeroRateCount > 0;
+      return {
+        status: isZero ? "servicetitan_zero" : "servicetitan_missing",
+        rate: null,
+        activeTechCount,
+        positiveRateCount: 0,
+        zeroRateCount,
+        missingRateCount,
+        warningMessage: isZero
+          ? "ServiceTitan does not contain a valid positive hourly technician pay rate for this tenant (all active technicians have $0.00). Update the technician compensation records in ServiceTitan or enter a manual compensation rate to continue."
+          : "ServiceTitan does not contain technician hourly compensation records for this tenant. Update technician compensation records in ServiceTitan or enter a manual compensation rate to continue.",
+        errorMessage: null,
+      };
+    }
+
+    const highestRate = Math.max(...positiveRates);
+    const incompleteCount = zeroRateCount + missingRateCount;
+    if (incompleteCount > 0) {
+      return {
+        status: "servicetitan_partial",
+        rate: highestRate,
+        activeTechCount,
+        positiveRateCount: positiveRates.length,
+        zeroRateCount,
+        missingRateCount,
+        warningMessage: `Using highest valid ServiceTitan rate ($${highestRate.toFixed(2)}/hr), but ${incompleteCount} of ${activeTechCount} active technician(s) have zero or missing pay rates. Missing technician compensation records could affect the accuracy of the highest-rate calculation.`,
+        errorMessage: null,
+      };
+    }
+
+    return {
+      status: "servicetitan_valid",
+      rate: highestRate,
+      activeTechCount,
+      positiveRateCount: positiveRates.length,
+      zeroRateCount: 0,
+      missingRateCount: 0,
+      warningMessage: null,
+      errorMessage: null,
+    };
+  }
+
   async uploadServiceImage(serviceId: number, imageBuffer: Buffer, filename: string, mimeType: string): Promise<any> {
     const token = await this.getAccessToken();
 

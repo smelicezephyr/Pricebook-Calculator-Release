@@ -52,6 +52,8 @@ export interface RepairCopySnapshot {
   laborMode: "dollars" | "percent";
   afterHours: boolean;
   afterHoursPricingMultiplier?: number;
+  afterHoursTechPayMultiplier?: number;
+  compensationSource?: string;
   roundUp: boolean;
   tenantId?: number | null;
   financingRecoveryPolicy?: FinancingRecoveryPolicy;

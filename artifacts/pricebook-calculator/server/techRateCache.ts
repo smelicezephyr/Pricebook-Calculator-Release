@@ -8,10 +8,15 @@ export interface TechRateCacheScope {
   appKey?: string | null;
 }
 
-interface RateEntry {
+export interface RateEntry {
   rate: number;
   cachedAt: number;
   scopeFingerprint: string | null;
+  activeTechCount?: number | null;
+  positiveRateCount?: number | null;
+  zeroRateCount?: number | null;
+  missingRateCount?: number | null;
+  warningMessage?: string | null;
 }
 
 export const TECH_RATE_CACHE_TTL_MS = 60 * 60 * 1000;
@@ -36,24 +41,53 @@ export function computeTechRateScopeFingerprint(scope?: TechRateCacheScope): str
 export function getCachedTechRate(tenantDbId: number, scope?: TechRateCacheScope): RateEntry | null {
   const entry = cache.get(tenantDbId);
   if (!entry) return null;
-  if (Date.now() - entry.cachedAt > TECH_RATE_CACHE_TTL_MS) {
-    cache.delete(tenantDbId);
-    return null;
-  }
   const requestedFingerprint = computeTechRateScopeFingerprint(scope);
   if (requestedFingerprint && entry.scopeFingerprint && entry.scopeFingerprint !== requestedFingerprint) {
     // Credential rotation or workspace/tenant change — invalidate stale cached pay rate immediately
     cache.delete(tenantDbId);
     return null;
   }
+  if (Date.now() - entry.cachedAt > TECH_RATE_CACHE_TTL_MS) {
+    return null;
+  }
   return entry;
 }
 
-export function setCachedTechRate(tenantDbId: number, rate: number, scope?: TechRateCacheScope): void {
+export function getStaleCachedTechRate(tenantDbId: number, scope?: TechRateCacheScope): (RateEntry & { ageMs: number }) | null {
+  const entry = cache.get(tenantDbId);
+  if (!entry) return null;
+  const requestedFingerprint = computeTechRateScopeFingerprint(scope);
+  if (requestedFingerprint && entry.scopeFingerprint && entry.scopeFingerprint !== requestedFingerprint) {
+    cache.delete(tenantDbId);
+    return null;
+  }
+  const ageMs = Date.now() - entry.cachedAt;
+  if (ageMs <= TECH_RATE_CACHE_TTL_MS) return null;
+  return { ...entry, ageMs };
+}
+
+export function setCachedTechRate(
+  tenantDbId: number,
+  rate: number,
+  scope?: TechRateCacheScope,
+  meta?: {
+    cachedAt?: number;
+    activeTechCount?: number | null;
+    positiveRateCount?: number | null;
+    zeroRateCount?: number | null;
+    missingRateCount?: number | null;
+    warningMessage?: string | null;
+  },
+): void {
   cache.set(tenantDbId, {
     rate,
-    cachedAt: Date.now(),
+    cachedAt: meta?.cachedAt ?? Date.now(),
     scopeFingerprint: computeTechRateScopeFingerprint(scope),
+    activeTechCount: meta?.activeTechCount ?? null,
+    positiveRateCount: meta?.positiveRateCount ?? null,
+    zeroRateCount: meta?.zeroRateCount ?? null,
+    missingRateCount: meta?.missingRateCount ?? null,
+    warningMessage: meta?.warningMessage ?? null,
   });
 }
 

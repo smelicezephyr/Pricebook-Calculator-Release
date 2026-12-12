@@ -4,6 +4,7 @@ import { useCreateQuote } from "@/hooks/use-quotes";
 import { useCalculatorState } from "@/contexts/CalculatorContext";
 import { useAuth } from "@/contexts/AuthContext";
 import { InputMoney } from "@/components/InputMoney";
+import { TechCompensationBanner } from "@/components/TechCompensationBanner";
 import { ResultsCard } from "@/components/ResultsCard";
 import { RevealPriceGate } from "@/components/RevealPriceGate";
 import { TenantTaxSelector } from "@/components/TenantTaxSelector";
@@ -26,7 +27,8 @@ export default function Calculator() {
   const [hasInitialized, setHasInitialized] = useState(false);
   const [selectedTenantId, setSelectedTenantId] = useState<number | null>(null);
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
-  const { settings, isLoading: settingsLoading } = useSettings(selectedTenantId);
+  const { settings, techCompensation, refreshTechRate, isLoading: settingsLoading } = useSettings(selectedTenantId);
+  const [manualTechRate, setManualTechRate] = useState("");
 
   // Destructure calculator state for easier access
   const { materials, equipment, salesTaxPercent, laborMode, laborHours, numTechs, laborPercent, targetMe, discount, discountMode, subcontractor, crane, permit, roundUp, oemRebate, utilityRebate } = calcState;
@@ -116,7 +118,9 @@ export default function Calculator() {
     const totalOtherCogs = subVal + craneVal + permitVal;
     const oemRebateVal = parseFloat(oemRebate) || 0;
     const utilityRebateVal = parseFloat(utilityRebate) || 0;
-    const highestTechVal = parseFloat(settings.highestTechRate || "0") || 0;
+    const stTechVal = parseFloat(settings.highestTechRate || "0") || 0;
+    const manualTechVal = parseFloat(manualTechRate) || 0;
+    const highestTechVal = stTechVal > 0 ? stTechVal : manualTechVal;
     const res = calculateSystemPrice({
       formulaVersion: PRICING_FORMULA_VERSION,
       calculationMode: "me",
@@ -574,8 +578,20 @@ export default function Calculator() {
                   data-testid="input-num-techs"
                 />
                 <p className="text-xs text-muted-foreground">
-                  ${parseFloat(settings.laborHourlyRate).toFixed(2)}/hr per technician
+                  {parseFloat(settings.highestTechRate || "0") > 0
+                    ? `Tech pay: $${parseFloat(settings.highestTechRate).toFixed(2)}/hr (+${parseFloat(settings.laborBurdenPercent).toFixed(0)}% burden)`
+                    : parseFloat(manualTechRate) > 0
+                      ? `Temp tech pay: $${parseFloat(manualTechRate).toFixed(2)}/hr (+${parseFloat(settings.laborBurdenPercent).toFixed(0)}% burden)`
+                      : `Billing rate: $${parseFloat(settings.laborHourlyRate).toFixed(2)}/hr per technician`}
                 </p>
+                <TechCompensationBanner
+                  compensation={techCompensation}
+                  tenantId={selectedTenantId}
+                  requiresCompensation={laborMode === "hours" && hoursVal > 0}
+                  manualRateValue={manualTechRate}
+                  onManualRateChange={setManualTechRate}
+                  onRefresh={refreshTechRate}
+                />
               </div>
             ) : (
               <div className="space-y-1">

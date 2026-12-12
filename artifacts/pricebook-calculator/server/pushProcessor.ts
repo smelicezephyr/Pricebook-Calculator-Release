@@ -73,6 +73,8 @@ export interface PersistedJobParams {
   skipNoMaterials?: boolean;
   afterHours?: boolean;
   afterHoursPricingMultiplier?: number;
+  afterHoursTechPayMultiplier?: number;
+  compensationSource?: string;
   additionalCostPolicy?: AdditionalCostPolicy;
   financingRecoveryPolicy?: FinancingRecoveryPolicy;
   financingReportingPolicy?: FinancingReportingPolicy;
@@ -151,6 +153,7 @@ export interface PushParams {
   financingFeePercent: number;
   skipZeroEquipment?: boolean;
   zeroEquipmentSetZeroPrice?: boolean;
+  highestTechRate?: number;
   formulaVersion?: string;
   additionalCostPolicy?: AdditionalCostPolicy;
   financingRecoveryPolicy?: FinancingRecoveryPolicy;
@@ -179,6 +182,7 @@ export interface RepairPushParams {
   skipNoMaterials?: boolean;
   afterHours?: boolean;
   afterHoursPricingMultiplier?: number;
+  afterHoursTechPayMultiplier?: number;
   formulaVersion?: string;
   additionalCostPolicy?: AdditionalCostPolicy;
   financingRecoveryPolicy?: FinancingRecoveryPolicy;
@@ -812,6 +816,7 @@ export async function processPush(
         laborMode,
         laborHours: service.hours || 0,
         laborHourlyRate,
+        highestTechRate: params.highestTechRate,
         numTechs,
         laborPercent,
         laborBurdenPercent,
@@ -1150,6 +1155,7 @@ export async function processRepairPush(
         financingFeePercent,
         afterHours,
         afterHoursPricingMultiplier,
+        afterHoursTechPayMultiplier: params.afterHoursTechPayMultiplier,
         financingRecoveryPolicy: params.financingRecoveryPolicy,
         financingReportingPolicy: params.financingReportingPolicy,
         roundUp,
@@ -1461,6 +1467,9 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
             afterHoursPricingMultiplier:
               persistedParams.afterHoursPricingMultiplier ??
               (persistedParams.afterHours ? tenant.afterHoursMultiplier ?? 1.5 : 1),
+            afterHoursTechPayMultiplier:
+              persistedParams.afterHoursTechPayMultiplier ??
+              (persistedParams.afterHours ? (tenant as any).afterHoursTechPayMultiplier ?? 1.5 : 1),
             formulaVersion: versionResolution.effectiveVersion,
             financingRecoveryPolicy: versionResolution.financingRecoveryPolicy,
             financingReportingPolicy: versionResolution.financingReportingPolicy,
@@ -1488,6 +1497,8 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
               persistedParams.laborPercent ?? parseFloat(historyItem.laborPercent),
             laborHourlyRate:
               persistedParams.laborHourlyRate ?? parseFloat(historyItem.laborHourlyRate),
+            highestTechRate:
+              persistedParams.resolvedTechRate ?? persistedParams.highestTechRate,
             numTechs: persistedParams.numTechs ?? 1,
             laborBurdenPercent:
               persistedParams.laborBurdenPercent ?? parseFloat(historyItem.laborBurdenPercent),
