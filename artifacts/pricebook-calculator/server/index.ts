@@ -22,7 +22,7 @@ import { initializeBillingFoundation, enforceWorkspaceSubscription } from "./bil
 import { registerSalesInquiries } from "./salesInquiries";
 import { registerPromotionalCampaignRoutes } from "./promotionalCampaigns";
 import { registerStripeCatalogGovernance } from "./stripeCatalogGovernance";
-import { registerNotificationRoutes } from "./notificationService";
+import { registerNotificationRoutes, registerResendWebhookRoute } from "./notificationService";
 import { registerBillingAdmin, registerCustomerBilling } from "./billingRoutes";
 import {initializeStripe,WebhookHandlers} from "./stripeRuntime";
 import {startBillingReconciler} from "./stripeFulfillment";
@@ -55,6 +55,8 @@ app.post("/api/stripe/webhook",createWebhookTrace(),express.raw({type:"applicati
     res.status(invalid?400:503).json({message:invalid?"Invalid Stripe signature.":"Webhook processing failed; Stripe may safely retry."});
   }
 });
+// Resend webhook mounted before global express.json() and Clerk middleware with 100,000-byte raw body enforcement.
+registerResendWebhookRoute(app);
 app.use(
   express.json({
     limit: "25mb",

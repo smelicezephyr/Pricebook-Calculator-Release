@@ -1,5 +1,6 @@
-import type { Express, Request } from "express";
+import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import type { PoolClient } from "pg";
 import { z } from "zod";
 import { pool } from "./db";
 import { requireSuperAdmin } from "./platformSecurity";
@@ -427,11 +428,22 @@ export async function scheduleNotification(params: {
     [reservedOutboxId, finalState, sendResult.messageId ?? null, sendResult.errorClass ?? null, nextAttempt],
   );
 
+  // Reconcile any verified delivery events that arrived before provider_message_id was persisted
+  let effectiveState: string = finalState;
+  if (sendResult.messageId) {
+    const recon = await reconcilePendingDeliveryEvents({
+      outboxId: reservedOutboxId!,
+      providerMessageId: sendResult.messageId,
+      environmentScope: envScope,
+    });
+    if (recon.finalState) effectiveState = recon.finalState;
+  }
+
   return {
     outboxId: reservedOutboxId!,
     duplicate: false,
     reservedBudget: true,
-    state: finalState,
+    state: effectiveState,
     deliveryMode: "test_allowlist",
     providerMessageId: sendResult.messageId ?? null,
     errorClass: sendResult.errorClass ?? null,
@@ -547,54 +559,344 @@ export function verifyResendWebhookSignature(params: {
   return { valid: false, reason: "Invalid webhook signature." };
 }
 
+export const RESEND_WEBHOOK_MAX_BYTES = 100_000 as const;
+
+export const SUPPORTED_RESEND_EVENT_STATE_MAP: Readonly<Record<string, string>> = Object.freeze({
+  "email.sent": "accepted",
+  "email.delivered": "delivered",
+  "email.delivery_delayed": "deferred",
+  "email.bounced": "bounced",
+  "email.complained": "complained",
+  "email.failed": "failed",
+});
+
+/**
+ * Extracts normalized lowercase sender domain from an RFC 5322 From header or bare email.
+ */
+export function extractSenderDomain(senderFrom: string | null | undefined): string | null {
+  if (!senderFrom || typeof senderFrom !== "string") return null;
+  const trimmed = senderFrom.trim();
+  if (!trimmed) return null;
+  const addr = trimmed.match(/<([^>]+)>/)?.[1] ?? trimmed;
+  const atIdx = addr.lastIndexOf("@");
+  if (atIdx < 0) return null;
+  const domain = addr.slice(atIdx + 1).trim().toLowerCase();
+  return domain || null;
+}
+
+/**
+ * Derives trusted server environment scope for webhook processing.
+ * Never trusts environment values supplied inside the webhook payload.
+ * Fails closed on ambiguous or unsupported NODE_ENV values.
+ */
+export function resolveWebhookEnvironment(environmentScopeForTest?: string): string {
+  if (environmentScopeForTest) return environmentScopeForTest;
+  const raw = (process.env.NODE_ENV ?? "development").trim().toLowerCase();
+  if (raw === "development" || raw === "test" || raw === "") return "development";
+  if (raw === "production") return "production";
+  throw new Error(`Unsupported or ambiguous NODE_ENV for webhook processing: '${raw}'.`);
+}
+
+/**
+ * Centralized, deterministic delivery-state transition policy.
+ *
+ * Precedence & rationale:
+ * - complained (rank 50): Highest severity terminal state; permanent recipient suppression. Never regressed.
+ * - bounced    (rank 40): Terminal failure with permanent recipient suppression. Superseded ONLY by complained.
+ * - delivered  (rank 30): Verified delivery evidence. Supersedes reserved/sending/accepted/deferred/reconciliation_required/failed.
+ *                         Superseded ONLY by bounced or complained (e.g., async post-delivery bounce or spam complaint).
+ *                         Never regressed by late sent, delivery_delayed, or failed.
+ * - failed     (rank 20): Terminal provider failure without bounce/complaint. Supersedes reserved/sending/accepted/deferred/reconciliation_required.
+ *                         Superseded by delivered, bounced, or complained. Never regressed by late sent or delivery_delayed.
+ * - deferred   (rank 15): Temporary delivery delay. Supersedes reserved/sending/accepted/reconciliation_required.
+ * - accepted   (rank 10): Provider accepted (email.sent). Supersedes reserved/sending/reconciliation_required only.
+ */
+export function resolveNotificationStateTransition(
+  currentState: string,
+  incomingState: string,
+): { nextState: string; applied: boolean; reason: string } {
+  if (currentState === incomingState) {
+    return { nextState: currentState, applied: false, reason: "already_in_target_state" };
+  }
+  const rank: Record<string, number> = {
+    suppressed: 0,
+    pending: 1,
+    reserved: 2,
+    sending: 5,
+    reconciliation_required: 8,
+    accepted: 10,
+    deferred: 15,
+    failed: 20,
+    delivered: 30,
+    bounced: 40,
+    complained: 50,
+  };
+  const curRank = rank[currentState] ?? 0;
+  const incRank = rank[incomingState] ?? 0;
+
+  if (currentState === "complained") {
+    return { nextState: currentState, applied: false, reason: "terminal_complained_preserved" };
+  }
+  if (currentState === "bounced") {
+    if (incomingState === "complained") {
+      return { nextState: "complained", applied: true, reason: "bounced_escalated_to_complained" };
+    }
+    return { nextState: currentState, applied: false, reason: "terminal_bounced_preserved" };
+  }
+  if (currentState === "delivered") {
+    if (incomingState === "bounced" || incomingState === "complained") {
+      return { nextState: incomingState, applied: true, reason: `delivered_superseded_by_${incomingState}` };
+    }
+    return { nextState: currentState, applied: false, reason: "confirmed_delivery_not_regressed" };
+  }
+  if (currentState === "failed") {
+    if (incomingState === "delivered" || incomingState === "bounced" || incomingState === "complained") {
+      return { nextState: incomingState, applied: true, reason: `failed_superseded_by_${incomingState}` };
+    }
+    return { nextState: currentState, applied: false, reason: "terminal_failed_not_regressed" };
+  }
+  if (incRank > curRank) {
+    return { nextState: incomingState, applied: true, reason: "monotonic_progression" };
+  }
+  return { nextState: currentState, applied: false, reason: "lower_precedence_ignored" };
+}
+
+/**
+ * Reconciles bounded early-arriving verified delivery events stored with outbox_id IS NULL
+ * once the outbound service persists provider_message_id on notification_outbox.
+ * Idempotent: once outbox_id is linked, subsequent calls are no-ops.
+ */
+export async function reconcilePendingDeliveryEvents(params: {
+  outboxId: number;
+  providerMessageId: string;
+  environmentScope?: string;
+}): Promise<{ reconciledCount: number; finalState: string | null }> {
+  const envScope = resolveWebhookEnvironment(params.environmentScope);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`resend-webhook-msg:${envScope}:${params.providerMessageId}`]);
+
+    const { rows: [outbox] } = await client.query(
+      `SELECT id, state, recipient_hash FROM notification_outbox
+       WHERE id = $1 AND provider_message_id = $2 AND environment = $3
+       FOR UPDATE`,
+      [params.outboxId, params.providerMessageId, envScope],
+    );
+    if (!outbox) {
+      await client.query("COMMIT");
+      return { reconciledCount: 0, finalState: null };
+    }
+
+    const { rows: pending } = await client.query(
+      `SELECT id, event_type, payload_summary FROM notification_delivery_events
+       WHERE outbox_id IS NULL AND provider_message_id = $1 AND environment = $2
+       ORDER BY received_at ASC, id ASC
+       LIMIT 25
+       FOR UPDATE`,
+      [params.providerMessageId, envScope],
+    );
+
+    if (pending.length === 0) {
+      await client.query("COMMIT");
+      return { reconciledCount: 0, finalState: outbox.state };
+    }
+
+    let currentState: string = outbox.state;
+    for (const ev of pending) {
+      const mapped = SUPPORTED_RESEND_EVENT_STATE_MAP[ev.event_type] ?? null;
+      let transition = { nextState: currentState, applied: false, reason: "unsupported_event_type" };
+      if (mapped) {
+        transition = resolveNotificationStateTransition(currentState, mapped);
+        if (transition.applied) {
+          currentState = transition.nextState;
+          await client.query(
+            `UPDATE notification_outbox SET state = $2, updated_at = now() WHERE id = $1`,
+            [outbox.id, currentState],
+          );
+        }
+        if (mapped === "bounced" || mapped === "complained") {
+          await client.query(
+            `INSERT INTO notification_suppression_list (recipient_hash, reason, provider_message_id)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (recipient_hash) DO UPDATE
+               SET reason = CASE WHEN notification_suppression_list.reason = 'complained' THEN 'complained' ELSE EXCLUDED.reason END,
+                   provider_message_id = EXCLUDED.provider_message_id,
+                   resolved_at = NULL`,
+            [outbox.recipient_hash, mapped, params.providerMessageId],
+          );
+        }
+      }
+      const nextSummary = {
+        ...(typeof ev.payload_summary === "object" && ev.payload_summary ? ev.payload_summary : {}),
+        correlationStatus: "correlated_via_reconciliation",
+        stateTransition: { from: outbox.state, to: currentState, incoming: mapped, applied: transition.applied, reason: transition.reason },
+      };
+      await client.query(
+        `UPDATE notification_delivery_events SET outbox_id = $2, payload_summary = $3::jsonb WHERE id = $1`,
+        [ev.id, outbox.id, JSON.stringify(nextSummary)],
+      );
+    }
+
+    await client.query("COMMIT");
+    return { reconciledCount: pending.length, finalState: currentState };
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 export async function processResendDeliveryEvent(params: {
   providerEventId: string;
   eventType: string;
   providerMessageId: string;
-}): Promise<{ processed: boolean; duplicate: boolean; mappedState: string | null }> {
-  const stateMap: Record<string, string> = {
-    "email.sent": "accepted",
-    "email.delivered": "delivered",
-    "email.delivery_delayed": "deferred",
-    "email.bounced": "bounced",
-    "email.complained": "complained",
-    "email.failed": "failed",
-  };
-  const mappedState = stateMap[params.eventType] ?? null;
+  senderFrom?: string | null;
+  providerEventTimestamp?: string | null;
+  environmentScopeForTest?: string;
+  txHookForTest?: (stage: "after_event_insert" | "after_outbox_update", client: PoolClient) => Promise<void>;
+}): Promise<{
+  processed: boolean;
+  duplicate: boolean;
+  ignored: boolean;
+  ignoreReason?: string;
+  mappedState: string | null;
+  stateChanged: boolean;
+  correlated: boolean;
+  finalState: string | null;
+}> {
+  const envScope = resolveWebhookEnvironment(params.environmentScopeForTest);
 
-  const { rows: [dup] } = await pool.query(
-    `SELECT id FROM notification_delivery_events WHERE provider_event_id = $1`,
-    [params.providerEventId],
-  );
-  if (dup) return { processed: false, duplicate: true, mappedState };
-
-  const { rows: [outbox] } = await pool.query(
-    `SELECT id, recipient_hash FROM notification_outbox WHERE provider_message_id = $1 LIMIT 1`,
-    [params.providerMessageId],
-  );
-
-  await pool.query(
-    `INSERT INTO notification_delivery_events (provider_event_id, outbox_id, provider_message_id, event_type, environment, payload_summary)
-     VALUES ($1, $2, $3, $4, 'development', $5::jsonb)`,
-    [params.providerEventId, outbox?.id ?? null, params.providerMessageId, params.eventType, JSON.stringify({ eventType: params.eventType })],
-  );
-
-  if (outbox && mappedState) {
-    await pool.query(
-      `UPDATE notification_outbox SET state = $2, updated_at = now() WHERE id = $1`,
-      [outbox.id, mappedState],
-    );
-    if (mappedState === "bounced" || mappedState === "complained") {
-      await pool.query(
-        `INSERT INTO notification_suppression_list (recipient_hash, reason, provider_message_id)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (recipient_hash) DO UPDATE SET reason = EXCLUDED.reason, provider_message_id = EXCLUDED.provider_message_id, resolved_at = NULL`,
-        [outbox.recipient_hash, mappedState, params.providerMessageId],
-      );
-    }
+  // 1) Validate sending domain when supplied: never let unrelated domains touch app records or history
+  const senderDomain = extractSenderDomain(params.senderFrom);
+  if (senderDomain && senderDomain !== APPROVED_RESEND_DOMAIN) {
+    return {
+      processed: false,
+      duplicate: false,
+      ignored: true,
+      ignoreReason: "unrelated_sending_domain",
+      mappedState: null,
+      stateChanged: false,
+      correlated: false,
+      finalState: null,
+    };
   }
 
-  return { processed: true, duplicate: false, mappedState };
+  // 2) Safely ignore unsupported event types (e.g., email.opened, email.clicked, email.suppressed)
+  const mappedState = SUPPORTED_RESEND_EVENT_STATE_MAP[params.eventType] ?? null;
+  if (!mappedState) {
+    return {
+      processed: false,
+      duplicate: false,
+      ignored: true,
+      ignoreReason: "unsupported_event_type",
+      mappedState: null,
+      stateChanged: false,
+      correlated: false,
+      finalState: null,
+    };
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    // Serialize concurrent events targeting the same message within this environment
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`resend-webhook-msg:${envScope}:${params.providerMessageId}`]);
+
+    // 3) Environment-scoped outbox lookup with row lock
+    const { rows: [outbox] } = await client.query(
+      `SELECT id, state, recipient_hash FROM notification_outbox
+       WHERE provider_message_id = $1 AND environment = $2
+       LIMIT 1
+       FOR UPDATE`,
+      [params.providerMessageId, envScope],
+    );
+
+    const transition = outbox
+      ? resolveNotificationStateTransition(outbox.state, mappedState)
+      : { nextState: null, applied: false, reason: "pending_reconciliation" };
+
+    const summary = {
+      eventType: params.eventType,
+      providerEventTimestamp: params.providerEventTimestamp ?? null,
+      senderDomain: senderDomain ?? null,
+      correlationStatus: outbox ? "correlated" : "pending_reconciliation",
+      stateTransition: outbox
+        ? { from: outbox.state, to: transition.nextState, incoming: mappedState, applied: transition.applied, reason: transition.reason }
+        : null,
+    };
+
+    // 4) Atomic database-enforced deduplication via UNIQUE(provider_event_id) + ON CONFLICT DO NOTHING
+    const { rows: [insertedEvent] } = await client.query(
+      `INSERT INTO notification_delivery_events (provider_event_id, outbox_id, provider_message_id, event_type, environment, payload_summary)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+       ON CONFLICT (provider_event_id) DO NOTHING
+       RETURNING id`,
+      [params.providerEventId, outbox?.id ?? null, params.providerMessageId, params.eventType, envScope, JSON.stringify(summary)],
+    );
+
+    if (!insertedEvent) {
+      await client.query("COMMIT");
+      return {
+        processed: false,
+        duplicate: true,
+        ignored: false,
+        mappedState,
+        stateChanged: false,
+        correlated: Boolean(outbox),
+        finalState: outbox?.state ?? null,
+      };
+    }
+
+    if (params.txHookForTest) {
+      await params.txHookForTest("after_event_insert", client);
+    }
+
+    let finalState: string | null = outbox?.state ?? null;
+    if (outbox) {
+      if (transition.applied && transition.nextState) {
+        await client.query(
+          `UPDATE notification_outbox SET state = $2, updated_at = now() WHERE id = $1`,
+          [outbox.id, transition.nextState],
+        );
+        finalState = transition.nextState;
+      }
+
+      if (params.txHookForTest) {
+        await params.txHookForTest("after_outbox_update", client);
+      }
+
+      // 5) Bounce/complaint suppression (correlated events only; never cleared by later sent/delivered; complaint never weakened)
+      if (mappedState === "bounced" || mappedState === "complained") {
+        await client.query(
+          `INSERT INTO notification_suppression_list (recipient_hash, reason, provider_message_id)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (recipient_hash) DO UPDATE
+             SET reason = CASE WHEN notification_suppression_list.reason = 'complained' THEN 'complained' ELSE EXCLUDED.reason END,
+                 provider_message_id = EXCLUDED.provider_message_id,
+                 resolved_at = NULL`,
+          [outbox.recipient_hash, mappedState, params.providerMessageId],
+        );
+      }
+    }
+
+    await client.query("COMMIT");
+    return {
+      processed: true,
+      duplicate: false,
+      ignored: false,
+      mappedState,
+      stateChanged: Boolean(outbox && transition.applied),
+      correlated: Boolean(outbox),
+      finalState,
+    };
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 export function registerNotificationRoutes(app: Express) {
@@ -797,33 +1099,133 @@ export function registerNotificationRoutes(app: Express) {
     res.json({ ok: true, category: parsed.data.category, enabled: parsed.data.enabled });
   });
 
-  // Resend delivery webhook endpoint (Svix HMAC-SHA256 verified, idempotent)
-  app.post("/api/webhooks/resend", async (req: Request, res) => {
-    const secret = process.env.RESEND_WEBHOOK_SECRET?.trim() ?? "";
-    const rawBody = typeof (req as any).rawBody === "string"
-      ? (req as any).rawBody
-      : Buffer.isBuffer((req as any).rawBody)
-        ? (req as any).rawBody.toString("utf8")
-        : JSON.stringify(req.body ?? {});
+  // Ensure webhook route is registered if caller did not mount registerResendWebhookRoute earlier
+  registerResendWebhookRoute(app);
+}
 
-    if (rawBody.length > 100_000) return res.status(413).json({ message: "Payload too large." });
+const registeredResendWebhookApps = new WeakSet<Express>();
 
-    const check = verifyResendWebhookSignature({
-      rawBody,
-      svixId: req.header("svix-id"),
-      svixTimestamp: req.header("svix-timestamp"),
-      svixSignature: req.header("svix-signature"),
-      secret,
-    });
-    if (!check.valid) return res.status(401).json({ message: check.reason ?? "Unauthorized webhook." });
+/**
+ * Mounts POST /api/webhooks/resend with route-specific raw-body parsing (100,000-byte cap)
+ * BEFORE global express.json() and Clerk middleware.
+ * - Rejects oversized payloads (> 100,000 bytes) with HTTP 413 before JSON parsing.
+ * - Rejects unsupported Content-Type with HTTP 415.
+ * - Verifies Svix HMAC-SHA256 signature on untouched raw bytes BEFORE JSON.parse().
+ * - Returns HTTP 503 on transient database failures so Resend safely retries.
+ */
+export function registerResendWebhookRoute(
+  app: Express,
+  options?: { environmentScopeForTest?: string },
+) {
+  if (registeredResendWebhookApps.has(app)) return;
+  registeredResendWebhookApps.add(app);
 
-    const body = typeof req.body === "object" && req.body ? req.body : JSON.parse(rawBody);
-    const eventType = String(body.type ?? "");
-    const providerMessageId = String(body.data?.email_id ?? "");
-    const providerEventId = req.header("svix-id")!;
-    if (!eventType || !providerMessageId) return res.status(400).json({ message: "Malformed Resend webhook payload." });
-
-    const outcome = await processResendDeliveryEvent({ providerEventId, eventType, providerMessageId });
-    res.json({ received: true, ...outcome });
+  const rawParser = express.raw({
+    type: ["application/json", "application/*+json"],
+    limit: RESEND_WEBHOOK_MAX_BYTES,
   });
+
+  app.post(
+    "/api/webhooks/resend",
+    (req: Request, res: Response, next: NextFunction) => {
+      const ct = (req.headers["content-type"] ?? "").toLowerCase();
+      if (!ct.includes("application/json") && !ct.includes("+json")) {
+        return res.status(415).json({ message: "Unsupported Content-Type; application/json required." });
+      }
+      // If a standalone test mounted express.json() before this route, honor req.rawBody or parsed JSON
+      if (Buffer.isBuffer((req as any).rawBody) || typeof (req as any).rawBody === "string") {
+        const len = Buffer.isBuffer((req as any).rawBody)
+          ? (req as any).rawBody.length
+          : Buffer.byteLength((req as any).rawBody, "utf8");
+        if (len > RESEND_WEBHOOK_MAX_BYTES) {
+          return res.status(413).json({ message: "Webhook payload exceeds 100,000-byte limit." });
+        }
+        return next();
+      }
+      if (req.body && typeof req.body === "object" && !Buffer.isBuffer(req.body)) {
+        return next();
+      }
+      rawParser(req, res, (err: any) => {
+        if (err) {
+          if (err.type === "entity.too.large" || err.status === 413) {
+            return res.status(413).json({ message: "Webhook payload exceeds 100,000-byte limit." });
+          }
+          return res.status(400).json({ message: "Unable to read webhook request body." });
+        }
+        return next();
+      });
+    },
+    async (req: Request, res: Response) => {
+      const secret = process.env.RESEND_WEBHOOK_SECRET?.trim() ?? "";
+      let rawBody: string | null = null;
+      if (Buffer.isBuffer(req.body)) {
+        rawBody = req.body.toString("utf8");
+      } else if (Buffer.isBuffer((req as any).rawBody)) {
+        rawBody = (req as any).rawBody.toString("utf8");
+      } else if (typeof (req as any).rawBody === "string") {
+        rawBody = (req as any).rawBody;
+      } else if (req.body && typeof req.body === "object") {
+        rawBody = JSON.stringify(req.body);
+      }
+
+      if (rawBody === null) {
+        return res.status(415).json({ message: "Raw JSON request body required for signature verification." });
+      }
+      if (Buffer.byteLength(rawBody, "utf8") > RESEND_WEBHOOK_MAX_BYTES) {
+        return res.status(413).json({ message: "Webhook payload exceeds 100,000-byte limit." });
+      }
+
+      // Verify Svix HMAC-SHA256 signature BEFORE JSON.parse()
+      const check = verifyResendWebhookSignature({
+        rawBody,
+        svixId: req.header("svix-id"),
+        svixTimestamp: req.header("svix-timestamp"),
+        svixSignature: req.header("svix-signature"),
+        secret,
+      });
+      if (!check.valid) {
+        return res.status(401).json({ message: check.reason ?? "Unauthorized webhook." });
+      }
+
+      let body: any;
+      try {
+        body = JSON.parse(rawBody);
+      } catch {
+        return res.status(400).json({ message: "Malformed JSON payload." });
+      }
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return res.status(400).json({ message: "Malformed Resend webhook payload." });
+      }
+
+      const eventType = typeof body.type === "string" ? body.type.trim() : "";
+      const providerMessageId = typeof body.data?.email_id === "string" ? body.data.email_id.trim() : "";
+      const senderFrom = typeof body.data?.from === "string" ? body.data.from.trim() : null;
+      const providerEventTimestamp =
+        typeof body.created_at === "string"
+          ? body.created_at
+          : typeof body.data?.created_at === "string"
+            ? body.data.created_at
+            : null;
+      const providerEventId = req.header("svix-id")!;
+
+      if (!eventType || !providerMessageId) {
+        return res.status(400).json({ message: "Malformed Resend webhook payload." });
+      }
+
+      try {
+        const outcome = await processResendDeliveryEvent({
+          providerEventId,
+          eventType,
+          providerMessageId,
+          senderFrom,
+          providerEventTimestamp,
+          environmentScopeForTest: options?.environmentScopeForTest,
+        });
+        return res.json({ received: true, ...outcome });
+      } catch {
+        // Do NOT acknowledge transient DB failures as successfully processed; allow Resend retry
+        return res.status(503).json({ message: "Transient webhook processing error; provider may safely retry." });
+      }
+    },
+  );
 }

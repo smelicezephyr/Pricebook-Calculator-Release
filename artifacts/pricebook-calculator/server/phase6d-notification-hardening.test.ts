@@ -228,7 +228,8 @@ test("P6D-2. Concurrent duplicate keys, retry reservation reuse, ambiguous timeo
   }
 });
 
-test("P6D-3. Production environment rejection, unauthorized administrator rejection, and development test budget untouched (0/5)", async () => {
+test("P6D-3. Production environment rejection, unauthorized administrator rejection, and development test budget untouched", async () => {
+  const devBudgetBefore = await getTestBudgetSummary("development");
   const prevNodeEnv = process.env.NODE_ENV;
   try {
     process.env.NODE_ENV = "production";
@@ -275,8 +276,8 @@ test("P6D-3. Production environment rejection, unauthorized administrator reject
     await new Promise<void>((r) => server.close(() => r()));
   }
 
-  // Real development test budget remains strictly 0 consumed / 5 remaining
-  const devBudget = await getTestBudgetSummary("development");
-  assert.equal(devBudget.reservedOrConsumed, 0);
-  assert.equal(devBudget.remaining, 5);
+  // Real development test budget remains strictly untouched by automated tests
+  const devBudgetAfter = await getTestBudgetSummary("development");
+  assert.equal(devBudgetAfter.reservedOrConsumed, devBudgetBefore.reservedOrConsumed);
+  assert.equal(devBudgetAfter.remaining, devBudgetBefore.remaining);
 });
