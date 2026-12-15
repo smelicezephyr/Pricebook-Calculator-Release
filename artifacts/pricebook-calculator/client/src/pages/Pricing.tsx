@@ -24,6 +24,7 @@ import {
   COMMERCIAL_PLAN_CATALOG,
   COMMERCIAL_FEATURE_COMPARISON,
   COMMERCIAL_PRICING_FAQS,
+  FOUNDING_MAX_QUALIFYING_ORGS,
   GUIDED_ONBOARDING_POLICY,
   computePlanPricingTotals,
   computeFoundingPlanPricing,
@@ -467,7 +468,7 @@ export default function Pricing() {
                     <strong className="text-white">25% off your first 12 months</strong> on Starter, Growth, or Multi-Location / Pro base subscriptions, and share direct product feedback to help shape future development.
                   </p>
                   <p className="text-xs text-blue-200/90">
-                    Limited to 50 qualifying customer organizations · Additional Pro tenants, Guided Onboarding, Enterprise, and Consultant Partner plans are excluded · No payment required today. Subscriptions become available when commercial enrollment opens.
+                    Limited to {FOUNDING_MAX_QUALIFYING_ORGS} qualifying customer organizations · Additional Pro tenants, Guided Onboarding, Enterprise, and Consultant Partner plans are excluded · No payment required today. Subscriptions become available when commercial enrollment opens.
                   </p>
                 </div>
                 <div className="shrink-0">
@@ -1028,7 +1029,7 @@ export default function Pricing() {
                 </h3>
                 <p className="mt-1 text-xs leading-5 text-slate-600">
                   {activeModal === "founding_customer"
-                    ? "25% off your first 12 months on Starter, Growth, or Multi-Location / Pro base subscriptions (limited to 50 qualifying customer organizations). Joining the waitlist is an expression of interest — no payment is required and no account is created."
+                    ? `25% off your first 12 months on Starter, Growth, or Multi-Location / Pro base subscriptions (limited to ${FOUNDING_MAX_QUALIFYING_ORGS} qualifying customer organizations). Joining the waitlist is an expression of interest — no payment is required and no account is created.`
                     : activeModal === "enterprise"
                       ? "Enterprise / PE agreements are custom-scoped for multi-brand operators (starting at $1,500+/month). Submitting an inquiry does not create an account or charge a card."
                       : `Monthly partner program: $399/month base + $75/month per authorized client ServiceTitan tenant (estimated ${fmtWholeDollars(partnerEstimateCents)}/month for ${partnerClientTenants} client tenants). Enrollment requires manual approval and explicit client workspace authorization.`}

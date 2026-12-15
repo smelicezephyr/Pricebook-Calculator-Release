@@ -6,9 +6,27 @@ import { requireSuperAdmin } from "./platformSecurity";
 import {
   COMMERCIAL_PLAN_CATALOG,
   FOUNDING_CAMPAIGN_KEY,
+  FOUNDING_MAX_QUALIFYING_ORGS,
   computeFoundingPlanPricing,
   type ActivePlanId,
 } from "@shared/billing";
+
+/**
+ * Resolves the authoritative maximum qualifying organization cap for a campaign.
+ * For the Founding Customer campaign, enforces the revised FOUNDING_MAX_QUALIFYING_ORGS (25)
+ * ceiling even before persisted database rows are reconciled.
+ */
+export function resolveEffectiveCampaignMaxOrgs(
+  campaignKey: string,
+  persistedMaxOrgs: number | null | undefined,
+): number {
+  const numeric = Number(persistedMaxOrgs);
+  const hasValidPersisted = Number.isFinite(numeric) && numeric >= 0;
+  if (campaignKey === FOUNDING_CAMPAIGN_KEY) {
+    return hasValidPersisted ? Math.min(numeric, FOUNDING_MAX_QUALIFYING_ORGS) : FOUNDING_MAX_QUALIFYING_ORGS;
+  }
+  return hasValidPersisted ? numeric : FOUNDING_MAX_QUALIFYING_ORGS;
+}
 
 export const CAMPAIGN_LIFECYCLE_STATES = [
   "draft",
@@ -42,7 +60,7 @@ function sha256(val: string): string {
 /**
  * Atomically reserves a founding membership slot for a unique qualifying organization.
  * Enforces:
- * - Campaign max_qualifying_orgs (50) across 'reserved', 'checkout_pending', 'redeemed', and 'reconciliation_required'.
+ * - Campaign max_qualifying_orgs (25 for Founding Customer) across 'reserved', 'checkout_pending', 'redeemed', and 'reconciliation_required'.
  * - Unique organization enrollment per campaign (prevents multiple users in one org or repeat cancellations from taking a 2nd slot).
  * - Never grants a second founding discount to an organization that already redeemed or canceled a redeemed membership.
  */
@@ -121,7 +139,8 @@ export async function reserveFoundingMembership(params: {
       [campaign.id],
     );
     const used = Number(cntRow?.used ?? 0);
-    const remaining = Math.max(0, Number(campaign.max_qualifying_orgs) - used);
+    const effectiveMaxOrgs = resolveEffectiveCampaignMaxOrgs(campaign.campaign_key, campaign.max_qualifying_orgs);
+    const remaining = Math.max(0, effectiveMaxOrgs - used);
 
     // Check existing enrollment for this organization
     const { rows: [existing] } = await client.query(
@@ -163,7 +182,7 @@ export async function reserveFoundingMembership(params: {
       return {
         reserved: false,
         code: "campaign_capacity_exhausted",
-        reason: `All ${campaign.max_qualifying_orgs} Founding Customer memberships are currently claimed or reserved.`,
+        reason: `All ${effectiveMaxOrgs} Founding Customer memberships are currently claimed or reserved.`,
         remainingCapacity: 0,
       };
     }
@@ -465,7 +484,7 @@ export function computePromotionalIntervalTransitionPreview(params: {
 
 /**
  * Platform Admin manual Founding Customer reinstatement review (Sections 12 & 13).
- * Preserves original membership, campaign version, start/expiration timestamps, and 50-org cap.
+ * Preserves original membership, campaign version, start/expiration timestamps, and 25-org cap.
  * Rejects expired memberships and flags Stripe max_redemptions=50 provider conflict safely.
  */
 export async function reviewFoundingReinstatement(params: {
@@ -607,7 +626,10 @@ export function registerPromotionalCampaignRoutes(app: Express) {
       const pendingReservations = enrollments.filter((e: any) => ["reserved", "checkout_pending", "reconciliation_required"].includes(e.state));
       const invited = enrollments.filter((e: any) => e.state === "invited");
       const primary = campaigns.find((c: any) => c.campaign_key === FOUNDING_CAMPAIGN_KEY) ?? campaigns[0];
-      const maxOrgs = Number(primary?.max_qualifying_orgs ?? 50);
+      const maxOrgs = resolveEffectiveCampaignMaxOrgs(
+        primary?.campaign_key ?? FOUNDING_CAMPAIGN_KEY,
+        primary?.max_qualifying_orgs,
+      );
       const remainingCapacity = Math.max(0, maxOrgs - redeemed.length - pendingReservations.length);
 
       const totalWaitlist = Number(waitlistStats?.total_waitlist ?? 0);

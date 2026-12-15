@@ -426,7 +426,7 @@ export interface ComputedFoundingPricing {
 export const FOUNDING_CAMPAIGN_KEY = "founding-customer-2026" as const;
 export const FOUNDING_DISCOUNT_PERCENT = 25 as const;
 export const FOUNDING_DURATION_MONTHS = 12 as const;
-export const FOUNDING_MAX_QUALIFYING_ORGS = 50 as const;
+export const FOUNDING_MAX_QUALIFYING_ORGS = 25 as const;
 export const FOUNDING_ELIGIBLE_PLANS: readonly ActivePlanId[] = ["starter", "growth", "pro"];
 
 /**
@@ -590,7 +590,7 @@ export const COMMERCIAL_PRICING_FAQS: Array<{ q: string; a: string }> = [
   },
   {
     q: "What is the Founding Customer Program and who is eligible?",
-    a: "The Founding Customer Program offers 25% off eligible Starter, Growth, and Multi-Location / Pro base subscriptions for the first 12 months, limited to 50 qualifying customer organizations. Founding customers may also share direct product feedback to help inform future development.",
+    a: `The Founding Customer Program offers ${FOUNDING_DISCOUNT_PERCENT}% off eligible Starter, Growth, and Multi-Location / Pro base subscriptions for the first ${FOUNDING_DURATION_MONTHS} months, limited to ${FOUNDING_MAX_QUALIFYING_ORGS} qualifying customer organizations. Founding customers may also share direct product feedback to help inform future development.`,
   },
   {
     q: "How long does the founding discount last, and what happens after the first year?",

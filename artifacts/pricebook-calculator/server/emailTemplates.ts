@@ -1,3 +1,5 @@
+import { FOUNDING_MAX_QUALIFYING_ORGS } from "@shared/billing";
+
 export const EMAIL_TEMPLATE_VERSION = "2026-12-v1" as const;
 
 export const NOTIFICATION_TYPES = [
@@ -135,7 +137,7 @@ export function renderEmailTemplate(
         "",
         "You're now on the Founding Customer waitlist. Our Founding Customer Program offers qualifying organizations 25% off eligible base subscription pricing for their first 12 months, including annual subscriptions.",
         "",
-        "The program is limited to 50 qualifying customer organizations.",
+        `The program is limited to ${FOUNDING_MAX_QUALIFYING_ORGS} qualifying customer organizations.`,
         "",
         "Joining the waitlist does not require payment, create a subscription or guarantee a founding membership.",
         "",
@@ -150,7 +152,7 @@ export function renderEmailTemplate(
           <p>Hi ${escapeHtml(firstName)},</p>
           <p>Thank you for your interest in Pricebook Calculator.</p>
           <p>You're now on the Founding Customer waitlist. Our Founding Customer Program offers qualifying organizations <strong>25% off eligible base subscription pricing for their first 12 months</strong>, including annual subscriptions.</p>
-          <p>The program is limited to 50 qualifying customer organizations. Joining the waitlist does not require payment, create a subscription or guarantee a founding membership.</p>
+          <p>The program is limited to ${FOUNDING_MAX_QUALIFYING_ORGS} qualifying customer organizations. Joining the waitlist does not require payment, create a subscription or guarantee a founding membership.</p>
           <p>We'll contact you when enrollment becomes available. Thank you for helping shape the future of Pricebook Calculator.</p>
         `,
       });

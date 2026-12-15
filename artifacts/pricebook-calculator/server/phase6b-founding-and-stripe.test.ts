@@ -6,16 +6,22 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
   COMMERCIAL_PLAN_CATALOG,
+  COMMERCIAL_PRICING_FAQS,
   FOUNDING_CAMPAIGN_KEY,
+  FOUNDING_DISCOUNT_PERCENT,
+  FOUNDING_DURATION_MONTHS,
+  FOUNDING_MAX_QUALIFYING_ORGS,
   computeFoundingPlanPricing,
 } from "@shared/billing";
 import {
+  resolveEffectiveCampaignMaxOrgs,
   reserveFoundingMembership,
   redeemFoundingMembership,
   evaluatePromotionalWindow,
   prepareScopedFoundingInvitation,
   registerPromotionalCampaignRoutes,
 } from "./promotionalCampaigns";
+import { renderEmailTemplate } from "./emailTemplates";
 import {
   registerSalesInquiries,
   resetInquiryRateLimitsForTests,
@@ -70,17 +76,30 @@ test("P6B-1. Founding Customer pricing math: Starter, Growth, Pro (0, 1, 2, 5 ex
   assert.equal(computeFoundingPlanPricing(COMMERCIAL_PLAN_CATALOG.consultant_partner, 2).eligible, false);
 });
 
-test("P6B-2. Atomic Founding enrollment cap (50 orgs): concurrent final-slot race, duplicate org prevention, idempotent redemption & renewal window preservation", async () => {
+test("P6B-2. Atomic Founding enrollment cap (25 orgs): 25th allocation succeeds, 26th rejected, concurrent final-slot race, duplicate org prevention, waitlist independence & consistent reporting", async () => {
+  assert.equal(FOUNDING_MAX_QUALIFYING_ORGS, 25);
+  assert.equal(FOUNDING_DISCOUNT_PERCENT, 25);
+  assert.equal(FOUNDING_DURATION_MONTHS, 12);
+  assert.equal(resolveEffectiveCampaignMaxOrgs(FOUNDING_CAMPAIGN_KEY, 50), 25, "Effective Founding cap must never exceed 25 even if persisted row still holds 50");
+  assert.equal(resolveEffectiveCampaignMaxOrgs(FOUNDING_CAMPAIGN_KEY, 25), 25);
+
+  // Verify consistent 25-org reporting in FAQs and waitlist email templates
+  const foundingFaq = COMMERCIAL_PRICING_FAQS.find((f) => f.q.includes("Founding Customer Program"));
+  assert.ok(foundingFaq?.a.includes("limited to 25 qualifying customer organizations"));
+  const tpl = renderEmailTemplate("founding_waitlist_confirmation", { firstName: "Alex" });
+  assert.ok(tpl.text.includes("limited to 25 qualifying customer organizations"));
+  assert.ok(tpl.html.includes("limited to 25 qualifying customer organizations"));
+
   await initializeBillingFoundation();
   const tag = `p6b-camp-${randomUUID().slice(0, 8)}`;
   let campId = 0;
 
   try {
-    // Isolated campaign with max_qualifying_orgs = 2 to test exact cap boundary & concurrency
+    // Isolated campaign with authoritative 25-org cap to test exact 25th/26th boundary & concurrency
     const { rows: [camp] } = await pool.query(
       `INSERT INTO promotional_campaigns (campaign_key, name, lifecycle_state, max_qualifying_orgs, marketing_visible, waitlist_enabled)
-       VALUES ($1, 'Test Cap Campaign', 'approved', 2, true, true) RETURNING id`,
-      [tag],
+       VALUES ($1, 'Test 25-Cap Campaign', 'approved', $2, true, true) RETURNING id`,
+      [tag, FOUNDING_MAX_QUALIFYING_ORGS],
     );
     campId = camp.id;
     await pool.query(
@@ -89,20 +108,20 @@ test("P6B-2. Atomic Founding enrollment cap (50 orgs): concurrent final-slot rac
       [campId],
     );
 
-    // Slot 1 claimed by org-a
+    // Slot 1 claimed by org-1
     const r1 = await reserveFoundingMembership({
       campaignKey: tag,
-      organizationKey: `${tag}-org-a`,
+      organizationKey: `${tag}-org-1`,
       planId: "growth",
       billingInterval: "annual",
     });
     assert.equal(r1.reserved, true);
-    assert.equal(r1.remainingCapacity, 1);
+    assert.equal(r1.remainingCapacity, 24);
 
-    // Duplicate reservation by same organization (org-a) rejected
+    // Duplicate reservation by same organization (org-1) rejected
     const rDup = await reserveFoundingMembership({
       campaignKey: tag,
-      organizationKey: `${tag}-org-a`,
+      organizationKey: `${tag}-org-1`,
       planId: "growth",
       billingInterval: "annual",
     });
@@ -119,13 +138,36 @@ test("P6B-2. Atomic Founding enrollment cap (50 orgs): concurrent final-slot rac
     assert.equal(rInel.reserved, false);
     assert.equal(rInel.code, "plan_ineligible");
 
-    // Concurrent race for final slot (slot 2/2) across 3 organizations: EXACTLY ONE wins!
+    // Fill slots 2 through 24
+    for (let i = 2; i <= 24; i++) {
+      const res = await reserveFoundingMembership({
+        campaignKey: tag,
+        organizationKey: `${tag}-org-${i}`,
+        planId: "starter",
+        billingInterval: "monthly",
+      });
+      assert.equal(res.reserved, true);
+      assert.equal(res.remainingCapacity, 25 - i);
+    }
+
+    // Concurrent race for the 25th and final slot across 3 organizations: EXACTLY ONE wins!
     const [race1, race2, race3] = await Promise.all([
-      reserveFoundingMembership({ campaignKey: tag, organizationKey: `${tag}-org-b`, planId: "pro", billingInterval: "annual", additionalTenants: 2 }),
-      reserveFoundingMembership({ campaignKey: tag, organizationKey: `${tag}-org-c`, planId: "starter", billingInterval: "monthly" }),
-      reserveFoundingMembership({ campaignKey: tag, organizationKey: `${tag}-org-d`, planId: "growth", billingInterval: "monthly" }),
+      reserveFoundingMembership({ campaignKey: tag, organizationKey: `${tag}-org-25a`, planId: "pro", billingInterval: "annual", additionalTenants: 2 }),
+      reserveFoundingMembership({ campaignKey: tag, organizationKey: `${tag}-org-25b`, planId: "starter", billingInterval: "monthly" }),
+      reserveFoundingMembership({ campaignKey: tag, organizationKey: `${tag}-org-25c`, planId: "growth", billingInterval: "monthly" }),
     ]);
-    assert.equal([race1.reserved, race2.reserved, race3.reserved].filter(Boolean).length, 1, "Atomic cap must allow exactly 1 winner for final slot");
+    assert.equal([race1.reserved, race2.reserved, race3.reserved].filter(Boolean).length, 1, "Atomic cap must allow exactly 1 winner for the 25th slot");
+
+    // 26th organization explicitly rejected with campaign_capacity_exhausted
+    const r26 = await reserveFoundingMembership({
+      campaignKey: tag,
+      organizationKey: `${tag}-org-26`,
+      planId: "growth",
+      billingInterval: "annual",
+    });
+    assert.equal(r26.reserved, false);
+    assert.equal(r26.code, "campaign_capacity_exhausted");
+    assert.equal(r26.remainingCapacity, 0);
 
     // Idempotent redemption locks original 12-month promotional window; replayed webhook never extends it
     const paidStart = new Date("2026-06-01T00:00:00.000Z");
