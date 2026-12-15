@@ -1240,7 +1240,7 @@ export default function Pricing() {
                           </p>
                           <p>
                             Submitting this request does not create an account, guarantee a promotional allocation, or create any payment obligation. To request correction or removal of your details, email{" "}
-                            <span className="font-medium text-slate-800">support@pricebookcalc.com</span>.
+                            <span className="font-medium text-slate-800">pricebook.calc@gmail.com</span>.
                           </p>
                         </div>
                         <label htmlFor="inq-contact-consent" className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-white p-3 text-xs text-slate-700 cursor-pointer">

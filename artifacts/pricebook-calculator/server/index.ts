@@ -19,7 +19,7 @@ import { attachWorkspace } from "./workspaceAuth";
 import { refreshPlatformIdentity } from "./platformSecurity";
 import { registerPlatformAdmin } from "./platformAdmin";
 import { initializeBillingFoundation, enforceWorkspaceSubscription } from "./billingState";
-import { registerSalesInquiries } from "./salesInquiries";
+import { publicInquiryBodyMiddleware, registerSalesInquiries } from "./salesInquiries";
 import { registerPromotionalCampaignRoutes } from "./promotionalCampaigns";
 import { registerStripeCatalogGovernance } from "./stripeCatalogGovernance";
 import { registerNotificationRoutes, registerResendWebhookRoute } from "./notificationService";
@@ -57,6 +57,9 @@ app.post("/api/stripe/webhook",createWebhookTrace(),express.raw({type:"applicati
 });
 // Resend webhook mounted before global express.json() and Clerk middleware with 100,000-byte raw body enforcement.
 registerResendWebhookRoute(app);
+// Public inquiry pre-parser mounted before global 25 MB express.json() so oversized
+// (>16 KB) or malformed payloads are rejected at the HTTP middleware boundary before parsing.
+app.use("/api/public/inquiries", publicInquiryBodyMiddleware());
 app.use(
   express.json({
     limit: "25mb",

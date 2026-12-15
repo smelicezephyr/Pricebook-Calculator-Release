@@ -5,24 +5,34 @@ import { readFileSync } from "node:fs";
 import express from "express";
 import { pool } from "./db";
 import {
+  ELIGIBLE_WAITLIST_CAMPAIGN_STATES,
   FOUNDING_PUBLIC_ACK_MESSAGE,
+  PUBLIC_INQUIRY_MAX_BODY_BYTES,
   PUBLIC_WAITLIST_DISCLOSURE_VERSION,
+  RateLimitConfigError,
   evaluateFoundingWaitlistAvailability,
+  getRateLimitConfig,
+  privacyHash,
+  publicInquiryBodyMiddleware,
   registerSalesInquiries,
   resetInquiryRateLimitsForTests,
+  resolveRateLimitHmacSecret,
+  resolveTrustedClientIp,
   setInquiryEnvironmentForTests,
   setInquiryNotificationHookForTests,
   setInquiryRateLimitClockForTests,
   setInquiryRateLimitConfigForTests,
 } from "./salesInquiries";
 import { FOUNDING_CAMPAIGN_KEY } from "@shared/billing";
-import { reserveFoundingMembership } from "./promotionalCampaigns";
+import { CAMPAIGN_LIFECYCLE_STATES, reserveFoundingMembership } from "./promotionalCampaigns";
+import { initializeStripe, isStripeStartupWebhookMutationAuthorized, stripeRuntime } from "./stripeRuntime";
 
-function createTestServer(opts: { trustProxy?: boolean } = {}) {
+function createTestServer(opts: { trustProxy?: boolean | number } = {}) {
   const app = express();
   if (opts.trustProxy) {
-    app.set("trust proxy", 1);
+    app.set("trust proxy", opts.trustProxy === true ? 1 : opts.trustProxy);
   }
+  app.use("/api/public/inquiries", publicInquiryBodyMiddleware());
   app.use(
     express.json({
       limit: "25mb",
@@ -778,6 +788,304 @@ test("6G3B-33. Forward migration 0011 is idempotent and upgrades prior schema wh
     await client.query(`SET search_path TO public`).catch(() => {});
     await client.query(`DROP SCHEMA IF EXISTS ${schemaName} CASCADE`).catch(() => {});
     client.release();
+  }
+});
+
+test("6G3B.1-34. Trusted proxy IP resolution enforces private/loopback peer verification, hop count, and IPv4-mapped IPv6 normalization", () => {
+  const mkReq = (remoteAddress: string, xff?: string, trustProxy: boolean | number = 1) =>
+    ({
+      headers: xff !== undefined ? { "x-forwarded-for": xff } : {},
+      socket: { remoteAddress },
+      app: { get: (k: string) => (k === "trust proxy" ? trustProxy : undefined) },
+    }) as any;
+
+  // Behind 1 trusted loopback/private proxy: rightmost valid IP wins, attacker-prepended leftmost ignored
+  assert.equal(
+    resolveTrustedClientIp(mkReq("127.0.0.1", "198.51.100.1, 203.0.113.42", 1)),
+    "203.0.113.42",
+  );
+  assert.equal(
+    resolveTrustedClientIp(mkReq("10.0.0.5", "198.51.100.1, 203.0.113.42", 1)),
+    "203.0.113.42",
+  );
+
+  // Behind 2 trusted proxy hops: selects 2nd from right
+  assert.equal(
+    resolveTrustedClientIp(mkReq("10.0.0.5", "192.0.2.9, 203.0.113.77, 198.51.100.20", 2), 2),
+    "203.0.113.77",
+  );
+
+  // Direct public socket peer bypassing proxy: X-Forwarded-For MUST be ignored
+  assert.equal(
+    resolveTrustedClientIp(mkReq("198.51.100.88", "203.0.113.99", 1)),
+    "198.51.100.88",
+  );
+
+  // trust proxy disabled or hops=0: always uses direct socket IP
+  assert.equal(
+    resolveTrustedClientIp(mkReq("127.0.0.1", "203.0.113.99", false)),
+    "127.0.0.1",
+  );
+  assert.equal(
+    resolveTrustedClientIp(mkReq("127.0.0.1", "203.0.113.99", 1), 0),
+    "127.0.0.1",
+  );
+
+  // IPv4-mapped IPv6 normalization
+  assert.equal(
+    resolveTrustedClientIp(mkReq("::ffff:127.0.0.1", "::ffff:203.0.113.55", 1)),
+    "203.0.113.55",
+  );
+});
+
+test("6G3B.1-35. Malformed rate-limit config and missing/weak HMAC secret fail closed with HTTP 503", async () => {
+  await resetWaitlistFixtures();
+  await pool.query(`UPDATE billing_launch_state SET public_waitlist_open = true WHERE id = 1`);
+
+  // Unit validation of bounded config
+  assert.throws(
+    () => getRateLimitConfig({ PUBLIC_INQUIRY_RATE_MAX_PER_IP: "abc" } as any),
+    RateLimitConfigError,
+  );
+  assert.throws(
+    () => getRateLimitConfig({ PUBLIC_INQUIRY_RATE_MAX_PER_IP: "0" } as any),
+    RateLimitConfigError,
+  );
+  assert.throws(
+    () => getRateLimitConfig({ PUBLIC_INQUIRY_RATE_MAX_PER_IP: "999" } as any),
+    RateLimitConfigError,
+  );
+  assert.throws(
+    () => getRateLimitConfig({ PUBLIC_INQUIRY_RATE_WINDOW_SECONDS: "10" } as any),
+    RateLimitConfigError,
+  );
+  assert.throws(
+    () => getRateLimitConfig({ PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS: "-1" } as any),
+    RateLimitConfigError,
+  );
+
+  // HMAC secret fail-closed + rotation determinism
+  assert.throws(() => resolveRateLimitHmacSecret({} as any), RateLimitConfigError);
+  assert.throws(
+    () => resolveRateLimitHmacSecret({ SESSION_SECRET: "too-short" } as any),
+    RateLimitConfigError,
+  );
+  const h1 = privacyHash("ip", "203.0.113.10", {
+    PUBLIC_INQUIRY_RATE_LIMIT_SECRET: "dedicated-rate-secret-0123456789",
+  } as any);
+  const h2 = privacyHash("ip", "203.0.113.10", {
+    PUBLIC_INQUIRY_RATE_LIMIT_SECRET: "dedicated-rate-secret-0123456789",
+  } as any);
+  const hRotated = privacyHash("ip", "203.0.113.10", {
+    PUBLIC_INQUIRY_RATE_LIMIT_SECRET: "rotated-rate-secret-9876543210",
+  } as any);
+  assert.equal(h1, h2, "Same secret produces consistent cross-instance HMAC digests");
+  assert.notEqual(h1, hRotated, "Rotating secret produces distinct HMAC digests");
+  assert.equal(h1.includes("203.0.113.10"), false, "Raw IP must never appear in digest");
+
+  // Live HTTP fail-closed verification when rate-limit env is malformed
+  const srv = createTestServer({ trustProxy: 1 });
+  const baseUrl = await srv.listen();
+  const prevMaxIp = process.env.PUBLIC_INQUIRY_RATE_MAX_PER_IP;
+  try {
+    process.env.PUBLIC_INQUIRY_RATE_MAX_PER_IP = "not-a-number";
+    setInquiryRateLimitConfigForTests(null);
+    const res = await fetch(`${baseUrl}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": "203.0.113.20" },
+      body: JSON.stringify(validFoundingPayload({ businessEmail: "failclosed@example.invalid" })),
+    });
+    assert.equal(res.status, 503, "Malformed rate-limit config must fail closed with 503");
+    const body = await res.json();
+    assert.equal(body.code, "inquiry_rate_limit_misconfigured");
+    const { rows: [cnt] } = await pool.query(`SELECT COUNT(*)::int AS c FROM sales_inquiries`);
+    assert.equal(cnt.c, 0, "Fail-closed misconfiguration must not persist inquiries");
+  } finally {
+    if (prevMaxIp === undefined) delete process.env.PUBLIC_INQUIRY_RATE_MAX_PER_IP;
+    else process.env.PUBLIC_INQUIRY_RATE_MAX_PER_IP = prevMaxIp;
+    await srv.close();
+  }
+});
+
+test("6G3B.1-36. Campaign availability uses explicit allowlist and stays independent of promotional allocation capacity", async () => {
+  await resetWaitlistFixtures();
+  await pool.query(`UPDATE billing_launch_state SET public_waitlist_open = true WHERE id = 1`);
+
+  const allowed = new Set<string>(ELIGIBLE_WAITLIST_CAMPAIGN_STATES);
+  for (const state of [...CAMPAIGN_LIFECYCLE_STATES, "rejected", "retired"]) {
+    await pool.query(
+      `UPDATE promotional_campaigns SET lifecycle_state = $1, waitlist_enabled = true WHERE campaign_key = $2`,
+      [state, FOUNDING_CAMPAIGN_KEY],
+    );
+    const avail = await evaluateFoundingWaitlistAvailability();
+    assert.equal(
+      avail.foundingWaitlistOpen,
+      allowed.has(state),
+      `Lifecycle state '${state}' eligibility must equal ${allowed.has(state)}`,
+    );
+  }
+
+  // Restore approved state and verify waitlist remains open even when capacity is 0
+  await pool.query(
+    `UPDATE promotional_campaigns SET lifecycle_state = 'approved', max_qualifying_orgs = 0, waitlist_enabled = true WHERE campaign_key = $1`,
+    [FOUNDING_CAMPAIGN_KEY],
+  );
+  const availZeroCap = await evaluateFoundingWaitlistAvailability();
+  assert.equal(availZeroCap.foundingWaitlistOpen, true, "Waitlist availability must be independent of allocation capacity");
+  await pool.query(
+    `UPDATE promotional_campaigns SET max_qualifying_orgs = 25 WHERE campaign_key = $1`,
+    [FOUNDING_CAMPAIGN_KEY],
+  );
+});
+
+test("6G3B.1-37. Pre-parser HTTP middleware enforces 16 KB stream limit, Content-Type, and malformed JSON before global parser", async () => {
+  await resetWaitlistFixtures();
+  await pool.query(`UPDATE billing_launch_state SET public_waitlist_open = true WHERE id = 1`);
+  const srv = createTestServer({ trustProxy: 1 });
+  const baseUrl = await srv.listen();
+  try {
+    // Chunked transfer (no Content-Length) exceeding 16 KB must be aborted with 413 at middleware boundary
+    const oversizedChunked = await new Promise<{ status: number; body: any }>((resolve, reject) => {
+      const url = new URL(`${baseUrl}/api/public/inquiries`);
+      const req = http.request(
+        {
+          hostname: url.hostname,
+          port: url.port,
+          path: url.pathname,
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "transfer-encoding": "chunked",
+          },
+        },
+        (res) => {
+          let data = "";
+          res.on("data", (c) => (data += c));
+          res.on("end", () => {
+            try {
+              resolve({ status: res.statusCode ?? 0, body: JSON.parse(data) });
+            } catch {
+              resolve({ status: res.statusCode ?? 0, body: data });
+            }
+          });
+        },
+      );
+      req.on("error", (err: any) => {
+        // ECONNRESET/EPIPE can occur if server aborts oversized stream after writing 413
+        if (err?.code === "ECONNRESET" || err?.code === "EPIPE") return;
+        reject(err);
+      });
+      const pad = "a".repeat(PUBLIC_INQUIRY_MAX_BODY_BYTES + 2048);
+      req.write(`{"inquiryType":"founding_customer","requirements":"`);
+      req.write(pad);
+      req.end(`"}`);
+    });
+    assert.equal(oversizedChunked.status, 413, "Chunked body >16 KB must be rejected with 413 before full parse");
+    assert.equal(oversizedChunked.body.code, "payload_too_large");
+
+    // Malformed JSON rejected with 400 at middleware boundary
+    const malformed = await fetch(`${baseUrl}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{bad json",
+    });
+    assert.equal(malformed.status, 400);
+    const malformedBody = await malformed.json();
+    assert.equal(malformedBody.code, "invalid_inquiry");
+
+    // Non-JSON Content-Type rejected with 415 at middleware boundary
+    const wrongType = await fetch(`${baseUrl}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: "plain text",
+    });
+    assert.equal(wrongType.status, 415);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("6G3B.1-38. Stripe startup performs zero external webhook mutations by default and only mutates when explicitly authorized", async () => {
+  assert.equal(isStripeStartupWebhookMutationAuthorized({} as any), false);
+  assert.equal(isStripeStartupWebhookMutationAuthorized({ STRIPE_ALLOW_STARTUP_WEBHOOK_MUTATIONS: "false" } as any), false);
+  assert.equal(isStripeStartupWebhookMutationAuthorized({ STRIPE_ALLOW_STARTUP_WEBHOOK_MUTATIONS: "true" } as any), true);
+
+  const prev = { ...stripeRuntime };
+  let findOrCreateCalls = 0;
+  let updateCalls = 0;
+  let delCalls = 0;
+  let backfillCalls = 0;
+  let migrateCalls = 0;
+
+  const mockSync = {
+    findOrCreateManagedWebhook: async () => {
+      findOrCreateCalls++;
+      return { id: "we_mock_1", url: "https://example.invalid/api/stripe/webhook", api_version: "2025-03-31.basil" };
+    },
+    syncBackfill: async () => {
+      backfillCalls++;
+    },
+    stripe: {
+      webhookEndpoints: {
+        update: async () => {
+          updateCalls++;
+        },
+        del: async () => {
+          delCalls++;
+        },
+      },
+    },
+  } as any;
+
+  try {
+    // 1. Default startup (even with STRIPE_TEST_WEBHOOK_TUNNEL_ORIGIN set!) must perform ZERO external webhook mutations
+    await initializeStripe({
+      env: {
+        DATABASE_URL: process.env.DATABASE_URL,
+        REPLIT_DEV_DOMAIN: "example.invalid",
+        STRIPE_TEST_WEBHOOK_TUNNEL_ORIGIN: "https://example.trycloudflare.com",
+      } as any,
+      assertExternal: () => {},
+      assertSafeDb: () => {},
+      runMigrationsFn: async () => {
+        migrateCalls++;
+      },
+      getStripeSyncFn: async () => mockSync,
+      queryLocalManagedWebhook: async () => ({ id: "we_existing", url: "https://example.invalid/api/stripe/webhook" }),
+    });
+
+    assert.equal(findOrCreateCalls, 0, "Default startup must NOT call findOrCreateManagedWebhook");
+    assert.equal(updateCalls, 0, "Default startup must NOT call webhookEndpoints.update");
+    assert.equal(delCalls, 0, "Default startup must NOT call webhookEndpoints.del");
+    assert.equal(backfillCalls, 0, "Default startup must NOT run syncBackfill");
+    assert.equal(migrateCalls, 0, "Default startup must NOT run stripe-replit-sync migrations");
+    assert.equal(stripeRuntime.connected, true);
+    assert.equal(stripeRuntime.webhookReady, true);
+    assert.equal(stripeRuntime.startupMutationsEnabled, false);
+
+    // 2. Explicit opt-in STRIPE_ALLOW_STARTUP_WEBHOOK_MUTATIONS=true authorizes managed webhook sync
+    await initializeStripe({
+      env: {
+        DATABASE_URL: process.env.DATABASE_URL,
+        REPLIT_DEV_DOMAIN: "example.invalid",
+        STRIPE_ALLOW_STARTUP_WEBHOOK_MUTATIONS: "true",
+      } as any,
+      assertExternal: () => {},
+      assertSafeDb: () => {},
+      runMigrationsFn: async () => {
+        migrateCalls++;
+      },
+      getStripeSyncFn: async () => mockSync,
+      queryLocalManagedWebhook: async () => null,
+    });
+
+    assert.equal(migrateCalls, 1);
+    assert.equal(findOrCreateCalls, 1);
+    assert.equal(backfillCalls, 1);
+    assert.equal(stripeRuntime.startupMutationsEnabled, true);
+    assert.equal(stripeRuntime.syncReady, true);
+  } finally {
+    Object.assign(stripeRuntime, prev);
   }
 });
 

@@ -1,5 +1,6 @@
-import type { Express, Request } from "express";
+import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import { createHash, createHmac } from "node:crypto";
+import { isIP } from "node:net";
 import { z } from "zod";
 import { pool } from "./db";
 import { billingAudit } from "./billingState";
@@ -23,6 +24,25 @@ export const PUBLIC_INQUIRY_MAX_BODY_BYTES = 16 * 1024; // 16 KB
 export const DEFAULT_RATE_WINDOW_SECONDS = 15 * 60; // 15 minutes
 export const DEFAULT_RATE_MAX_PER_IP = 5;
 export const DEFAULT_RATE_MAX_PER_EMAIL = 3;
+export const DEFAULT_TRUSTED_PROXY_HOPS = 1;
+export const MIN_RATE_LIMIT_SECRET_BYTES = 16;
+
+/**
+ * Explicit allowlist of promotional campaign lifecycle states eligible to expose
+ * a public Founding Customer waitlist offer when public_waitlist_open and
+ * campaign.waitlist_enabled are both true.
+ * Draft, paused, closed, archived, rejected, retired, or unknown states fail closed.
+ */
+export const ELIGIBLE_WAITLIST_CAMPAIGN_STATES = ["approved", "scheduled", "active"] as const;
+const ELIGIBLE_WAITLIST_CAMPAIGN_STATE_SET = new Set<string>(ELIGIBLE_WAITLIST_CAMPAIGN_STATES);
+
+export class RateLimitConfigError extends Error {
+  readonly code = "inquiry_rate_limit_misconfigured" as const;
+  constructor(message: string) {
+    super(message);
+    this.name = "RateLimitConfigError";
+  }
+}
 
 export const FOUNDING_PUBLIC_ACK_MESSAGE =
   "Thank you for your interest in Pricebook Calc. Your request has been received. We'll contact you when your organization is eligible for the next enrollment opportunity. No payment is required at this stage.";
@@ -253,11 +273,13 @@ export interface WaitlistAvailabilityState {
  * Precedence rule:
  *   foundingWaitlistOpen = billing_launch_state.public_waitlist_open === true
  *                          && promotional_campaigns(founding-customer-2026).waitlist_enabled === true
- *                          && promotional_campaigns.lifecycle_state !== 'retired'
+ *                          && ELIGIBLE_WAITLIST_CAMPAIGN_STATES.includes(promotional_campaigns.lifecycle_state)
  *
+ * Explicit allowlist: 'approved', 'scheduled', 'active'.
+ * Draft, paused, closed, archived, rejected, retired, null, or unknown states fail closed.
  * Fails closed whenever billing_launch_state or promotional_campaigns cannot be loaded.
  * Independent of public_registration_open, customer_checkout_enabled, live_billing_enabled,
- * and production_enforcement_enabled.
+ * production_enforcement_enabled, and promotional allocation capacity.
  */
 export async function evaluateFoundingWaitlistAvailability(): Promise<WaitlistAvailabilityState> {
   const environment = resolveInquiryEnvironment();
@@ -308,7 +330,7 @@ export async function evaluateFoundingWaitlistAvailability(): Promise<WaitlistAv
       publicWaitlistOpen &&
       campaignWaitlistEnabled &&
       campaignLifecycleState !== null &&
-      campaignLifecycleState !== "retired";
+      ELIGIBLE_WAITLIST_CAMPAIGN_STATE_SET.has(campaignLifecycleState);
 
     return {
       environment,
@@ -335,6 +357,7 @@ let rateLimitOverridesForTests: {
   windowSeconds?: number;
   maxPerIp?: number;
   maxPerEmail?: number;
+  trustedProxyHops?: number;
 } | null = null;
 
 export function setInquiryRateLimitClockForTests(fn: (() => number) | null) {
@@ -342,7 +365,12 @@ export function setInquiryRateLimitClockForTests(fn: (() => number) | null) {
 }
 
 export function setInquiryRateLimitConfigForTests(
-  cfg: { windowSeconds?: number; maxPerIp?: number; maxPerEmail?: number } | null,
+  cfg: {
+    windowSeconds?: number;
+    maxPerIp?: number;
+    maxPerEmail?: number;
+    trustedProxyHops?: number;
+  } | null,
 ) {
   rateLimitOverridesForTests = cfg;
 }
@@ -351,26 +379,91 @@ export async function resetInquiryRateLimitsForTests() {
   await pool.query("DELETE FROM public_inquiry_rate_limits").catch(() => {});
 }
 
-function getRateLimitConfig() {
-  const parsePositive = (raw: string | undefined, fallback: number, max: number) => {
-    const n = Number(raw);
-    return Number.isInteger(n) && n >= 1 && n <= max ? n : fallback;
-  };
-  return {
-    windowSeconds:
-      rateLimitOverridesForTests?.windowSeconds ??
-      parsePositive(process.env.PUBLIC_INQUIRY_RATE_WINDOW_SECONDS, DEFAULT_RATE_WINDOW_SECONDS, 86400),
-    maxPerIp:
-      rateLimitOverridesForTests?.maxPerIp ??
-      parsePositive(process.env.PUBLIC_INQUIRY_RATE_MAX_PER_IP, DEFAULT_RATE_MAX_PER_IP, 100),
-    maxPerEmail:
-      rateLimitOverridesForTests?.maxPerEmail ??
-      parsePositive(process.env.PUBLIC_INQUIRY_RATE_MAX_PER_EMAIL, DEFAULT_RATE_MAX_PER_EMAIL, 50),
-  };
+function parseBoundedIntConfig(
+  name: string,
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (raw === undefined || raw.trim() === "") {
+    return fallback;
+  }
+  if (!/^\d+$/.test(raw.trim())) {
+    throw new RateLimitConfigError(`Invalid integer configuration for ${name}.`);
+  }
+  const n = Number(raw.trim());
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new RateLimitConfigError(`Out-of-bounds configuration for ${name} (allowed ${min}..${max}).`);
+  }
+  return n;
 }
 
-function privacyHash(scope: "ip" | "target", value: string): string {
-  const key = process.env.SESSION_SECRET || "pbc-ephemeral-inquiry-rate-key";
+export function getRateLimitConfig(env: NodeJS.ProcessEnv = process.env) {
+  const windowSeconds =
+    rateLimitOverridesForTests?.windowSeconds ??
+    parseBoundedIntConfig(
+      "PUBLIC_INQUIRY_RATE_WINDOW_SECONDS",
+      env.PUBLIC_INQUIRY_RATE_WINDOW_SECONDS,
+      DEFAULT_RATE_WINDOW_SECONDS,
+      60,
+      86400,
+    );
+  const maxPerIp =
+    rateLimitOverridesForTests?.maxPerIp ??
+    parseBoundedIntConfig(
+      "PUBLIC_INQUIRY_RATE_MAX_PER_IP",
+      env.PUBLIC_INQUIRY_RATE_MAX_PER_IP,
+      DEFAULT_RATE_MAX_PER_IP,
+      1,
+      100,
+    );
+  const maxPerEmail =
+    rateLimitOverridesForTests?.maxPerEmail ??
+    parseBoundedIntConfig(
+      "PUBLIC_INQUIRY_RATE_MAX_PER_EMAIL",
+      env.PUBLIC_INQUIRY_RATE_MAX_PER_EMAIL,
+      DEFAULT_RATE_MAX_PER_EMAIL,
+      1,
+      50,
+    );
+  const trustedProxyHops =
+    rateLimitOverridesForTests?.trustedProxyHops ??
+    parseBoundedIntConfig(
+      "PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS",
+      env.PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS,
+      DEFAULT_TRUSTED_PROXY_HOPS,
+      0,
+      5,
+    );
+  return { windowSeconds, maxPerIp, maxPerEmail, trustedProxyHops };
+}
+
+export function resolveRateLimitHmacSecret(env: NodeJS.ProcessEnv = process.env): string {
+  const dedicated = env.PUBLIC_INQUIRY_RATE_LIMIT_SECRET;
+  if (dedicated !== undefined && dedicated.trim() !== "") {
+    if (dedicated.trim().length < MIN_RATE_LIMIT_SECRET_BYTES) {
+      throw new RateLimitConfigError(
+        `PUBLIC_INQUIRY_RATE_LIMIT_SECRET must be at least ${MIN_RATE_LIMIT_SECRET_BYTES} characters.`,
+      );
+    }
+    return dedicated.trim();
+  }
+  const sessionSecret = env.SESSION_SECRET?.trim();
+  if (!sessionSecret || sessionSecret.length < MIN_RATE_LIMIT_SECRET_BYTES) {
+    throw new RateLimitConfigError(
+      "Missing required HMAC secret configuration for public inquiry rate limiting.",
+    );
+  }
+  return sessionSecret;
+}
+
+export function privacyHash(
+  scope: "ip" | "target",
+  value: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const key = resolveRateLimitHmacSecret(env);
   return createHmac("sha256", key).update(`${scope}:${value}`).digest("hex");
 }
 
@@ -381,20 +474,150 @@ function hashDedup(environment: InquiryEnvironment, inquiryType: string, emailNo
     .digest("hex");
 }
 
+function normalizeIpAddress(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("::ffff:")) {
+    const v4 = trimmed.slice(7);
+    if (isIP(v4) === 4) return v4;
+  }
+  return trimmed;
+}
+
+/**
+ * Returns true only when the immediate TCP peer address is a loopback, link-local,
+ * RFC 1918 private, RFC 6598 CGNAT, or IPv6 ULA address — i.e., a reverse proxy
+ * hop on the local/internal network rather than a direct public Internet client.
+ */
+export function isTrustedProxyPeerAddress(rawIp: string | undefined): boolean {
+  if (!rawIp) return false;
+  const ip = normalizeIpAddress(rawIp);
+  const family = isIP(ip);
+  if (family === 4) {
+    const octets = ip.split(".").map(Number);
+    if (octets.length !== 4 || octets.some((o) => Number.isNaN(o))) return false;
+    const [a, b] = octets;
+    if (a === 127) return true; // 127.0.0.0/8 loopback
+    if (a === 10) return true; // 10.0.0.0/8 RFC 1918
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC 1918
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC 1918
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT / internal ingress
+    return false;
+  }
+  if (family === 6) {
+    const lower = ip.toLowerCase();
+    if (lower === "::1") return true;
+    if (lower.startsWith("fe80:")) return true; // link-local
+    if (lower.startsWith("fc") || lower.startsWith("fd")) return true; // ULA fc00::/7
+    return false;
+  }
+  return false;
+}
+
 /**
  * Spoof-resistant client IP resolution:
- * Uses Express's req.ip (which honors `app.set("trust proxy", 1)` — only the rightmost
- * trusted proxy hop, ignoring attacker-prepended leftmost X-Forwarded-For values).
- * When trust proxy is not enabled, falls back directly to req.socket.remoteAddress.
+ * - Only trusts X-Forwarded-For when Express trust proxy is enabled, trustedProxyHops >= 1,
+ *   AND the immediate TCP peer (req.socket.remoteAddress) is a trusted internal/loopback proxy.
+ * - If a client connects directly from a public IP (bypassing any proxy), X-Forwarded-For is
+ *   ignored completely and req.socket.remoteAddress is used.
+ * - When behind `hops` trusted proxies, selects the entry `hops` from the right in
+ *   X-Forwarded-For, ignoring attacker-prepended leftmost values.
  */
-export function resolveTrustedClientIp(req: Request): string {
-  const trustProxy = req.app?.get?.("trust proxy");
-  if (trustProxy) {
-    const resolved = (req.ip || "").trim();
-    if (resolved) return resolved;
+export function resolveTrustedClientIp(
+  req: Request,
+  trustedProxyHops?: number,
+): string {
+  const socketIp = normalizeIpAddress(req.socket?.remoteAddress || "");
+  const expressTrustProxy = req.app?.get?.("trust proxy");
+  const hops =
+    trustedProxyHops ??
+    (typeof expressTrustProxy === "number" && Number.isInteger(expressTrustProxy) && expressTrustProxy >= 0
+      ? expressTrustProxy
+      : DEFAULT_TRUSTED_PROXY_HOPS);
+
+  if (expressTrustProxy && hops >= 1 && isTrustedProxyPeerAddress(socketIp)) {
+    const xffHeader = req.headers["x-forwarded-for"];
+    const xffRaw = Array.isArray(xffHeader) ? xffHeader.join(",") : xffHeader;
+    if (typeof xffRaw === "string" && xffRaw.trim().length > 0) {
+      const parts = xffRaw
+        .split(",")
+        .map((p) => normalizeIpAddress(p))
+        .filter((p) => p.length > 0 && isIP(p) !== 0);
+      if (parts.length > 0) {
+        const idx = Math.max(0, parts.length - hops);
+        return parts[idx];
+      }
+    }
   }
-  const socketIp = (req.socket?.remoteAddress || "").trim();
+
   return socketIp || "unknown";
+}
+
+/**
+ * HTTP middleware mounted BEFORE the global 25 MB express.json() parser in server/index.ts.
+ * Enforces Content-Type: application/json (415), Content-Length <= 16 KB (413),
+ * and stream-aborts chunked/spoofed-length bodies exceeding 16 KB BEFORE parsing.
+ */
+export function publicInquiryBodyMiddleware() {
+  const strictJsonParser = express.json({
+    limit: PUBLIC_INQUIRY_MAX_BODY_BYTES,
+    strict: true,
+    verify: (req, _res, buf) => {
+      (req as any).rawBody = buf;
+    },
+  });
+
+  return (req: Request, res: Response, next: NextFunction) => {
+    if (req.method !== "POST") {
+      return next();
+    }
+    res.setHeader("Cache-Control", "no-store");
+
+    const contentType = (req.headers["content-type"] || "").toLowerCase();
+    if (!contentType.includes("application/json")) {
+      return res.status(415).json({
+        code: "unsupported_media_type",
+        message: "Requests must use application/json.",
+      });
+    }
+
+    const contentLengthHeader = req.headers["content-length"];
+    if (contentLengthHeader !== undefined) {
+      const parsedLen = Number(contentLengthHeader);
+      if (!Number.isFinite(parsedLen) || parsedLen < 0) {
+        return res.status(400).json({
+          code: "invalid_inquiry",
+          message: "Invalid Content-Length header.",
+        });
+      }
+      if (parsedLen > PUBLIC_INQUIRY_MAX_BODY_BYTES) {
+        return res.status(413).json({
+          code: "payload_too_large",
+          message: "Request payload exceeds the maximum allowed size.",
+        });
+      }
+    }
+
+    strictJsonParser(req, res, (err: any) => {
+      if (!err) return next();
+      if (err.type === "entity.too.large" || err.status === 413 || err.statusCode === 413) {
+        return res.status(413).json({
+          code: "payload_too_large",
+          message: "Request payload exceeds the maximum allowed size.",
+        });
+      }
+      if (err.type === "entity.parse.failed" || err instanceof SyntaxError || err.status === 400) {
+        return res.status(400).json({
+          code: "invalid_inquiry",
+          message: "Request body must be a valid JSON object.",
+        });
+      }
+      return res.status(400).json({
+        code: "invalid_inquiry",
+        message: "Unable to parse inquiry request body.",
+      });
+    });
+  };
 }
 
 async function consumeDurableRateBucket(params: {
@@ -551,7 +774,7 @@ export function registerSalesInquiries(app: Express) {
       // 5. Durable multi-instance rate limiting (IP hash + target email hash, spoof-resistant)
       const nowMs = rateLimitNowFn();
       const rateCfg = getRateLimitConfig();
-      const trustedIp = resolveTrustedClientIp(req);
+      const trustedIp = resolveTrustedClientIp(req, rateCfg.trustedProxyHops);
       const ipScopeKey = privacyHash("ip", trustedIp);
       const ipRate = await consumeDurableRateBucket({
         scopeKey: ipScopeKey,
@@ -705,6 +928,12 @@ export function registerSalesInquiries(app: Express) {
         message: publicAck,
       });
     } catch (err: any) {
+      if (err instanceof RateLimitConfigError) {
+        return res.status(503).json({
+          code: err.code,
+          message: "Public inquiry submissions are temporarily unavailable.",
+        });
+      }
       return res.status(500).json({
         code: "inquiry_unavailable",
         message: "Unable to record your inquiry right now. Please try again later.",
