@@ -48,3 +48,5 @@ packages = ["cloudflared"]
 [userenv.development]
 PLATFORM_BOOTSTRAP_CLERK_USER_ID = "user_3L3eW5TICIcVXmM5Pidnv7J8CSN"
 STRIPE_TEST_WEBHOOK_TUNNEL_ORIGIN = "https://triumph-writers-properties-jeffrey.trycloudflare.com"
+
+[userenv.shared]
