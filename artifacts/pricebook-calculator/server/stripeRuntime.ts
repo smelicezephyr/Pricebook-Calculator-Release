@@ -1,10 +1,13 @@
 import { runMigrations } from "stripe-replit-sync";
 import { getStripeSync,STRIPE_API_VERSION } from "./stripeClient";
 import { pool } from "./db";
+import { assertExternalServiceAllowed, assertSafeDatabaseTarget } from "./testDbGuard";
 export const stripeRuntime={connected:false,mode:"test" as const,webhookReady:false,syncReady:false,message:"Stripe test initialization pending."};
 export async function initializeStripe(){
   try{
+    assertExternalServiceAllowed("stripe");
     if(!process.env.DATABASE_URL)throw new Error("Billing database unavailable.");
+    assertSafeDatabaseTarget(process.env.DATABASE_URL);
     await runMigrations({databaseUrl:process.env.DATABASE_URL});
     const sync=await getStripeSync();
     stripeRuntime.connected=true;

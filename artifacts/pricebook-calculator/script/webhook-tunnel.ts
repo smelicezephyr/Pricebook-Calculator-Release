@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 import { createWebhookGateway } from "../server/webhookGateway";
+import { assertExternalServiceAllowed } from "../server/testDbGuard";
 
+assertExternalServiceAllowed("public_tunnel");
 if (process.env.NODE_ENV === "production") throw new Error("Test tunnel is development-only.");
 const server = createWebhookGateway(24997);
 server.requestTimeout = 35_000;

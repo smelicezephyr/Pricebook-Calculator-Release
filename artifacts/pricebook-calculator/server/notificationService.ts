@@ -4,6 +4,7 @@ import type { PoolClient } from "pg";
 import { z } from "zod";
 import { pool } from "./db";
 import { requireSuperAdmin } from "./platformSecurity";
+import { assertExternalServiceAllowed } from "./testDbGuard";
 import {
   EMAIL_TEMPLATE_VERSION,
   NOTIFICATION_TYPES,
@@ -109,6 +110,7 @@ export interface EmailTransport {
 
 const defaultResendTransport: EmailTransport = {
   async send(params) {
+    assertExternalServiceAllowed("resend");
     const apiKey = process.env.RESEND_API_KEY?.trim();
     if (!apiKey) {
       return { ok: false, status: 0, errorClass: "missing_api_key", retryable: false };

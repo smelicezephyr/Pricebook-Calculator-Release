@@ -2,6 +2,9 @@ import type { Tenant } from "@shared/schema";
 import { createHash } from "node:crypto";
 import { parseRetryAfterMs, withRetry } from "./pushQueue";
 import { resolveDevSyntheticServiceTitanUrls } from "./devSyntheticServiceTitan";
+import { assertExternalServiceAllowed } from "./testDbGuard";
+
+const nativeFetch = globalThis.fetch;
 
 interface TokenResponse {
   access_token: string;
@@ -483,6 +486,17 @@ export class ServiceTitanAPI {
   ): Promise<T> {
     const operation = meta.operation ?? "other";
     const method = (options.method ?? "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD" && globalThis.fetch === nativeFetch) {
+      const targetHost = new URL(this.baseUrl).hostname.toLowerCase();
+      const isIsolatedTestHost =
+        targetHost === "127.0.0.1" ||
+        targetHost === "localhost" ||
+        targetHost.endsWith(".local") ||
+        targetHost.endsWith(".invalid");
+      if (!isIsolatedTestHost) {
+        assertExternalServiceAllowed("servicetitan_write");
+      }
+    }
     const isIdempotent = meta.idempotent ?? (method !== "POST");
     const effectiveMaxRetries = isIdempotent ? (meta.maxRetries ?? this.maxRetries) : 0;
     const cacheKey = this.getTokenCacheKey();

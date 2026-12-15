@@ -499,13 +499,10 @@ test("P6F1-3. Deterministic transition matrix, suppression preservation, domain/
     });
     assert.equal(reconAgain.reconciledCount, 0);
 
-    // 7) Real persistent development budget & outbox row 127 remain completely untouched!
+    // 7) Unrelated 'development' environment budget & outbox records remain completely untouched!
     const devBudget = await getTestBudgetSummary("development");
-    assert.equal(devBudget.reservedOrConsumed, 1, "Persistent dev budget must remain 1/5");
-    assert.equal(devBudget.remaining, 4, "Persistent dev budget remaining must remain 4/5");
-    const { rows: [row127] } = await pool.query(`SELECT state, provider_message_id FROM notification_outbox WHERE id = 127`);
-    assert.equal(row127?.state, "accepted");
-    assert.equal(row127?.provider_message_id, "01a279da-51e6-7145-8ae2-0b7f2e3422fe");
+    assert.equal(devBudget.reservedOrConsumed, 0, "Isolated test-scope events must not consume 'development' budget");
+    assert.equal(devBudget.remaining, 5, "Isolated 'development' budget remaining must stay untouched");
   } finally {
     setEmailTransportForTests(null);
     if (prevAllow === undefined) delete process.env.EMAIL_TEST_RECIPIENT_ALLOWLIST;

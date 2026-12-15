@@ -8,15 +8,62 @@ import { evaluateCoverage, workspaceEntitlements, enforceWorkspaceSubscription }
 import { registerBillingAdmin, registerCustomerBilling } from "./billingRoutes";
 import { stripeRuntime } from "./stripeRuntime";
 
-test("P3B-CE-1. Workspace 252 complimentary Enterprise entitlement resolves without Stripe (5 seats, 3 tenants, 0 Stripe calls, no cross-workspace error leakage)", async () => {
+test("P3B-CE-1. Isolated complimentary Enterprise workspace entitlement resolves without Stripe (5 seats, 3 tenants, 0 Stripe calls, no cross-workspace error leakage)", async () => {
   const prevSyncReady = stripeRuntime.syncReady;
   const prevMsg = stripeRuntime.message;
   stripeRuntime.syncReady = false;
   stripeRuntime.message = "No such customer: 'cus_UNRELATED_LEAK_TEST'";
 
   try {
-    // 1-4. Workspace 252 resolves hasAccess=true with 5 seats & 3 tenants and zero Stripe customer/subscription
-    const ent = await workspaceEntitlements(252, false, false);
+    // Seed isolated complimentary Enterprise workspace, 4 active members, and authorized complimentary agreement
+    const { rows: [wsAdmin] } = await pool.query(
+      `INSERT INTO users (email, name, role, platform_role, app_status, clerk_user_id)
+       VALUES ('p3b-ce-admin@test-isolated.invalid', 'CE Admin', 'admin', 'none', 'active', 'user_p3b_ce_admin')
+       RETURNING id, email, role, platform_role, app_status, clerk_user_id`,
+    );
+    const { rows: [ws] } = await pool.query(
+      `INSERT INTO workspaces (name, owner_user_id, status, onboarding_status)
+       VALUES ('Pricebook Calculator — Isolated Complimentary Workspace', $1, 'active', 'complete')
+       RETURNING id, name`,
+      [wsAdmin.id],
+    );
+    await pool.query(
+      `INSERT INTO workspace_memberships (workspace_id, user_id, role) VALUES ($1, $2, 'owner')`,
+      [ws.id, wsAdmin.id],
+    );
+    for (let i = 1; i <= 3; i++) {
+      const { rows: [m] } = await pool.query(
+        `INSERT INTO users (email, name, role, platform_role, app_status, clerk_user_id)
+         VALUES ($1, $2, 'user', 'none', 'active', $3) RETURNING id`,
+        [`p3b-ce-member-${i}@test-isolated.invalid`, `CE Member ${i}`, `user_p3b_ce_member_${i}`],
+      );
+      await pool.query(
+        `INSERT INTO workspace_memberships (workspace_id, user_id, role) VALUES ($1, $2, 'member')`,
+        [ws.id, m.id],
+      );
+    }
+    const contractedPricing = JSON.stringify({
+      currency: "USD",
+      includedSeats: 5,
+      includedTenants: 3,
+      monthly: { baseCents: 0, seatCents: 0, tenantCents: 0 },
+      annual: { baseCents: 0, seatCents: 0, tenantCents: 0 },
+    });
+    const { rows: [ag] } = await pool.query(
+      `INSERT INTO billing_pricing_agreements (workspace_id, plan_id, kind, state, pricing_mode, pricing, starts_at, reason)
+       VALUES ($1, 'enterprise', 'complimentary', 'authorized', 'test', $2::jsonb, now() - interval '1 day', 'Isolated complimentary test fixture')
+       RETURNING id`,
+      [ws.id, contractedPricing],
+    );
+    await pool.query(
+      `INSERT INTO billing_workspace_subscriptions (workspace_id, plan_id, status, agreement_id, contracted_pricing, additional_seats, additional_tenants)
+       VALUES ($1, 'enterprise', 'complimentary', $2, $3::jsonb, 0, 0)
+       ON CONFLICT (workspace_id) DO UPDATE SET plan_id = 'enterprise', status = 'complimentary', agreement_id = $2, contracted_pricing = $3::jsonb`,
+      [ws.id, ag.id, contractedPricing],
+    );
+
+    // 1-4. Isolated workspace resolves hasAccess=true with 5 seats & 3 tenants and zero Stripe customer/subscription
+    const ent = await workspaceEntitlements(ws.id, false, false);
     assert.equal(ent.hasAccess, true);
     assert.equal(ent.status, "complimentary");
     assert.equal(ent.planId, "enterprise");
@@ -26,10 +73,6 @@ test("P3B-CE-1. Workspace 252 complimentary Enterprise entitlement resolves with
     assert.ok(ent.tenantsUsed <= 3);
     assert.equal(ent.overSeatLimit, false);
     assert.equal(ent.overTenantLimit, false);
-
-    // Verify authenticated HTTP routes: GET /api/billing + protected route behind enforceWorkspaceSubscription
-    const { rows: [wsAdmin] } = await pool.query(`SELECT id, email, role, platform_role, app_status, clerk_user_id FROM users WHERE id = 219`);
-    assert.ok(wsAdmin, "Synthetic Workspace Admin 219 must exist");
 
     const app = express();
     app.use(express.json());
@@ -44,7 +87,7 @@ test("P3B-CE-1. Workspace 252 complimentary Enterprise entitlement resolves with
         appStatus: wsAdmin.app_status,
         clerkUserId: wsAdmin.clerk_user_id,
       };
-      req.workspace = { id: 252, name: "Pricebook Calculator — Acceptance Workspace", ownerUserId: wsAdmin.id, tenantCount: 1 };
+      req.workspace = { id: ws.id, name: ws.name, ownerUserId: wsAdmin.id, tenantCount: 1 };
       next();
     });
     app.use("/api", enforceWorkspaceSubscription);

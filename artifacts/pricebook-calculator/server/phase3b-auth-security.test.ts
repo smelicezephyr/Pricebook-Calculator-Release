@@ -161,7 +161,33 @@ test("P3B-3. Closed registration, inactive account denial, role separation, hist
   assert.equal(launch.live_billing_enabled, false);
   assert.equal(launch.production_enforcement_enabled, false);
 
-  // 17-19. Verify isolated dev acceptance accounts & role separation
+  // 17-19. Seed deterministic isolated acceptance accounts & bootstrap owner in disposable DB
+  const { rows: [bootOwner] } = await pool.query(
+    `INSERT INTO users (email, name, role, platform_role, push_permission, app_status, clerk_user_id)
+     VALUES ('pbc-isolated-bootstrap-owner@test-isolated.invalid', 'Isolated Bootstrap Owner', 'admin', 'super_admin', 'both', 'active', 'user_p3b_boot_owner')
+     RETURNING id`,
+  );
+  await pool.query(
+    `INSERT INTO platform_bootstrap_grants (provider_user_id, user_id)
+     VALUES ('user_p3b_boot_owner', $1)
+     ON CONFLICT DO NOTHING`,
+    [bootOwner.id],
+  );
+  const seedAccounts = [
+    ["pbc-rc-ws-admin+clerk_test@example.com", "RC WS Admin", "admin", "none", "both", "user_p3b_ws_admin"],
+    ["pbc-rc-platform-admin+clerk_test@example.com", "RC Platform Admin", "admin", "super_admin", "both", "user_p3b_plat_admin"],
+    ["pbc-acceptance-36260b1a-member-a+clerk_test@example.com", "Member A", "user", "none", "none", "user_p3b_member_a"],
+    ["pbc-acceptance-36260b1a-member-b+clerk_test@example.com", "Member B", "user", "none", "none", "user_p3b_member_b"],
+    ["pbc-rc-perm-none+clerk_test@example.com", "Perm None", "user", "none", "none", "user_p3b_perm_none"],
+  ] as const;
+  for (const [email, name, role, platformRole, pushPerm, clerkId] of seedAccounts) {
+    await pool.query(
+      `INSERT INTO users (email, name, role, platform_role, push_permission, app_status, clerk_user_id)
+       VALUES ($1, $2, $3, $4, $5, 'active', $6)`,
+      [email, name, role, platformRole, pushPerm, clerkId],
+    );
+  }
+
   const { rows: accUsers } = await pool.query(
     `SELECT id, email, role, platform_role, push_permission, app_status, clerk_user_id
      FROM users
@@ -183,11 +209,11 @@ test("P3B-3. Closed registration, inactive account denial, role separation, hist
   assert.equal(wsAdmin.platform_role, "none");
   assert.equal(wsAdmin.push_permission, "both");
   assert.equal(platAdmin.platform_role, "super_admin");
-  assert.notEqual(platAdmin.id, 13, "Acceptance platform admin must remain distinct from historical ID 13");
+  assert.notEqual(platAdmin.id, bootOwner.id, "Acceptance platform admin must remain distinct from bootstrap owner");
 
-  // Historical bootstrap grant remains bound exclusively to historical ID 13
+  // Bootstrap grant remains bound exclusively to the bootstrap owner
   const { rows: grants } = await pool.query(`SELECT user_id FROM platform_bootstrap_grants`);
-  assert.deepEqual(grants.map((g) => g.user_id), [13]);
+  assert.deepEqual(grants.map((g) => g.user_id), [bootOwner.id]);
 
   // 14 & 18. Route-level verification: workspace admin denied platform-admin API; suspended user denied
   const express = (await import("express")).default;
