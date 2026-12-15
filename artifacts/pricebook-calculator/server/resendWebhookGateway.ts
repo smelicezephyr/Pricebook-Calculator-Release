@@ -1,4 +1,4 @@
-import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer, request as httpRequest, type ClientRequest, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 
 export const RESEND_WEBHOOK_PATH = "/api/webhooks/resend" as const;
@@ -6,6 +6,11 @@ export const RESEND_GATEWAY_HOST = "127.0.0.1" as const;
 export const RESEND_GATEWAY_PORT = 24999 as const;
 export const RESEND_UPSTREAM_HOST = "127.0.0.1" as const;
 export const RESEND_UPSTREAM_PORT = 24997 as const;
+
+export const APPROVED_NGROK_HOSTNAME = "dose-grill-nanometer.ngrok-free.dev" as const;
+export const APPROVED_NGROK_PUBLIC_URL = `https://${APPROVED_NGROK_HOSTNAME}` as const;
+
+export type ResendTunnelTransport = "cloudflare" | "ngrok";
 
 export const RESEND_GATEWAY_MAX_BODY_BYTES = 100_000 as const;
 export const RESEND_GATEWAY_MAX_HEADER_BYTES = 16_384 as const;
@@ -180,6 +185,22 @@ export interface ResendWebhookGatewayOptions {
   rateLimitMax?: number;
   rateLimitWindowMs?: number;
   now?: () => number;
+  /**
+   * Synchronous per-forwarding safety gate executed immediately before every
+   * upstream HTTP connection attempt. Returning false permanently trips the
+   * gateway into a fail-closed state (HTTP 503, zero new upstream requests).
+   */
+  verifyUpstreamIdentity?: () => boolean;
+  /**
+   * Invoked once when the gateway enters its fail-closed state due to upstream
+   * identity loss so the launcher can immediately shut down the tunnel agent.
+   */
+  onUpstreamIdentityLost?: (reason: string) => void;
+}
+
+export interface ResendWebhookGatewayServer extends Server {
+  tripFailClosed: (reason?: string) => void;
+  isFailClosed: () => boolean;
 }
 
 export interface DevelopmentSafetySnapshot {
@@ -403,7 +424,7 @@ function inspectAndValidateHeaders(
  * - Strips cookies, Authorization, Host, proxy/forwarding, and hop-by-hop headers.
  * - Fails closed: never retries upstream POSTs, maps upstream 3xx/errors to 502 and timeouts to 504.
  */
-export function createResendWebhookGateway(options: ResendWebhookGatewayOptions = {}): Server {
+export function createResendWebhookGateway(options: ResendWebhookGatewayOptions = {}): ResendWebhookGatewayServer {
   const targetPort = options.targetPort ?? RESEND_UPSTREAM_PORT;
   const maxBodyBytes = options.maxBodyBytes ?? RESEND_GATEWAY_MAX_BODY_BYTES;
   const maxHeaderBytes = options.maxHeaderBytes ?? RESEND_GATEWAY_MAX_HEADER_BYTES;
@@ -415,6 +436,8 @@ export function createResendWebhookGateway(options: ResendWebhookGatewayOptions 
   const rateLimitMax = options.rateLimitMax ?? RESEND_GATEWAY_RATE_LIMIT_MAX;
   const rateLimitWindowMs = options.rateLimitWindowMs ?? RESEND_GATEWAY_RATE_LIMIT_WINDOW_MS;
   const nowFn = options.now ?? (() => Date.now());
+  const verifyUpstreamIdentity = options.verifyUpstreamIdentity;
+  const onUpstreamIdentityLost = options.onUpstreamIdentityLost;
 
   if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
     throw new Error("Invalid loopback target port for Resend webhook gateway.");
@@ -422,7 +445,39 @@ export function createResendWebhookGateway(options: ResendWebhookGatewayOptions 
 
   let inFlightBuffered = 0;
   let inFlightUpstream = 0;
+  let failClosed = false;
+  const activeUpstreamRequests = new Set<ClientRequest>();
   const recentRequestTimestamps: number[] = [];
+
+  function tripFailClosed(reason = "upstream_identity_lost"): void {
+    if (failClosed) return;
+    failClosed = true;
+    for (const activeReq of Array.from(activeUpstreamRequests)) {
+      try {
+        activeReq.destroy(new Error("Upstream identity verification lost."));
+      } catch {
+        // ignore already-destroyed socket
+      }
+    }
+    activeUpstreamRequests.clear();
+    onUpstreamIdentityLost?.(reason);
+  }
+
+  function checkUpstreamIdentityOrFailClosed(): boolean {
+    if (failClosed) return false;
+    if (!verifyUpstreamIdentity) return true;
+    let verified = false;
+    try {
+      verified = verifyUpstreamIdentity() === true;
+    } catch {
+      verified = false;
+    }
+    if (!verified) {
+      tripFailClosed("upstream_identity_lost");
+      return false;
+    }
+    return true;
+  }
 
   function checkRateLimit(): boolean {
     const now = nowFn();
@@ -450,6 +505,13 @@ export function createResendWebhookGateway(options: ResendWebhookGatewayOptions 
     // 2) Exact HTTP method enforcement on the authorized path
     if (req.method !== "POST") {
       sendJsonError(res, 405, "Method Not Allowed.", { allow: "POST" });
+      req.resume();
+      return;
+    }
+
+    // 2b) Fail-closed state check: never buffer or forward once upstream identity is lost
+    if (failClosed) {
+      sendJsonError(res, 503, "Webhook gateway is fail-closed; upstream identity unavailable.");
       req.resume();
       return;
     }
@@ -537,6 +599,13 @@ export function createResendWebhookGateway(options: ResendWebhookGatewayOptions 
       const rawBody = Buffer.concat(chunks, totalBytes);
       chunks.length = 0;
 
+      // Mandatory per-forwarding upstream identity gate immediately before TCP connect
+      if (!checkUpstreamIdentityOrFailClosed()) {
+        releaseBufferSlot();
+        sendJsonError(res, 503, "Upstream identity verification failed; forwarding disabled.");
+        return;
+      }
+
       // Bound concurrent upstream requests
       if (inFlightUpstream >= maxConcurrentUpstream) {
         releaseBufferSlot();
@@ -546,7 +615,11 @@ export function createResendWebhookGateway(options: ResendWebhookGatewayOptions 
 
       inFlightUpstream += 1;
       let upstreamSlotReleased = false;
+      let upstreamRef: ClientRequest | null = null;
       const releaseUpstreamSlot = () => {
+        if (upstreamRef) {
+          activeUpstreamRequests.delete(upstreamRef);
+        }
         if (!upstreamSlotReleased) {
           upstreamSlotReleased = true;
           inFlightUpstream = Math.max(0, inFlightUpstream - 1);
@@ -561,6 +634,7 @@ export function createResendWebhookGateway(options: ResendWebhookGatewayOptions 
           port: targetPort,
           path: RESEND_WEBHOOK_PATH,
           method: "POST",
+          agent: false,
           timeout: upstreamTimeoutMs,
           headers: {
             "content-type": headerCheck.contentType,
@@ -623,6 +697,9 @@ export function createResendWebhookGateway(options: ResendWebhookGatewayOptions 
         },
       );
 
+      upstreamRef = upstream;
+      activeUpstreamRequests.add(upstream);
+
       upstream.on("timeout", () => {
         if (settled) return;
         settled = true;
@@ -635,6 +712,10 @@ export function createResendWebhookGateway(options: ResendWebhookGatewayOptions 
         if (settled) return;
         settled = true;
         releaseUpstreamSlot();
+        if (failClosed) {
+          sendJsonError(res, 503, "Upstream identity lost; forwarding aborted.");
+          return;
+        }
         sendJsonError(res, 502, "Upstream webhook handler unavailable.");
       });
 
@@ -666,5 +747,9 @@ export function createResendWebhookGateway(options: ResendWebhookGatewayOptions 
   server.headersTimeout = headersTimeoutMs;
   server.keepAliveTimeout = 5_000;
 
-  return server;
+  const gatewayServer = server as ResendWebhookGatewayServer;
+  gatewayServer.tripFailClosed = tripFailClosed;
+  gatewayServer.isFailClosed = () => failClosed;
+
+  return gatewayServer;
 }

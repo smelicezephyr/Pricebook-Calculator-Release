@@ -3,26 +3,42 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { connect as netConnect } from "node:net";
+import { existsSync, statSync } from "node:fs";
 import {
   APPROVED_DEV_DB_HOSTNAME,
   APPROVED_DEV_DB_NAME,
+  APPROVED_NGROK_HOSTNAME,
+  APPROVED_NGROK_PUBLIC_URL,
   createResendWebhookGateway,
   evaluateDevelopmentGatewaySafety,
   RESEND_GATEWAY_HOST,
   RESEND_GATEWAY_MAX_BODY_BYTES,
+  RESEND_GATEWAY_PORT,
+  RESEND_UPSTREAM_HOST,
+  RESEND_UPSTREAM_PORT,
   RESEND_WEBHOOK_PATH,
   validateDevelopmentDatabaseConfig,
   type DevelopmentSafetySnapshot,
   type ResendWebhookGatewayOptions,
 } from "./resendWebhookGateway";
 import {
+  APPROVED_NGROK_BINARY_PATH,
   buildCloudflaredArgs,
+  buildNgrokArgs,
+  buildNgrokChildEnv,
+  createIsolatedNgrokConfig,
   loadAuthoritativeDevelopmentSafetySnapshot,
   LOCAL_LIFECYCLE_CHECK_FLAG,
   MANUAL_ACTIVATION_FLAG,
+  parseProcStatStartTime,
+  parseTransportSelection,
   startResendWebhookTunnel,
+  verifyUpstreamIdentityContinuity,
+  type ProcIdentityReader,
   type SafetyVerificationDeps,
+  type SpawnTunnelOptions,
   type TunnelChildLike,
+  type VerifiedUpstreamIdentity,
 } from "../script/resend-webhook-tunnel";
 
 interface CapturedUpstreamRequest {
@@ -1010,4 +1026,895 @@ test("Environment & lifecycle controls (41-50): prod/unsafe guard, loopback-only
   assert.equal(gwFailResult.exitCode, 1);
   assert.equal(childForGwFailure.killed, true);
   assert.equal(gwFailHandle.server.listening, false);
+});
+
+// ============================================================================
+// Phase 6F.6D — Category A: Ngrok Transport Selection & Configuration (1–15)
+// ============================================================================
+const FABRICATED_NGROK_TOKEN = "ngrok_fabricated_test_token_do_not_use_000000";
+
+function makeFabricatedParentEnv(overrides: Record<string, string | undefined> = {}): Record<string, string | undefined> {
+  return {
+    PATH: "/usr/bin:/bin",
+    HOME: "/tmp/fabricated-home",
+    TERM: "xterm-256color",
+    NGROK_AUTHTOKEN: FABRICATED_NGROK_TOKEN,
+    DATABASE_URL: "postgresql://fakeuser:fakepass@helium:5432/heliumdb",
+    PGPASSWORD: "fake_pg_password",
+    RESEND_API_KEY: "re_fabricated_key",
+    RESEND_WEBHOOK_SECRET: "whsec_fabricated_secret",
+    CLERK_SECRET_KEY: "sk_test_fabricated_clerk",
+    STRIPE_SECRET_KEY: "sk_test_fabricated_stripe",
+    STRIPE_WEBHOOK_SECRET: "whsec_fabricated_stripe",
+    SERVICETITAN_CLIENT_SECRET: "st_fabricated_secret",
+    SESSION_SECRET: "fabricated_session_secret",
+    CUSTOM_ARBITRARY_SECRET: "fabricated_arbitrary_secret",
+    ...overrides,
+  };
+}
+
+function makeProcStatLine(pid: number, comm: string, startTimeTicks: string): string {
+  // Fields 3..21 (19 placeholder fields) followed by field 22 (starttime)
+  const fields3To21 = "S 1 1 1 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 4 0";
+  return `${pid} (${comm}) ${fields3To21} ${startTimeTicks} 123456 1000 18446744073709551615`;
+}
+
+function makeValidIdentity(overrides: Partial<VerifiedUpstreamIdentity> = {}): VerifiedUpstreamIdentity {
+  return {
+    pid: 4242,
+    startTimeTicks: "987654321",
+    socketInode: "5551234",
+    listenHost: RESEND_UPSTREAM_HOST,
+    listenPort: RESEND_UPSTREAM_PORT,
+    ...overrides,
+  };
+}
+
+function makeMockProcReader(
+  state: {
+    stat?: string | Error;
+    listeningInodes?: string[] | Error;
+    pidInodes?: string[] | Error;
+  } = {},
+): ProcIdentityReader {
+  return {
+    readProcStat: () => {
+      if (state.stat instanceof Error) throw state.stat;
+      return state.stat ?? makeProcStatLine(4242, "node", "987654321");
+    },
+    readListeningSocketInodes: () => {
+      if (state.listeningInodes instanceof Error) throw state.listeningInodes;
+      return state.listeningInodes ?? ["5551234"];
+    },
+    readPidSocketInodes: () => {
+      if (state.pidInodes instanceof Error) throw state.pidInodes;
+      return state.pidInodes ?? ["111", "5551234", "999"];
+    },
+  };
+}
+
+test("6F.6D-01: explicit ngrok transport selection succeeds in mocked configuration", async () => {
+  let spawnedCmd = "";
+  let spawnedArgs: readonly string[] = [];
+  const child = new MockTunnelChild(true);
+  const handle = await startResendWebhookTunnel({
+    argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+    gatewayPort: 0,
+    maxLifetimeMs: 60_000,
+    registerSignalHandlers: false,
+    env: makeFabricatedParentEnv(),
+    loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+    spawnTunnel: (cmd, args) => {
+      spawnedCmd = cmd;
+      spawnedArgs = args;
+      return child;
+    },
+  });
+  assert.equal(handle.transport, "ngrok");
+  assert.equal(spawnedCmd, APPROVED_NGROK_BINARY_PATH);
+  assert.ok(spawnedArgs.includes("http"));
+  await handle.shutdown("test_done");
+  await handle.done;
+});
+
+test("6F.6D-02: unknown transport is rejected fail-closed", () => {
+  assert.throws(() => parseTransportSelection([MANUAL_ACTIVATION_FLAG, "--transport=tailscale"]), /Unknown tunnel transport/);
+  assert.throws(() => parseTransportSelection([MANUAL_ACTIVATION_FLAG, "--transport="]), /Unknown tunnel transport/);
+  assert.throws(() => parseTransportSelection([MANUAL_ACTIVATION_FLAG, "--transport"]), /must be specified as/);
+});
+
+test("6F.6D-03: manual activation argument remains required for ngrok transport", async () => {
+  await assert.rejects(
+    () =>
+      startResendWebhookTunnel({
+        argv: ["--transport=ngrok"],
+        gatewayPort: 0,
+        registerSignalHandlers: false,
+        env: makeFabricatedParentEnv(),
+        loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+        spawnTunnel: () => {
+          throw new Error("Must not spawn");
+        },
+      }),
+    /Manual activation required/,
+  );
+});
+
+test("6F.6D-04: missing NGROK_AUTHTOKEN is rejected before gateway bind or spawn", async () => {
+  await assert.rejects(
+    () =>
+      startResendWebhookTunnel({
+        argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+        gatewayPort: 0,
+        registerSignalHandlers: false,
+        env: makeFabricatedParentEnv({ NGROK_AUTHTOKEN: undefined }),
+        loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+        spawnTunnel: () => {
+          throw new Error("Must not spawn");
+        },
+      }),
+    /NGROK_AUTHTOKEN is missing or blank/,
+  );
+});
+
+test("6F.6D-05: blank whitespace-only NGROK_AUTHTOKEN is rejected", () => {
+  assert.throws(() => buildNgrokChildEnv(makeFabricatedParentEnv({ NGROK_AUTHTOKEN: "   \t\n " })), /NGROK_AUTHTOKEN is missing or blank/);
+});
+
+test("6F.6D-06: approved ngrok hostname is fixed exactly to owner-approved domain", () => {
+  assert.equal(APPROVED_NGROK_HOSTNAME, "dose-grill-nanometer.ngrok-free.dev");
+  assert.equal(APPROVED_NGROK_PUBLIC_URL, "https://dose-grill-nanometer.ngrok-free.dev");
+  const args = buildNgrokArgs(RESEND_GATEWAY_PORT, "/tmp/isolated.yml");
+  const urlIdx = args.indexOf("--url");
+  assert.ok(urlIdx >= 0);
+  assert.equal(args[urlIdx + 1], "https://dose-grill-nanometer.ngrok-free.dev");
+  assert.throws(() => parseTransportSelection([MANUAL_ACTIVATION_FLAG, "--transport=ngrok", "--url=https://evil.ngrok-free.dev"]), /forbidden override/i);
+  assert.throws(() => parseTransportSelection([MANUAL_ACTIVATION_FLAG, "--transport=ngrok", "--domain=evil.example"]), /forbidden override/i);
+});
+
+test("6F.6D-07: approved ngrok gateway destination is fixed to 127.0.0.1:<gatewayPort>", () => {
+  const args = buildNgrokArgs(RESEND_GATEWAY_PORT, "/tmp/isolated.yml");
+  assert.equal(args[0], "http");
+  assert.equal(args[1], "http://127.0.0.1:24999");
+});
+
+test("6F.6D-08: main application port 24997 cannot be selected as ngrok destination", async () => {
+  assert.throws(() => buildNgrokArgs(RESEND_UPSTREAM_PORT), /main application port cannot be selected/i);
+  await assert.rejects(
+    () =>
+      startResendWebhookTunnel({
+        argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+        gatewayPort: RESEND_UPSTREAM_PORT,
+        registerSignalHandlers: false,
+        env: makeFabricatedParentEnv(),
+        loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+        spawnTunnel: () => {
+          throw new Error("Must not spawn");
+        },
+      }),
+    /main application port 24997 cannot be selected/i,
+  );
+});
+
+test("6F.6D-09: arbitrary external upstream destination or port overrides cannot be selected", () => {
+  assert.throws(() => parseTransportSelection([MANUAL_ACTIVATION_FLAG, "--transport=ngrok", "--upstream=http://example.com"]), /forbidden override/i);
+  assert.throws(() => parseTransportSelection([MANUAL_ACTIVATION_FLAG, "--transport=ngrok", "--target=http://10.0.0.1:80"]), /forbidden override/i);
+  assert.throws(() => parseTransportSelection([MANUAL_ACTIVATION_FLAG, "--transport=ngrok", "--port=8080"]), /forbidden override/i);
+  assert.throws(() => parseTransportSelection([MANUAL_ACTIVATION_FLAG, "--transport=ngrok", "--host=0.0.0.0"]), /forbidden override/i);
+});
+
+test("6F.6D-10: fixed ngrok arguments include local inspection disablement (--inspect=false)", () => {
+  const args = buildNgrokArgs(RESEND_GATEWAY_PORT, "/tmp/isolated.yml");
+  assert.ok(args.includes("--inspect=false"));
+  assert.ok(!args.includes("--inspect=true"));
+});
+
+test("6F.6D-11: no authentication token appears anywhere in ngrok command arguments", () => {
+  const args = buildNgrokArgs(RESEND_GATEWAY_PORT, "/tmp/isolated.yml");
+  assert.ok(!args.includes("--authtoken"));
+  assert.ok(!args.join(" ").includes(FABRICATED_NGROK_TOKEN));
+});
+
+test("6F.6D-12: shell interpolation is explicitly disabled (shell: false)", async () => {
+  let capturedOpts: SpawnTunnelOptions | undefined;
+  const child = new MockTunnelChild(true);
+  const handle = await startResendWebhookTunnel({
+    argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+    gatewayPort: 0,
+    maxLifetimeMs: 60_000,
+    registerSignalHandlers: false,
+    env: makeFabricatedParentEnv(),
+    loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+    spawnTunnel: (_cmd, _args, opts) => {
+      capturedOpts = opts;
+      return child;
+    },
+  });
+  assert.equal(capturedOpts?.shell, false);
+  await handle.shutdown("test_done");
+  await handle.done;
+});
+
+test("6F.6D-13: isolated ephemeral agent config prevents inherited ngrok config from altering endpoint or enabling port 4040", async () => {
+  let spawnedArgs: readonly string[] = [];
+  let createdCfgPath = "";
+  const child = new MockTunnelChild(true);
+  const handle = await startResendWebhookTunnel({
+    argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+    gatewayPort: 0,
+    maxLifetimeMs: 60_000,
+    registerSignalHandlers: false,
+    env: makeFabricatedParentEnv(),
+    loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+    spawnTunnel: (_cmd, args) => {
+      spawnedArgs = args;
+      const cfgIdx = args.indexOf("--config");
+      assert.ok(cfgIdx >= 0, "--config must be passed explicitly");
+      createdCfgPath = args[cfgIdx + 1];
+      assert.ok(existsSync(createdCfgPath), "Isolated config file must exist before spawn");
+      const mode = statSync(createdCfgPath).mode & 0o777;
+      assert.equal(mode, 0o600, "Isolated config file must have 0600 permissions");
+      return child;
+    },
+  });
+  assert.ok(spawnedArgs.includes("--config"));
+  await handle.shutdown("test_done");
+  await handle.done;
+  assert.equal(existsSync(createdCfgPath), false, "Isolated config file must be removed during shutdown cleanup");
+});
+
+test("6F.6D-14: no automatic transport fallback occurs when ngrok child fails", async () => {
+  const spawnedCommands: string[] = [];
+  const failingChild = new MockTunnelChild(true);
+  const handle = await startResendWebhookTunnel({
+    argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+    gatewayPort: 0,
+    maxLifetimeMs: 60_000,
+    registerSignalHandlers: false,
+    env: makeFabricatedParentEnv(),
+    loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+    spawnTunnel: (cmd) => {
+      spawnedCommands.push(cmd);
+      return failingChild;
+    },
+  });
+  failingChild.emit("error", new Error("simulated ngrok spawn failure"));
+  const res = await handle.done;
+  assert.equal(res.reason, "child_error");
+  assert.equal(res.exitCode, 1);
+  assert.deepEqual(spawnedCommands, [APPROVED_NGROK_BINARY_PATH], "Must never fall back to cloudflared");
+});
+
+test("6F.6D-15: existing Cloudflare transport remains available under original safeguards", async () => {
+  let spawnedCmd = "";
+  let spawnedArgs: readonly string[] = [];
+  const child = new MockTunnelChild(true);
+  const handle = await startResendWebhookTunnel({
+    argv: [MANUAL_ACTIVATION_FLAG, "--transport=cloudflare"],
+    gatewayPort: 0,
+    maxLifetimeMs: 60_000,
+    registerSignalHandlers: false,
+    loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+    spawnTunnel: (cmd, args) => {
+      spawnedCmd = cmd;
+      spawnedArgs = args;
+      return child;
+    },
+  });
+  assert.equal(handle.transport, "cloudflare");
+  assert.equal(spawnedCmd, "cloudflared");
+  assert.deepEqual(spawnedArgs, buildCloudflaredArgs(handle.port));
+  await handle.shutdown("test_done");
+  await handle.done;
+});
+
+// ============================================================================
+// Phase 6F.6D — Category B: Credential Isolation (16–25)
+// ============================================================================
+test("6F.6D-16: ngrok child environment receives required NGROK_AUTHTOKEN", () => {
+  const childEnv = buildNgrokChildEnv(makeFabricatedParentEnv());
+  assert.equal(childEnv.NGROK_AUTHTOKEN, FABRICATED_NGROK_TOKEN);
+});
+
+test("6F.6D-17: database credentials are absent from ngrok child environment", () => {
+  const childEnv = buildNgrokChildEnv(makeFabricatedParentEnv());
+  assert.equal("DATABASE_URL" in childEnv, false);
+  assert.equal("PGPASSWORD" in childEnv, false);
+});
+
+test("6F.6D-18: Resend credentials are absent from ngrok child environment", () => {
+  const childEnv = buildNgrokChildEnv(makeFabricatedParentEnv());
+  assert.equal("RESEND_API_KEY" in childEnv, false);
+  assert.equal("RESEND_WEBHOOK_SECRET" in childEnv, false);
+});
+
+test("6F.6D-19: Clerk credentials are absent from ngrok child environment", () => {
+  const childEnv = buildNgrokChildEnv(makeFabricatedParentEnv());
+  assert.equal("CLERK_SECRET_KEY" in childEnv, false);
+});
+
+test("6F.6D-20: Stripe credentials are absent from ngrok child environment", () => {
+  const childEnv = buildNgrokChildEnv(makeFabricatedParentEnv());
+  assert.equal("STRIPE_SECRET_KEY" in childEnv, false);
+  assert.equal("STRIPE_WEBHOOK_SECRET" in childEnv, false);
+});
+
+test("6F.6D-21: ServiceTitan credentials are absent from ngrok child environment", () => {
+  const childEnv = buildNgrokChildEnv(makeFabricatedParentEnv());
+  assert.equal("SERVICETITAN_CLIENT_SECRET" in childEnv, false);
+});
+
+test("6F.6D-22: session signing secrets are absent from ngrok child environment", () => {
+  const childEnv = buildNgrokChildEnv(makeFabricatedParentEnv());
+  assert.equal("SESSION_SECRET" in childEnv, false);
+});
+
+test("6F.6D-23: arbitrary parent environment secrets are not inherited by ngrok child", () => {
+  const childEnv = buildNgrokChildEnv(makeFabricatedParentEnv());
+  assert.equal("CUSTOM_ARBITRARY_SECRET" in childEnv, false);
+  assert.deepEqual(Object.keys(childEnv).sort(), ["HOME", "NGROK_AUTHTOKEN", "PATH", "TERM"]);
+});
+
+test("6F.6D-24: authentication token is absent from error output and startup rejection messages", async () => {
+  let errMsg = "";
+  try {
+    await startResendWebhookTunnel({
+      argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+      gatewayPort: 0,
+      registerSignalHandlers: false,
+      env: makeFabricatedParentEnv(),
+      loadSafetySnapshot: async () => makeValidSafetySnapshot({ deliveryMode: "test_allowlist" }),
+      spawnTunnel: () => new MockTunnelChild(true),
+    });
+  } catch (err: any) {
+    errMsg = String(err?.message ?? err);
+  }
+  assert.ok(errMsg.length > 0);
+  assert.equal(errMsg.includes(FABRICATED_NGROK_TOKEN), false);
+});
+
+test("6F.6D-25: temporary isolated ngrok agent configuration contains no authentication token and disables web_addr", () => {
+  const cfg = createIsolatedNgrokConfig();
+  try {
+    assert.equal(cfg.content.includes("authtoken"), false);
+    assert.equal(cfg.content.includes(FABRICATED_NGROK_TOKEN), false);
+    assert.equal(cfg.content.includes("web_addr: false"), true);
+  } finally {
+    cfg.cleanup();
+  }
+  assert.equal(existsSync(cfg.configPath), false);
+});
+
+// ============================================================================
+// Phase 6F.6D — Category C: Continuous Upstream Identity Protection (26–42)
+// ============================================================================
+test("6F.6D-26: verified upstream identity permits forwarding", async () => {
+  const identity = makeValidIdentity();
+  const reader = makeMockProcReader();
+  assert.equal(verifyUpstreamIdentityContinuity(identity, reader).ok, true);
+
+  await withGateway(
+    { gatewayOptions: { verifyUpstreamIdentity: () => verifyUpstreamIdentityContinuity(identity, reader).ok } },
+    async ({ gatewayPort, calls }) => {
+      const resp = await fetch(`http://127.0.0.1:${gatewayPort}${RESEND_WEBHOOK_PATH}`, {
+        method: "POST",
+        headers: VALID_SVIX_HEADERS,
+        body: "{}",
+      });
+      assert.equal(resp.status, 200);
+      assert.equal(calls.length, 1);
+    },
+  );
+});
+
+test("6F.6D-27: upstream process termination prevents forwarding", () => {
+  const res = verifyUpstreamIdentityContinuity(
+    makeValidIdentity(),
+    makeMockProcReader({ stat: new Error("ENOENT: process exited") }),
+  );
+  assert.equal(res.ok, false);
+});
+
+test("6F.6D-28: replacement process on the same port prevents forwarding", () => {
+  const res = verifyUpstreamIdentityContinuity(
+    makeValidIdentity(),
+    makeMockProcReader({ listeningInodes: ["9998887"], pidInodes: ["111"] }),
+  );
+  assert.equal(res.ok, false);
+});
+
+test("6F.6D-29: PID reuse with different start time prevents forwarding", () => {
+  const res = verifyUpstreamIdentityContinuity(
+    makeValidIdentity({ startTimeTicks: "987654321" }),
+    makeMockProcReader({ stat: makeProcStatLine(4242, "node", "999999999") }),
+  );
+  assert.equal(res.ok, false);
+});
+
+test("6F.6D-30: changed listening socket inode prevents forwarding", () => {
+  const res = verifyUpstreamIdentityContinuity(
+    makeValidIdentity({ socketInode: "5551234" }),
+    makeMockProcReader({ listeningInodes: ["7777777"] }),
+  );
+  assert.equal(res.ok, false);
+});
+
+test("6F.6D-31: listening socket owned by a different process prevents forwarding", () => {
+  const res = verifyUpstreamIdentityContinuity(
+    makeValidIdentity({ socketInode: "5551234" }),
+    makeMockProcReader({ listeningInodes: ["5551234"], pidInodes: ["111", "222"] }),
+  );
+  assert.equal(res.ok, false);
+});
+
+test("6F.6D-32: missing /proc metadata fails closed", () => {
+  const res = verifyUpstreamIdentityContinuity(
+    makeValidIdentity(),
+    makeMockProcReader({ stat: "" }),
+  );
+  assert.equal(res.ok, false);
+});
+
+test("6F.6D-33: unreadable /proc metadata fails closed", () => {
+  const res = verifyUpstreamIdentityContinuity(
+    makeValidIdentity(),
+    makeMockProcReader({ pidInodes: new Error("EACCES: permission denied") }),
+  );
+  assert.equal(res.ok, false);
+});
+
+test("6F.6D-34: ambiguous process identity (multiple listening socket inodes) fails closed", () => {
+  const res = verifyUpstreamIdentityContinuity(
+    makeValidIdentity({ socketInode: "5551234" }),
+    makeMockProcReader({ listeningInodes: ["5551234", "6661234"] }),
+  );
+  assert.equal(res.ok, false);
+  assert.equal(verifyUpstreamIdentityContinuity(null, makeMockProcReader()).ok, false);
+});
+
+test("6F.6D-35: periodic monitor detects identity loss during idle operation and shuts down tunnel", async () => {
+  let alive = true;
+  const child = new MockTunnelChild(true);
+  const handle = await startResendWebhookTunnel({
+    argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+    gatewayPort: 0,
+    maxLifetimeMs: 60_000,
+    upstreamIdentityPollMs: 25,
+    registerSignalHandlers: false,
+    env: makeFabricatedParentEnv(),
+    upstreamIdentity: makeValidIdentity(),
+    procIdentityReader: {
+      readProcStat: () => {
+        if (!alive) throw new Error("ENOENT");
+        return makeProcStatLine(4242, "node", "987654321");
+      },
+      readListeningSocketInodes: () => ["5551234"],
+      readPidSocketInodes: () => ["5551234"],
+    },
+    loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+    spawnTunnel: () => child,
+  });
+
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(handle.server.isFailClosed(), false);
+  alive = false;
+
+  const result = await handle.done;
+  assert.equal(result.reason, "upstream_identity_lost");
+  assert.equal(result.exitCode, 1);
+  assert.equal(child.killed, true);
+  assert.equal(handle.server.listening, false);
+});
+
+test("6F.6D-36: per-forwarding gate detects identity loss between monitor ticks", async () => {
+  let verified = true;
+  let lostCount = 0;
+  await withGateway(
+    {
+      gatewayOptions: {
+        verifyUpstreamIdentity: () => verified,
+        onUpstreamIdentityLost: () => {
+          lostCount += 1;
+        },
+      },
+    },
+    async ({ gatewayPort, calls }) => {
+      const okResp = await fetch(`http://127.0.0.1:${gatewayPort}${RESEND_WEBHOOK_PATH}`, {
+        method: "POST",
+        headers: VALID_SVIX_HEADERS,
+        body: "{}",
+      });
+      assert.equal(okResp.status, 200);
+      assert.equal(calls.length, 1);
+
+      verified = false;
+      const failResp = await fetch(`http://127.0.0.1:${gatewayPort}${RESEND_WEBHOOK_PATH}`, {
+        method: "POST",
+        headers: VALID_SVIX_HEADERS,
+        body: "{}",
+      });
+      assert.equal(failResp.status, 503);
+      assert.equal(lostCount, 1);
+      assert.equal(calls.length, 1);
+    },
+  );
+});
+
+test("6F.6D-37: failed identity gate produces zero new upstream connection attempts", async () => {
+  let tcpConnections = 0;
+  const countingUpstream = createServer((_req, res) => {
+    res.writeHead(200);
+    res.end("{}");
+  });
+  countingUpstream.on("connection", () => {
+    tcpConnections += 1;
+  });
+  const upPort = await listenLoopback(countingUpstream);
+  const gw = createResendWebhookGateway({
+    targetPort: upPort,
+    verifyUpstreamIdentity: () => false,
+  });
+  const gwPort = await listenLoopback(gw);
+  try {
+    const resp = await fetch(`http://127.0.0.1:${gwPort}${RESEND_WEBHOOK_PATH}`, {
+      method: "POST",
+      headers: VALID_SVIX_HEADERS,
+      body: "{}",
+    });
+    assert.equal(resp.status, 503);
+    assert.equal(tcpConnections, 0, "Zero TCP connections may be opened to upstream when gate fails");
+  } finally {
+    await closeServer(gw);
+    await closeServer(countingUpstream);
+  }
+});
+
+test("6F.6D-38: identity loss on forwarding initiates both gateway and ngrok agent shutdown", async () => {
+  const upstream = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  const upPort = await listenLoopback(upstream);
+  const child = new MockTunnelChild(true);
+  let valid = true;
+  try {
+    const handle = await startResendWebhookTunnel({
+      argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+      gatewayPort: 0,
+      targetPort: upPort,
+      maxLifetimeMs: 60_000,
+      upstreamIdentityPollMs: 60_000, // ensure per-forward gate triggers, not poll
+      registerSignalHandlers: false,
+      env: makeFabricatedParentEnv(),
+      upstreamIdentity: makeValidIdentity({ listenPort: upPort }),
+      procIdentityReader: {
+        readProcStat: () => (valid ? makeProcStatLine(4242, "node", "987654321") : makeProcStatLine(4242, "node", "111")),
+        readListeningSocketInodes: () => ["5551234"],
+        readPidSocketInodes: () => ["5551234"],
+      },
+      loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+      spawnTunnel: () => child,
+    });
+    valid = false;
+    const resp = await fetch(`http://127.0.0.1:${handle.port}${RESEND_WEBHOOK_PATH}`, {
+      method: "POST",
+      headers: VALID_SVIX_HEADERS,
+      body: "{}",
+    });
+    assert.equal(resp.status, 503);
+    const doneRes = await handle.done;
+    assert.equal(doneRes.reason, "upstream_identity_lost");
+    assert.equal(child.killed, true);
+    assert.equal(handle.server.listening, false);
+  } finally {
+    await closeServer(upstream);
+  }
+});
+
+test("6F.6D-39: subsequent requests cannot bypass fail-closed state even if predicate flips back true", async () => {
+  let verified = false;
+  await withGateway(
+    { gatewayOptions: { verifyUpstreamIdentity: () => verified } },
+    async ({ gatewayPort, calls }) => {
+      const first = await fetch(`http://127.0.0.1:${gatewayPort}${RESEND_WEBHOOK_PATH}`, {
+        method: "POST",
+        headers: VALID_SVIX_HEADERS,
+        body: "{}",
+      });
+      assert.equal(first.status, 503);
+      verified = true;
+      const second = await fetch(`http://127.0.0.1:${gatewayPort}${RESEND_WEBHOOK_PATH}`, {
+        method: "POST",
+        headers: VALID_SVIX_HEADERS,
+        body: "{}",
+      });
+      assert.equal(second.status, 503, "Fail-closed state must remain latched");
+      assert.equal(calls.length, 0);
+    },
+  );
+});
+
+test("6F.6D-40: outstanding in-flight upstream requests are aborted when fail-closed trips", async () => {
+  let upstreamAborted = false;
+  const slowUpstream = createServer((req, _res) => {
+    req.on("close", () => {
+      upstreamAborted = true;
+    });
+  });
+  const upPort = await listenLoopback(slowUpstream);
+  const gw = createResendWebhookGateway({ targetPort: upPort, upstreamTimeoutMs: 5_000 });
+  const gwPort = await listenLoopback(gw);
+  try {
+    const reqPromise = fetch(`http://127.0.0.1:${gwPort}${RESEND_WEBHOOK_PATH}`, {
+      method: "POST",
+      headers: VALID_SVIX_HEADERS,
+      body: "{}",
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    gw.tripFailClosed("upstream_identity_lost");
+    const resp = await reqPromise;
+    assert.equal(resp.status, 503);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(upstreamAborted, true);
+  } finally {
+    await closeServer(gw);
+    await closeServer(slowUpstream);
+  }
+});
+
+test("6F.6D-41: periodic identity monitor stops after shutdown (no further polls)", async () => {
+  let pollCount = 0;
+  const child = new MockTunnelChild(true);
+  const handle = await startResendWebhookTunnel({
+    argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+    gatewayPort: 0,
+    maxLifetimeMs: 60_000,
+    upstreamIdentityPollMs: 20,
+    registerSignalHandlers: false,
+    env: makeFabricatedParentEnv(),
+    upstreamIdentity: makeValidIdentity(),
+    procIdentityReader: {
+      readProcStat: () => {
+        pollCount += 1;
+        return makeProcStatLine(4242, "node", "987654321");
+      },
+      readListeningSocketInodes: () => ["5551234"],
+      readPidSocketInodes: () => ["5551234"],
+    },
+    loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+    spawnTunnel: () => child,
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(pollCount >= 1);
+  await handle.shutdown("test_done");
+  await handle.done;
+  const countAtShutdown = pollCount;
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(pollCount, countAtShutdown, "Monitor timer must stop completely after shutdown");
+});
+
+test("6F.6D-42: /proc/<pid>/stat start-time parser handles process names with spaces and nested parentheses", () => {
+  assert.equal(parseProcStatStartTime(makeProcStatLine(123, "node (main worker) v24", "44556677")), "44556677");
+  assert.equal(parseProcStatStartTime(makeProcStatLine(123, "a)b(c) d", "889900")), "889900");
+  assert.equal(parseProcStatStartTime("malformed stat without parens"), null);
+  assert.equal(parseProcStatStartTime("123 (node) S 1 2"), null);
+});
+
+// ============================================================================
+// Phase 6F.6D — Category D: Ngrok Lifecycle Supervision (43–53)
+// ============================================================================
+test("6F.6D-43: ngrok agent child failure shuts down gateway", async () => {
+  const child = new MockTunnelChild(true);
+  const handle = await startResendWebhookTunnel({
+    argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+    gatewayPort: 0,
+    maxLifetimeMs: 60_000,
+    registerSignalHandlers: false,
+    env: makeFabricatedParentEnv(),
+    loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+    spawnTunnel: () => child,
+  });
+  child.exitCode = 1;
+  child.emit("exit", 1, null);
+  const res = await handle.done;
+  assert.equal(res.reason, "child_exit");
+  assert.equal(res.exitCode, 1);
+  assert.equal(handle.server.listening, false);
+});
+
+test("6F.6D-44: gateway failure terminates ngrok agent", async () => {
+  const child = new MockTunnelChild(true);
+  const handle = await startResendWebhookTunnel({
+    argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+    gatewayPort: 0,
+    maxLifetimeMs: 60_000,
+    registerSignalHandlers: false,
+    env: makeFabricatedParentEnv(),
+    loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+    spawnTunnel: () => child,
+  });
+  handle.server.emit("error", new Error("simulated gateway error"));
+  const res = await handle.done;
+  assert.equal(res.reason, "gateway_error");
+  assert.equal(child.killed, true);
+  assert.equal(handle.server.listening, false);
+});
+
+test("6F.6D-45: lifetime expiration terminates ngrok agent and gateway", async () => {
+  const child = new MockTunnelChild(true);
+  const handle = await startResendWebhookTunnel({
+    argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+    gatewayPort: 0,
+    maxLifetimeMs: 60,
+    registerSignalHandlers: false,
+    env: makeFabricatedParentEnv(),
+    loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+    spawnTunnel: () => child,
+  });
+  const res = await handle.done;
+  assert.equal(res.reason, "max_lifetime_expired");
+  assert.equal(child.killed, true);
+  assert.equal(handle.server.listening, false);
+});
+
+test("6F.6D-46: SIGINT triggers complete ngrok and gateway cleanup", async () => {
+  const child = new MockTunnelChild(true);
+  const handle = await startResendWebhookTunnel({
+    argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+    gatewayPort: 0,
+    maxLifetimeMs: 60_000,
+    registerSignalHandlers: true,
+    env: makeFabricatedParentEnv(),
+    loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+    spawnTunnel: () => child,
+  });
+  process.emit("SIGINT", "SIGINT");
+  const res = await handle.done;
+  assert.equal(res.reason, "sigint");
+  assert.equal(child.killed, true);
+  assert.equal(handle.server.listening, false);
+});
+
+test("6F.6D-47: SIGTERM triggers complete ngrok and gateway cleanup", async () => {
+  const child = new MockTunnelChild(true);
+  const handle = await startResendWebhookTunnel({
+    argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+    gatewayPort: 0,
+    maxLifetimeMs: 60_000,
+    registerSignalHandlers: true,
+    env: makeFabricatedParentEnv(),
+    loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+    spawnTunnel: () => child,
+  });
+  process.emit("SIGTERM", "SIGTERM");
+  const res = await handle.done;
+  assert.equal(res.reason, "sigterm");
+  assert.equal(child.killed, true);
+  assert.equal(handle.server.listening, false);
+});
+
+test("6F.6D-48: unresponsive ngrok child receives bounded SIGTERM -> SIGKILL escalation", async () => {
+  const stubbornChild = new MockTunnelChild(false);
+  const handle = await startResendWebhookTunnel({
+    argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+    gatewayPort: 0,
+    maxLifetimeMs: 60_000,
+    childGraceMs: 35,
+    registerSignalHandlers: false,
+    env: makeFabricatedParentEnv(),
+    loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+    spawnTunnel: () => stubbornChild,
+  });
+  await handle.shutdown("manual_stop");
+  await handle.done;
+  assert.deepEqual(stubbornChild.signals, ["SIGTERM", "SIGKILL"]);
+});
+
+test("6F.6D-49: gateway port is released after ngrok shutdown", async () => {
+  const child = new MockTunnelChild(true);
+  const handle = await startResendWebhookTunnel({
+    argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+    gatewayPort: 0,
+    maxLifetimeMs: 60_000,
+    registerSignalHandlers: false,
+    env: makeFabricatedParentEnv(),
+    loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+    spawnTunnel: () => child,
+  });
+  const port = handle.port;
+  await handle.shutdown("release_check");
+  await handle.done;
+  const rebind = createServer();
+  await new Promise<void>((resolve, reject) => {
+    rebind.once("error", reject);
+    rebind.listen(port, "127.0.0.1", () => resolve());
+  });
+  await closeServer(rebind);
+});
+
+test("6F.6D-50: local-only lifecycle check with --transport=ngrok never spawns ngrok or cloudflared", async () => {
+  let spawnCalls = 0;
+  const handle = await startResendWebhookTunnel({
+    argv: [LOCAL_LIFECYCLE_CHECK_FLAG, "--transport=ngrok"],
+    gatewayPort: 0,
+    maxLifetimeMs: 60_000,
+    registerSignalHandlers: false,
+    env: makeFabricatedParentEnv(),
+    loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+    spawnTunnel: () => {
+      spawnCalls += 1;
+      return new MockTunnelChild(true);
+    },
+  });
+  assert.equal(handle.transport, "ngrok");
+  assert.equal(handle.child, null);
+  assert.equal(spawnCalls, 0);
+  await handle.shutdown("local_lifecycle_check_passed");
+  await handle.done;
+});
+
+test("6F.6D-51: failed safety verification prevents ngrok agent startup", async () => {
+  let spawnCalls = 0;
+  await assert.rejects(
+    () =>
+      startResendWebhookTunnel({
+        argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+        gatewayPort: 0,
+        registerSignalHandlers: false,
+        env: makeFabricatedParentEnv(),
+        loadSafetySnapshot: async () => makeValidSafetySnapshot({ launchFlagsAllFalse: false }),
+        spawnTunnel: () => {
+          spawnCalls += 1;
+          return new MockTunnelChild(true);
+        },
+      }),
+    /Development isolation guard rejected startup/,
+  );
+  assert.equal(spawnCalls, 0);
+});
+
+test("6F.6D-52: failed gateway binding (EADDRINUSE) prevents ngrok agent startup", async () => {
+  const blocker = createServer();
+  const busyPort = await listenLoopback(blocker);
+  let spawnCalls = 0;
+  try {
+    await assert.rejects(
+      () =>
+        startResendWebhookTunnel({
+          argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+          gatewayPort: busyPort,
+          registerSignalHandlers: false,
+          env: makeFabricatedParentEnv(),
+          loadSafetySnapshot: async () => makeValidSafetySnapshot(),
+          spawnTunnel: () => {
+            spawnCalls += 1;
+            return new MockTunnelChild(true);
+          },
+        }),
+      (err: any) => err?.code === "EADDRINUSE",
+    );
+    assert.equal(spawnCalls, 0);
+  } finally {
+    await closeServer(blocker);
+  }
+});
+
+test("6F.6D-53: failed upstream identity verification prevents ngrok agent startup", async () => {
+  let spawnCalls = 0;
+  await assert.rejects(
+    () =>
+      startResendWebhookTunnel({
+        argv: [MANUAL_ACTIVATION_FLAG, "--transport=ngrok"],
+        gatewayPort: 0,
+        registerSignalHandlers: false,
+        env: makeFabricatedParentEnv(),
+        loadSafetySnapshot: async () => makeValidSafetySnapshot({ upstreamDevelopmentDatabaseVerified: false }),
+        spawnTunnel: () => {
+          spawnCalls += 1;
+          return new MockTunnelChild(true);
+        },
+      }),
+    /Development isolation guard rejected startup/,
+  );
+  assert.equal(spawnCalls, 0);
 });
