@@ -1,7 +1,14 @@
 import { useClerk } from "@clerk/react";
-import { ShieldCheck } from "lucide-react";
+import { ArrowRight, ShieldCheck } from "lucide-react";
 import horizontalLogo from "@assets/Logo_-_Horizontal_1772750848213.png";
 import { clearAuthSessionMarker, useAuth } from "@/contexts/AuthContext";
+import {
+  FOUNDING_DISCOUNT_PERCENT,
+  FOUNDING_DURATION_MONTHS,
+  FOUNDING_MAX_QUALIFYING_ORGS,
+} from "@shared/billing";
+
+const basePath = import.meta.env.BASE_URL.replace(/\/$/, "");
 
 const ERROR_MESSAGES: Record<string, string> = {
   auth_failed: "Google sign-in couldn't be completed. Please try again.",
@@ -37,33 +44,63 @@ export default function Login({
       </div>
 
       <div className="relative grid w-full max-w-5xl overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-xl shadow-slate-900/5 lg:min-h-[560px] lg:grid-cols-[1.08fr_0.92fr]">
-        <section className="flex flex-col justify-between bg-gradient-to-br from-slate-950 via-slate-900 to-blue-950 p-8 text-white sm:p-12 lg:p-14">
+        <section className="flex flex-col justify-between gap-7 bg-gradient-to-br from-slate-950 via-slate-900 to-blue-950 p-7 text-white sm:p-10 lg:p-12">
           <div>
-            <img src={horizontalLogo} alt="Pricebook Calc" className="h-12 w-auto max-w-full rounded-sm bg-white p-1 object-contain object-left" />
+            <img src={horizontalLogo} alt="Pricebook Calc" className="h-11 w-auto max-w-full rounded-sm bg-white p-1 object-contain object-left sm:h-12" />
           </div>
 
-          <div className="my-12 max-w-md">
-            <div className="mb-5 inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-blue-100">
-              <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-              Secure sign-in
+          <div className="space-y-6">
+            <div className="max-w-md">
+              <div className="mb-4 inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-blue-100">
+                <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                Secure sign-in
+              </div>
+              <h1 className="text-3xl font-semibold leading-tight tracking-tight sm:text-4xl">
+                Smarter pricing. Stronger margins.
+              </h1>
+              <p className="mt-3 text-sm leading-6 text-slate-300 sm:text-base">
+                Build consistent estimates and manage your ServiceTitan pricebook with confidence.
+              </p>
             </div>
-            <h1 className="text-3xl font-semibold leading-tight tracking-tight sm:text-4xl">
-              Welcome to Pricebook Calc
-            </h1>
-            <p className="mt-4 max-w-sm text-sm leading-6 text-slate-300 sm:text-base">
-              Build consistent estimates and manage your service pricing with confidence.
-            </p>
+
+            <div
+              className="rounded-2xl border border-blue-200/20 bg-slate-800/60 p-5 shadow-lg shadow-slate-950/20 sm:p-6"
+              data-testid="card-founding-customer-promo"
+            >
+              <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-sky-300">
+                FOUNDING CUSTOMER PROGRAM
+              </p>
+              <p className="mt-2.5 text-lg font-semibold leading-snug text-white sm:text-xl">
+                Be among the first {FOUNDING_MAX_QUALIFYING_ORGS}.
+              </p>
+              <p className="mt-1 text-xl font-bold leading-snug text-sky-200 sm:text-2xl">
+                Save {FOUNDING_DISCOUNT_PERCENT}% for your first {FOUNDING_DURATION_MONTHS} months.
+              </p>
+              <p className="mt-2.5 text-sm leading-6 text-slate-200">
+                Request early access and join our founding customer waitlist. No payment required today.
+              </p>
+
+              <a
+                href={`${basePath}/pricing`}
+                className="mt-5 flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-white px-5 py-3 text-sm font-semibold text-slate-950 shadow-sm transition hover:bg-blue-50 active:bg-blue-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
+                data-testid="link-login-pricing"
+              >
+                <span>Explore Plans &amp; Request a Seat</span>
+                <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />
+              </a>
+
+              <p className="mt-2.5 text-center text-xs text-slate-300">
+                Limited founding customer availability
+              </p>
+            </div>
           </div>
 
-          <div className="flex items-center justify-between text-xs text-slate-400">
+          <div className="text-xs text-slate-400">
             <span>Pricing tools for service businesses</span>
-            <a href="/pricing" className="font-medium text-blue-200 hover:text-white underline underline-offset-2" data-testid="link-login-pricing">
-              View pricing plans
-            </a>
           </div>
         </section>
 
-        <section className="flex items-center justify-center p-6 sm:p-10 lg:p-14">
+        <section className="flex items-center justify-center p-6 sm:p-10 lg:p-12">
           <div className="w-full max-w-sm">
             <div className="mb-8">
               <p className="text-sm font-semibold uppercase tracking-[0.16em] text-blue-700">Existing customers</p>
@@ -102,7 +139,7 @@ export default function Login({
             )}
 
             <a
-              href="/sign-in"
+              href={`${basePath}/sign-in`}
               className="flex min-h-12 w-full items-center justify-center rounded-xl border border-blue-700 bg-blue-700 px-5 py-3 text-sm font-semibold text-white shadow-sm transition hover:border-blue-800 hover:bg-blue-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
               data-testid="button-signin"
             >
@@ -116,9 +153,17 @@ export default function Login({
             <div
               role="status"
               data-testid="status-registration-closed"
-              className="mt-8 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm leading-5 text-slate-600"
+              className="mt-8 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm leading-6 text-slate-600"
             >
-              New workspace registration is closed. Existing users can still sign in.
+              New workspace registration is currently closed. Prospective customers are invited to{" "}
+              <a
+                href={`${basePath}/pricing`}
+                className="font-semibold text-blue-700 underline underline-offset-2 hover:text-blue-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 rounded-sm"
+                data-testid="link-registration-waitlist"
+              >
+                join our Founding Customer waitlist
+              </a>
+              .
             </div>
           </div>
         </section>
