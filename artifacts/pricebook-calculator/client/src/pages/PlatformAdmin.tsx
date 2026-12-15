@@ -5,7 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft, Building2, Users, PlugZap, ListChecks, ScrollText, SlidersHorizontal, LayoutGrid,
   Search, AlertTriangle, RefreshCw, ChevronLeft, ChevronRight, LifeBuoy, X, ShieldCheck, Eye, Handshake, Tag, Mail,
-  PanelLeftClose, PanelLeftOpen, Menu, LogOut, CreditCard, ChevronDown,
+  PanelLeftClose, PanelLeftOpen, Menu, LogOut, CreditCard, ChevronDown, Info, ArrowRight, Sparkles,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -27,7 +27,14 @@ import BillingAdminPanel from "@/components/billing/BillingAdminPanel";
 import SalesPartnershipsPanel from "@/components/platform/SalesPartnershipsPanel";
 import PromotionalCampaignsPanel from "@/components/platform/PromotionalCampaignsPanel";
 import NotificationsAdminPanel from "@/components/platform/NotificationsAdminPanel";
-import { customerBillingRequest } from "@/lib/billing";
+import {
+  customerBillingRequest,
+  getBillingSummary,
+  FOUNDING_DISCOUNT_PERCENT,
+  FOUNDING_DURATION_MONTHS,
+  FOUNDING_MAX_QUALIFYING_ORGS,
+  type BillingSummary,
+} from "@/lib/billing";
 
 /* ---------- types ---------- */
 type Overview = Record<string, number | unknown> & { definitions?: Record<string, string> };
@@ -321,105 +328,474 @@ function ConfirmDialog({ spec, onClose }: { spec: ConfirmSpec | null; onClose: (
 }
 
 /* ---------- overview ---------- */
-const OVERVIEW_GROUPS: {
-  id: string;
+interface PromotionsOverviewResponse {
+  environmentLabel: string;
+  analytics: {
+    totalWaitlistInquiries: number;
+    qualifiedOrganizations: number;
+    invitedOrganizations: number;
+    pendingReservations: number;
+    redeemedMemberships: number;
+    maxQualifyingOrgs: number;
+    remainingCapacity: number;
+  };
+}
+
+const ATTENTION_METRICS: readonly {
+  key: "workspaces_pending_setup" | "failed_connections" | "pending_configurations";
+  label: string;
+  severity: "pending" | "error";
+  fallbackHint: string;
+}[] = [
+  {
+    key: "workspaces_pending_setup",
+    label: "Workspaces pending setup",
+    severity: "pending",
+    fallbackHint: "Workspaces with incomplete onboarding steps.",
+  },
+  {
+    key: "failed_connections",
+    label: "Failed ServiceTitan connections",
+    severity: "error",
+    fallbackHint: "Tenants whose latest ServiceTitan check failed.",
+  },
+  {
+    key: "pending_configurations",
+    label: "Pending configurations",
+    severity: "pending",
+    fallbackHint: "Draft or incomplete tenant configurations awaiting setup.",
+  },
+];
+
+const OPERATION_GROUPS: readonly {
+  id: "workspaces" | "people" | "connections";
   title: string;
-  subtitle: string;
-  attention?: boolean;
-  metrics: { key: string; label: string }[];
+  note: string;
+  icon: typeof Building2;
+  metrics: readonly { key: string; label: string; fallbackHint: string }[];
 }[] = [
   {
     id: "workspaces",
     title: "Workspaces",
-    subtitle: "Provisioned workspaces across the platform (active workspace status is independent of paid subscription billing).",
+    note: "Active workspace status is independent of paid subscription billing.",
+    icon: Building2,
     metrics: [
-      { key: "total_workspaces", label: "Total workspaces" },
-      { key: "active_workspaces", label: "Active workspaces" },
+      { key: "total_workspaces", label: "Total workspaces", fallbackHint: "All provisioned workspaces on the platform." },
+      { key: "active_workspaces", label: "Active workspaces", fallbackHint: "Workspaces not suspended (not necessarily paying)." },
     ],
   },
   {
     id: "people",
     title: "People",
-    subtitle: "Registered accounts and active platform users.",
+    note: "Active users reflects account status, not currently online sessions.",
+    icon: Users,
     metrics: [
-      { key: "total_users", label: "Total users" },
-      { key: "active_users", label: "Active users" },
+      { key: "total_users", label: "Total users", fallbackHint: "All registered user accounts." },
+      { key: "active_users", label: "Active users", fallbackHint: "Accounts with active status (not online count)." },
     ],
   },
   {
     id: "connections",
     title: "ServiceTitan Connections",
-    subtitle: "Registered ServiceTitan tenants and verified healthy connections.",
+    note: "Registered ServiceTitan tenants and verified healthy connections.",
+    icon: PlugZap,
     metrics: [
-      { key: "registered_tenants", label: "Registered tenants" },
-      { key: "connected_tenants", label: "Connected tenants" },
-    ],
-  },
-  {
-    id: "attention",
-    title: "Items Requiring Attention",
-    subtitle: "Incomplete workspace setup, failed ServiceTitan checks, or pending configurations.",
-    attention: true,
-    metrics: [
-      { key: "workspaces_pending_setup", label: "Workspaces pending setup" },
-      { key: "failed_connections", label: "Failed connections" },
-      { key: "pending_configurations", label: "Pending configurations" },
+      { key: "registered_tenants", label: "Registered tenants", fallbackHint: "Total configured ServiceTitan tenant records." },
+      { key: "connected_tenants", label: "Connected tenants", fallbackHint: "Tenants with a verified healthy connection." },
     ],
   },
 ];
 
-function OverviewSection() {
-  const q = useQuery<Overview>({ queryKey: ["platform-admin", "/overview"], queryFn: () => paGet("/overview"), refetchOnWindowFocus: false });
-  if (q.error) return <ErrorPanel error={q.error} onRetry={() => q.refetch()} />;
-  const defs = q.data?.definitions ?? {};
+function MetricInfoTip({ text }: { text: string }) {
   return (
-    <div className="space-y-6">
-      <SectionTitle title="Overview" sub="Live counts from the platform database." />
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
-        {OVERVIEW_GROUPS.map((group) => (
-          <section
-            key={group.id}
-            className={clsx(
-              "rounded-2xl border bg-card p-5 shadow-sm flex flex-col gap-4",
-              group.attention ? "border-amber-200/80 xl:col-span-2" : "border-border",
-            )}
-            data-testid={`overview-group-${group.id}`}
-          >
-            <div>
-              <h3 className="text-sm font-semibold tracking-tight text-foreground">{group.title}</h3>
-              <p className="text-xs text-muted-foreground mt-0.5">{group.subtitle}</p>
-            </div>
-            <div className={clsx("grid gap-3", group.attention ? "grid-cols-1 sm:grid-cols-3" : "grid-cols-1 sm:grid-cols-2")}>
-              {group.metrics.map((m) => {
-                const v = q.data?.[m.key];
-                const warn = Boolean(group.attention && typeof v === "number" && v > 0);
-                return (
-                  <div
-                    key={m.key}
-                    className={clsx(
-                      "rounded-xl border p-4 h-full flex flex-col justify-between",
-                      warn ? "border-amber-300 bg-amber-50/50" : "border-border bg-muted/20",
-                    )}
-                    data-testid={`metric-${m.key}`}
-                  >
-                    <div>
-                      <p className="text-xs font-medium text-muted-foreground">{m.label}</p>
-                      {q.isLoading ? (
-                        <Skeleton className="h-9 w-16 mt-2" />
-                      ) : (
-                        <p className={clsx("text-3xl font-display font-bold mt-1.5 tabular-nums", warn ? "text-amber-800" : "text-foreground")}>
-                          {typeof v === "number" ? v.toLocaleString() : "—"}
-                        </p>
-                      )}
-                    </div>
-                    {defs[m.key] && <p className="text-xs text-muted-foreground mt-2 leading-snug">{defs[m.key]}</p>}
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-        ))}
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          className="inline-flex h-4 w-4 items-center justify-center rounded-full text-muted-foreground/75 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-600 shrink-0"
+          aria-label={text}
+        >
+          <Info size={12} aria-hidden="true" />
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="top" className="max-w-xs text-xs leading-snug">
+        {text}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
+function LaunchFlagBadge({
+  enabled,
+  enabledLabel = "Enabled",
+  disabledLabel = "Disabled",
+}: {
+  enabled: boolean;
+  enabledLabel?: string;
+  disabledLabel?: string;
+}) {
+  return (
+    <span
+      className={clsx(
+        "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap",
+        enabled
+          ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+          : "border-slate-200 bg-slate-100 text-slate-700",
+      )}
+    >
+      <span className={clsx("h-1.5 w-1.5 rounded-full", enabled ? "bg-emerald-500" : "bg-slate-400")} />
+      {enabled ? enabledLabel : disabledLabel}
+    </span>
+  );
+}
+
+function OverviewSection({ onNavigate }: { onNavigate: (section: SectionId) => void }) {
+  const q = useQuery<Overview>({
+    queryKey: ["platform-admin", "/overview"],
+    queryFn: () => paGet("/overview"),
+    refetchOnWindowFocus: false,
+  });
+  const billingQ = useQuery<BillingSummary>({
+    queryKey: ["platform-admin", "billing"],
+    queryFn: getBillingSummary,
+    refetchOnWindowFocus: false,
+  });
+  const promotionsQ = useQuery<PromotionsOverviewResponse>({
+    queryKey: ["platform-admin", "promotions"],
+    queryFn: () => paGet("/promotions"),
+    refetchOnWindowFocus: false,
+  });
+
+  if (q.error) return <ErrorPanel error={q.error} onRetry={() => q.refetch()} />;
+
+  const defs = q.data?.definitions ?? {};
+  const launch = billingQ.data?.launch;
+  const promoAnalytics = promotionsQ.data?.analytics;
+
+  const commercialFlags: readonly {
+    id: string;
+    label: string;
+    enabled: boolean | undefined;
+    enabledLabel?: string;
+    disabledLabel?: string;
+  }[] = [
+    {
+      id: "public_registration",
+      label: "Public registration",
+      enabled: launch?.publicRegistrationOpen,
+      enabledLabel: "Open",
+      disabledLabel: "Closed",
+    },
+    {
+      id: "customer_checkout",
+      label: "Customer checkout",
+      enabled: launch?.customerCheckoutEnabled,
+    },
+    {
+      id: "live_billing",
+      label: "Live billing",
+      enabled: launch?.liveBillingEnabled,
+    },
+    {
+      id: "production_enforcement",
+      label: "Production enforcement",
+      enabled: launch?.productionEnforcementEnabled,
+    },
+  ];
+
+  const foundingMetrics: readonly {
+    id: string;
+    label: string;
+    value: number | undefined;
+    sub?: string;
+  }[] = [
+    {
+      id: "waitlist",
+      label: "Waitlist requests",
+      value: promoAnalytics?.totalWaitlistInquiries,
+      sub: "Total submissions",
+    },
+    {
+      id: "qualified",
+      label: "Qualified prospects",
+      value: promoAnalytics?.qualifiedOrganizations,
+      sub: "Reviewed & qualified",
+    },
+    {
+      id: "reserved",
+      label: "Allocations reserved",
+      value: promoAnalytics?.pendingReservations,
+      sub: "Active holds",
+    },
+    {
+      id: "redeemed",
+      label: "Allocations redeemed",
+      value: promoAnalytics?.redeemedMemberships,
+      sub: "Verified paid",
+    },
+    {
+      id: "remaining",
+      label: "Remaining capacity",
+      value: promoAnalytics?.remainingCapacity,
+      sub: `of ${promoAnalytics?.maxQualifyingOrgs ?? FOUNDING_MAX_QUALIFYING_ORGS} max`,
+    },
+  ];
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <div>
+          <h2 className="text-lg font-display font-bold tracking-tight text-foreground">Overview</h2>
+          <p className="text-xs text-muted-foreground">
+            Live operational health, platform counts, and commercial launch readiness.
+          </p>
+        </div>
       </div>
+
+      {/* A. Items Requiring Attention */}
+      <section aria-labelledby="overview-attention-heading" data-testid="overview-group-attention" className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <h3 id="overview-attention-heading" className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+            Items Requiring Attention
+          </h3>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          {ATTENTION_METRICS.map((m) => {
+            const v = q.data?.[m.key];
+            const numeric = typeof v === "number" ? v : null;
+            const isNonZero = numeric !== null && numeric > 0;
+            const isError = isNonZero && m.severity === "error";
+            const isPending = isNonZero && m.severity === "pending";
+            const hint = defs[m.key] || m.fallbackHint;
+            return (
+              <div
+                key={m.key}
+                className={clsx(
+                  "rounded-xl border px-4 py-3 shadow-sm h-full flex flex-col justify-between transition-colors",
+                  isError
+                    ? "border-red-300 bg-red-50/70"
+                    : isPending
+                      ? "border-amber-300 bg-amber-50/70"
+                      : "border-border bg-card",
+                )}
+                data-testid={`metric-${m.key}`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <span
+                    className={clsx(
+                      "text-xs font-medium",
+                      isError ? "text-red-900" : isPending ? "text-amber-950" : "text-muted-foreground",
+                    )}
+                  >
+                    {m.label}
+                  </span>
+                  <MetricInfoTip text={hint} />
+                </div>
+                <div className="mt-1.5 flex items-baseline justify-between gap-2">
+                  {q.isLoading ? (
+                    <Skeleton className="h-7 w-12" />
+                  ) : (
+                    <p
+                      className={clsx(
+                        "text-2xl font-display font-bold tabular-nums leading-none",
+                        isError ? "text-red-800" : isPending ? "text-amber-900" : "text-foreground",
+                      )}
+                    >
+                      {numeric !== null ? numeric.toLocaleString() : "—"}
+                    </p>
+                  )}
+                  <span
+                    className={clsx(
+                      "text-[11px] font-medium truncate",
+                      isError ? "text-red-700" : isPending ? "text-amber-800" : "text-muted-foreground",
+                    )}
+                  >
+                    {numeric === 0 ? "Clear" : isError ? "Action needed" : isPending ? "Pending review" : ""}
+                  </span>
+                </div>
+                <p className="text-[11px] text-muted-foreground mt-1.5 leading-snug line-clamp-1" title={hint}>
+                  {hint}
+                </p>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* B. Platform Operations */}
+      <section aria-labelledby="overview-operations-heading" className="space-y-2">
+        <h3 id="overview-operations-heading" className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+          Platform Operations
+        </h3>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          {OPERATION_GROUPS.map((group) => {
+            const Icon = group.icon;
+            return (
+              <div
+                key={group.id}
+                className="rounded-xl border border-border bg-card p-4 shadow-sm h-full flex flex-col justify-between gap-3"
+                data-testid={`overview-group-${group.id}`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <h4 className="text-sm font-semibold tracking-tight text-foreground flex items-center gap-1.5">
+                      <Icon size={15} className="text-blue-700 shrink-0" aria-hidden="true" />
+                      <span>{group.title}</span>
+                    </h4>
+                    <p className="text-[11px] text-muted-foreground mt-0.5 leading-snug">{group.note}</p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 divide-x divide-border pt-1">
+                  {group.metrics.map((m, idx) => {
+                    const v = q.data?.[m.key];
+                    const hint = defs[m.key] || m.fallbackHint;
+                    return (
+                      <div
+                        key={m.key}
+                        className={clsx("min-w-0", idx === 0 ? "pr-3" : "pl-3")}
+                        data-testid={`metric-${m.key}`}
+                      >
+                        <div className="flex items-center gap-1">
+                          <span className="text-xs font-medium text-muted-foreground truncate">{m.label}</span>
+                          <MetricInfoTip text={hint} />
+                        </div>
+                        {q.isLoading ? (
+                          <Skeleton className="h-7 w-14 mt-1.5" />
+                        ) : (
+                          <p className="text-2xl font-display font-bold tabular-nums text-foreground mt-1 leading-none">
+                            {typeof v === "number" ? v.toLocaleString() : "—"}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+
+          {/* Commercial Readiness */}
+          <div
+            className="rounded-xl border border-border bg-card p-4 shadow-sm h-full flex flex-col justify-between gap-3"
+            data-testid="overview-group-commercial"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h4 className="text-sm font-semibold tracking-tight text-foreground flex items-center gap-1.5">
+                  <ShieldCheck size={15} className="text-blue-700 shrink-0" aria-hidden="true" />
+                  <span>Commercial Readiness</span>
+                </h4>
+                <p className="text-[11px] text-muted-foreground mt-0.5 leading-snug">
+                  Authoritative commercial launch flags from billing configuration.
+                </p>
+              </div>
+              {billingQ.data && (
+                <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-700 shrink-0">
+                  {billingQ.data.pricingMode === "live" ? "Live Mode" : "Test Mode"}
+                </span>
+              )}
+            </div>
+
+            {billingQ.error ? (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                <span>Unable to load commercial flags.</span>
+                <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => billingQ.refetch()}>
+                  Retry
+                </Button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 pt-1">
+                {commercialFlags.map((flag) => (
+                  <div
+                    key={flag.id}
+                    className="flex items-center justify-between gap-2 min-w-0"
+                    data-testid={`commercial-flag-${flag.id}`}
+                  >
+                    <span className="text-xs text-muted-foreground truncate">{flag.label}</span>
+                    {billingQ.isLoading || flag.enabled === undefined ? (
+                      <Skeleton className="h-5 w-16 rounded-full shrink-0" />
+                    ) : (
+                      <LaunchFlagBadge
+                        enabled={flag.enabled}
+                        enabledLabel={flag.enabledLabel}
+                        disabledLabel={flag.disabledLabel}
+                      />
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* C. Founding Customer Program */}
+      <section
+        aria-labelledby="overview-founding-heading"
+        className="rounded-xl border border-blue-200/80 bg-card p-4 shadow-sm space-y-3"
+        data-testid="overview-founding-program"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-border">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 id="overview-founding-heading" className="text-sm font-semibold tracking-tight text-foreground flex items-center gap-1.5">
+                <Sparkles size={15} className="text-blue-700 shrink-0" aria-hidden="true" />
+                <span>Founding Customer Program</span>
+              </h3>
+              <div className="flex flex-wrap items-center gap-1.5" data-testid="founding-program-terms">
+                <span className="inline-flex items-center rounded-md bg-slate-900 px-2 py-0.5 text-[11px] font-semibold text-white tabular-nums">
+                  {FOUNDING_MAX_QUALIFYING_ORGS} max organizations
+                </span>
+                <span className="inline-flex items-center rounded-md bg-blue-50 border border-blue-200 px-2 py-0.5 text-[11px] font-semibold text-blue-800 tabular-nums">
+                  {FOUNDING_DISCOUNT_PERCENT}% discount
+                </span>
+                <span className="inline-flex items-center rounded-md bg-blue-50 border border-blue-200 px-2 py-0.5 text-[11px] font-semibold text-blue-800 tabular-nums">
+                  {FOUNDING_DURATION_MONTHS} months
+                </span>
+              </div>
+            </div>
+            <p className="text-[11px] text-muted-foreground leading-snug">
+              Waitlist requests do not reserve promotional capacity or grant approved Founding Customer status.
+            </p>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => onNavigate("sales")}
+            className="bg-blue-700 hover:bg-blue-800 text-white gap-1.5 shrink-0 h-8 text-xs self-start sm:self-center"
+            data-testid="button-manage-sales-waitlist"
+          >
+            <Handshake size={14} aria-hidden="true" />
+            <span>Manage Sales &amp; Waitlist</span>
+            <ArrowRight size={13} aria-hidden="true" />
+          </Button>
+        </div>
+
+        {promotionsQ.error ? (
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+            <span>Unable to load Founding Customer metrics.</span>
+            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => promotionsQ.refetch()}>
+              Retry
+            </Button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+            {foundingMetrics.map((fm) => (
+              <div key={fm.id} className="min-w-0" data-testid={`metric-founding-${fm.id}`}>
+                <p className="text-xs font-medium text-muted-foreground truncate">{fm.label}</p>
+                {promotionsQ.isLoading ? (
+                  <Skeleton className="h-7 w-12 mt-1" />
+                ) : (
+                  <p className="text-2xl font-display font-bold tabular-nums text-foreground mt-1 leading-none">
+                    {typeof fm.value === "number" ? fm.value.toLocaleString() : "—"}
+                  </p>
+                )}
+                {fm.sub && <p className="text-[11px] text-muted-foreground mt-1 truncate">{fm.sub}</p>}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
     </div>
   );
 }
@@ -1284,7 +1660,7 @@ export default function PlatformAdmin() {
         <main className="flex-1 w-full max-w-7xl mx-auto px-4 md:px-6 lg:px-8 py-6 space-y-6">
           {session && <SupportBanner session={session} />}
           {support.error ? <ErrorPanel error={support.error} onRetry={() => support.refetch()} /> : null}
-          {section === "overview" && <OverviewSection />}
+          {section === "overview" && <OverviewSection onNavigate={setSection} />}
           {section === "workspaces" && <WorkspacesSection onOpen={setWsId} />}
           {section === "users" && <UsersSection onOpen={setUserId} />}
           {section === "connections" && <ConnectionsSection confirm={setSpec} />}
