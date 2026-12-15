@@ -24,6 +24,8 @@ import {
   COMMERCIAL_PLAN_CATALOG,
   COMMERCIAL_FEATURE_COMPARISON,
   COMMERCIAL_PRICING_FAQS,
+  FOUNDING_DISCOUNT_PERCENT,
+  FOUNDING_DURATION_MONTHS,
   FOUNDING_MAX_QUALIFYING_ORGS,
   GUIDED_ONBOARDING_POLICY,
   computePlanPricingTotals,
@@ -337,38 +339,41 @@ export default function Pricing() {
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col overflow-x-clip" data-testid="public-pricing-page">
       {/* Public Navigation */}
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-3.5 sm:px-6 lg:px-8">
-          <Link href="/pricing" className="flex items-center gap-2.5" data-testid="public-nav-logo">
-            <img src={horizontalLogo} alt="Pricebook Calc" className="h-9 w-auto object-contain" />
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3.5 sm:px-6 lg:px-8">
+          <Link href="/pricing" className="flex shrink-0 items-center gap-2.5" data-testid="public-nav-logo">
+            <img src={horizontalLogo} alt="Pricebook Calc" className="h-8 w-auto object-contain sm:h-9" />
           </Link>
           <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-600" aria-label="Public navigation">
-            <a href="#plans" className="hover:text-slate-950 transition-colors">Plans</a>
-            <a href="#comparison" className="hover:text-slate-950 transition-colors">Feature Comparison</a>
-            <a href="#onboarding-partners" className="hover:text-slate-950 transition-colors">Onboarding &amp; Partners</a>
-            <a href="#faq" className="hover:text-slate-950 transition-colors">FAQ</a>
+            <a href="#plans" className="hover:text-slate-950 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded-sm">Plans</a>
+            <a href="#comparison" className="hover:text-slate-950 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded-sm">Feature Comparison</a>
+            <a href="#onboarding-partners" className="hover:text-slate-950 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded-sm">Onboarding &amp; Partners</a>
+            <a href="#faq" className="hover:text-slate-950 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded-sm">FAQ</a>
           </nav>
-          <div className="flex items-center gap-3">
+          <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">
             <Button variant="outline" size="sm" asChild data-testid="public-nav-signin">
               <Link href="/login">Sign in</Link>
             </Button>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => openInquiryModal("founding_customer", "growth")}
+              className="bg-blue-700 hover:bg-blue-800 text-white font-semibold"
+              data-testid="public-nav-request-seat"
+            >
+              Request a Seat
+            </Button>
           </div>
         </div>
+        <nav
+          className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 border-t border-slate-100 px-4 py-2 text-xs font-medium text-slate-600 md:hidden"
+          aria-label="Mobile public navigation"
+        >
+          <a href="#plans" className="hover:text-slate-950 transition-colors">Plans</a>
+          <a href="#comparison" className="hover:text-slate-950 transition-colors">Feature Comparison</a>
+          <a href="#onboarding-partners" className="hover:text-slate-950 transition-colors">Onboarding &amp; Partners</a>
+          <a href="#faq" className="hover:text-slate-950 transition-colors">FAQ</a>
+        </nav>
       </header>
-
-      {/* Single clear pre-launch availability notice while Checkout/registration are disabled */}
-      {!checkoutOpen && (
-        <div className="border-b border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950" role="status" data-testid="banner-prelaunch-closed">
-          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 sm:px-2">
-            <span className="flex items-center gap-2 font-medium">
-              <Lock className="h-3.5 w-3.5 shrink-0 text-amber-700" />
-              Self-service sign-up is coming soon. Existing customers can sign in to their workspace, and Enterprise or Consultant Partner teams may submit an inquiry below.
-            </span>
-            <Link href="/login" className="font-semibold text-blue-800 underline underline-offset-2">
-              Existing customer sign-in
-            </Link>
-          </div>
-        </div>
-      )}
 
       <main className="flex-1">
         {/* Hero + Billing Interval Toggle */}
@@ -384,9 +389,24 @@ export default function Pricing() {
               <p className="mt-3.5 text-sm leading-6 text-slate-200 sm:text-base">
                 Protect your margins, automate your pricebook and take control of your company&apos;s financial performance.
               </p>
-              <p className="mt-2 text-xs text-blue-200/90 sm:text-sm">
-                Every plan includes our complete financial pricing engine. Upgrade as your business grows.
-              </p>
+              {!checkoutOpen ? (
+                <div
+                  className="mx-auto mt-5 max-w-2xl rounded-xl border border-blue-400/25 bg-blue-950/60 px-4 py-3 text-center"
+                  role="status"
+                  data-testid="hero-prelaunch-announcement"
+                >
+                  <p className="text-xs font-semibold tracking-wide text-sky-200 sm:text-sm">
+                    Founding Customer enrollment is coming soon
+                  </p>
+                  <p className="mt-1 text-xs leading-5 text-slate-300">
+                    Explore the right plan for your business and request priority access before our commercial launch.
+                  </p>
+                </div>
+              ) : (
+                <p className="mt-2 text-xs text-blue-200/90 sm:text-sm">
+                  Every plan includes our complete financial pricing engine. Upgrade as your business grows.
+                </p>
+              )}
 
               {/* Billing Interval & Promotional Pricing Mode Controls */}
               <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
@@ -431,7 +451,7 @@ export default function Pricing() {
                       pricingMode === "founding" ? "bg-blue-600 text-white shadow-sm" : "text-blue-200 hover:text-white",
                     )}
                   >
-                    Founding Offer · 25% off (12 mo)
+                    Founding Offer · {FOUNDING_DISCOUNT_PERCENT}% off ({FOUNDING_DURATION_MONTHS} mo)
                   </button>
                   <button
                     type="button"
@@ -461,14 +481,14 @@ export default function Pricing() {
                     FOUNDING CUSTOMER PROGRAM
                   </p>
                   <h2 className="text-xl font-bold tracking-tight text-white sm:text-2xl">
-                    Build a more profitable business with us.
+                    First {FOUNDING_MAX_QUALIFYING_ORGS} qualifying organizations. Save {FOUNDING_DISCOUNT_PERCENT}% for your first {FOUNDING_DURATION_MONTHS} months.
                   </h2>
                   <p className="text-sm text-slate-200">
-                    Join the first generation of contractors taking control of their ServiceTitan pricebooks. Get{" "}
-                    <strong className="text-white">25% off your first 12 months</strong> on Starter, Growth, or Multi-Location / Pro base subscriptions, and share direct product feedback to help shape future development.
+                    Apply your founding discount to eligible Starter, Growth, or Multi-Location / Pro base subscriptions and share direct product feedback to help shape future development.{" "}
+                    <strong className="text-white">No payment required. No commitment today.</strong>
                   </p>
                   <p className="text-xs text-blue-200/90">
-                    Limited to {FOUNDING_MAX_QUALIFYING_ORGS} qualifying customer organizations · Additional Pro tenants, Guided Onboarding, Enterprise, and Consultant Partner plans are excluded · No payment required today. Subscriptions become available when commercial enrollment opens.
+                    Limited to {FOUNDING_MAX_QUALIFYING_ORGS} qualifying customer organizations · Additional Pro tenants, Guided Onboarding, Enterprise, and Consultant Partner plans are excluded · Waitlist requests do not guarantee eligibility or reserve capacity.
                   </p>
                 </div>
                 <div className="shrink-0">
@@ -1029,7 +1049,7 @@ export default function Pricing() {
                 </h3>
                 <p className="mt-1 text-xs leading-5 text-slate-600">
                   {activeModal === "founding_customer"
-                    ? `25% off your first 12 months on Starter, Growth, or Multi-Location / Pro base subscriptions (limited to ${FOUNDING_MAX_QUALIFYING_ORGS} qualifying customer organizations). Joining the waitlist is an expression of interest — no payment is required and no account is created.`
+                    ? `${FOUNDING_DISCOUNT_PERCENT}% off your first ${FOUNDING_DURATION_MONTHS} months on Starter, Growth, or Multi-Location / Pro base subscriptions (limited to ${FOUNDING_MAX_QUALIFYING_ORGS} qualifying customer organizations). Joining the waitlist is an expression of interest — no payment is required and no account is created.`
                     : activeModal === "enterprise"
                       ? "Enterprise / PE agreements are custom-scoped for multi-brand operators (starting at $1,500+/month). Submitting an inquiry does not create an account or charge a card."
                       : `Monthly partner program: $399/month base + $75/month per authorized client ServiceTitan tenant (estimated ${fmtWholeDollars(partnerEstimateCents)}/month for ${partnerClientTenants} client tenants). Enrollment requires manual approval and explicit client workspace authorization.`}
