@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "wouter";
-import { ChevronDown, Lock, Menu, X } from "lucide-react";
+import { ChevronDown, Clock, Menu, X } from "lucide-react";
 import clsx from "clsx";
 import horizontalLogo from "@assets/Logo_-_Horizontal_1772750848213.png";
 import { Button } from "@/components/ui/button";
@@ -202,7 +202,7 @@ export function PricingStickyHeader({
 
         {/* Center: Desktop Section Navigation */}
         <nav
-          className="hidden lg:flex items-center gap-1 text-sm font-medium text-slate-600"
+          className="hidden lg:flex items-center gap-0.5 xl:gap-1 text-[13px] xl:text-sm font-medium text-slate-600"
           aria-label="Pricing page sections"
           data-testid="desktop-pricing-nav"
         >
@@ -216,7 +216,7 @@ export function PricingStickyHeader({
                 aria-current={isActive ? "location" : undefined}
                 data-testid={`nav-link-${section.id}`}
                 className={clsx(
-                  "rounded-lg px-3 py-1.5 text-sm transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600",
+                  "rounded-lg px-2 xl:px-3 py-1.5 transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600",
                   isActive
                     ? "bg-blue-50 font-semibold text-blue-800"
                     : "text-slate-600 hover:bg-slate-100/80 hover:text-slate-950",
@@ -251,12 +251,12 @@ export function PricingStickyHeader({
             </Button>
           ) : (
             <span
-              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-100 px-2 py-1.5 text-[11px] sm:px-3 sm:text-xs font-medium text-slate-600 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 rounded-md border border-blue-200/80 bg-blue-50/70 px-2.5 py-1.5 text-[11px] sm:px-3 sm:text-xs font-medium text-blue-900 whitespace-nowrap"
               data-testid="public-nav-waitlist-closed"
             >
-              <Lock className="h-3 w-3 sm:h-3.5 sm:w-3.5 text-slate-500 shrink-0" aria-hidden="true" />
-              <span className="hidden xs:inline sm:inline">Waitlist Closed</span>
-              <span className="xs:hidden sm:hidden">Closed</span>
+              <Clock className="h-3 w-3 sm:h-3.5 sm:w-3.5 text-blue-700 shrink-0" aria-hidden="true" />
+              <span className="hidden sm:inline lg:hidden xl:inline">Enrollment Coming Soon</span>
+              <span className="sm:hidden lg:inline xl:hidden">Coming Soon</span>
             </span>
           )}
 

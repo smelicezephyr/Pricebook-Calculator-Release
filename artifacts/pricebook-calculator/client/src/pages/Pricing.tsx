@@ -5,11 +5,10 @@ import {
   Check,
   Minus,
   Sparkles,
-  Lock,
+  Clock,
   Building2,
   Users,
   ArrowRight,
-  HelpCircle,
   CheckCircle2,
   X,
 } from "lucide-react";
@@ -387,7 +386,7 @@ export default function Pricing() {
               <p className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/5 px-3.5 py-1 text-xs font-medium text-blue-100" data-testid="hero-eyebrow">
                 Built for home service contractors using ServiceTitan
               </p>
-              <h1 className="mt-4 text-3xl font-bold tracking-tight sm:text-5xl" data-testid="hero-headline">
+              <h1 className="mt-4 text-3xl font-semibold tracking-[-0.015em] leading-[1.15] sm:text-4xl lg:text-[2.75rem] text-balance" data-testid="hero-headline">
                 Profitable pricing. At every scale.
               </h1>
               <p className="mt-3.5 text-sm leading-6 text-slate-200 sm:text-base">
@@ -489,7 +488,7 @@ export default function Pricing() {
                   <p className="text-[11px] font-bold uppercase tracking-[0.18em] text-blue-300">
                     FOUNDING CUSTOMER PROGRAM
                   </p>
-                  <h2 className="text-xl font-bold tracking-tight text-white sm:text-2xl">
+                  <h2 className="text-xl font-semibold tracking-[-0.01em] leading-snug text-white sm:text-2xl text-balance">
                     First {FOUNDING_MAX_QUALIFYING_ORGS} qualifying organizations. Save {FOUNDING_DISCOUNT_PERCENT}% for your first {FOUNDING_DURATION_MONTHS} months.
                   </h2>
                   <p className="text-sm text-slate-200">
@@ -512,15 +511,16 @@ export default function Pricing() {
                     </Button>
                   ) : (
                     <div
-                      className="rounded-xl border border-white/15 bg-white/5 px-4 py-3 text-left lg:max-w-xs"
+                      className="rounded-xl border border-blue-300/25 bg-white/5 px-4 py-3 text-left lg:max-w-xs"
                       role="status"
                       data-testid="waitlist-closed-notice"
                     >
-                      <p className="text-xs font-semibold text-white">
-                        Founding Customer waitlist is currently closed
+                      <p className="inline-flex items-center gap-1.5 text-xs font-semibold text-white">
+                        <Clock className="h-3.5 w-3.5 text-blue-300 shrink-0" aria-hidden="true" />
+                        Founding Customer enrollment is coming soon
                       </p>
                       <p className="mt-1 text-[11px] leading-4 text-slate-300">
-                        Public pricing remains available to review. Check back soon for upcoming enrollment windows, or submit an Enterprise or Consultant Partner inquiry below.
+                        Seat requests will become available shortly. Review plans and pricing today, or submit an Enterprise or Consultant Partner inquiry below.
                       </p>
                     </div>
                   )}
@@ -567,7 +567,7 @@ export default function Pricing() {
                             </span>
                           )}
                         </div>
-                        <h2 className="mt-1.5 text-xl font-bold tracking-tight text-slate-950 whitespace-nowrap">
+                        <h2 className="mt-1.5 text-lg sm:text-[1.2rem] font-semibold tracking-normal leading-snug text-slate-950 whitespace-nowrap">
                           {tier.label}
                         </h2>
                         <p className="mt-1 text-xs leading-5 text-slate-600">{copy.subtitle}</p>
@@ -768,10 +768,10 @@ export default function Pricing() {
                           type="button"
                           disabled
                           variant="outline"
-                          className="w-full min-h-[44px] gap-1.5 font-semibold text-slate-500"
+                          className="w-full min-h-[44px] gap-1.5 font-medium text-slate-600"
                           data-testid={`cta-plan-${tier.id}-closed`}
                         >
-                          <Lock className="h-3.5 w-3.5" aria-hidden="true" /> Waitlist Currently Closed
+                          <Clock className="h-3.5 w-3.5 text-blue-700" aria-hidden="true" /> Enrollment Coming Soon
                         </Button>
                       ) : (
                         <Button
@@ -798,8 +798,8 @@ export default function Pricing() {
         {/* Feature Comparison Section */}
         <section id="comparison" className="scroll-mt-24 mx-auto max-w-7xl px-4 py-14 sm:px-6 lg:px-8" data-testid="section-feature-comparison">
           <div className="max-w-2xl">
-            <p className="text-xs font-semibold uppercase tracking-[0.16em] text-blue-700">Feature Comparison</p>
-            <h2 className="mt-2 text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl">
+            <p className="text-xs font-semibold uppercase tracking-[0.14em] text-blue-700">Feature Comparison</p>
+            <h2 className="mt-2 text-2xl font-semibold tracking-[-0.01em] leading-tight text-slate-950 sm:text-3xl text-balance">
               Compare plans side by side
             </h2>
             <p className="mt-2 text-sm text-slate-600">
@@ -915,7 +915,7 @@ export default function Pricing() {
                 <div className="inline-flex items-center gap-2 rounded-full bg-blue-100 px-3 py-1 text-xs font-semibold text-blue-800">
                   <Building2 className="h-3.5 w-3.5" /> Optional One-Time Service
                 </div>
-                <h2 className="text-2xl font-bold tracking-tight text-slate-950">
+                <h2 className="text-xl sm:text-2xl font-semibold tracking-[-0.01em] leading-snug text-slate-950 text-balance">
                   Guided Onboarding &amp; Financial Calibration
                 </h2>
                 <p className="text-sm leading-6 text-slate-600">
@@ -942,7 +942,7 @@ export default function Pricing() {
                 <div className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 px-3 py-1 text-xs font-semibold text-blue-200">
                   <Users className="h-3.5 w-3.5" /> Approval-Based Partner Program
                 </div>
-                <h2 className="text-2xl font-bold tracking-tight">Consultant Partner Program</h2>
+                <h2 className="text-xl sm:text-2xl font-semibold tracking-[-0.01em] leading-snug text-balance">Consultant Partner Program</h2>
                 <p className="text-sm leading-6 text-slate-300">
                   Built for independent ServiceTitan consultants managing multiple contractor accounts with strict per-client data isolation, scoped memberships, and explicit client authorization.
                 </p>
@@ -1073,7 +1073,7 @@ export default function Pricing() {
 
             {activeModal === "founding_customer" || activeModal === "enterprise" || activeModal === "consultant_partner" ? (
               <div>
-                <h3 id="pricing-modal-title" className="text-lg font-bold text-slate-950 pr-8">
+                <h3 id="pricing-modal-title" className="text-lg font-semibold tracking-normal text-slate-950 pr-8">
                   {activeModal === "founding_customer"
                     ? "Join the Founding Customer Waitlist"
                     : activeModal === "enterprise"

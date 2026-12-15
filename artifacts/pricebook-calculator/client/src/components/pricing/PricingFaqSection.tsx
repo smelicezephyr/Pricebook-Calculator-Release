@@ -3,8 +3,8 @@ import {
   ArrowRight,
   ChevronsDownUp,
   ChevronsUpDown,
+  Clock,
   HelpCircle,
-  Lock,
   Mail,
   Search,
   Sparkles,
@@ -245,8 +245,8 @@ export function PricingFaqSection({
       };
     }
     return {
-      label: "Waitlist Currently Closed",
-      className: "border-slate-200 bg-slate-100 text-slate-700",
+      label: "Enrollment Coming Soon",
+      className: "border-blue-200/80 bg-blue-50/70 text-blue-900",
     };
   })();
 
@@ -258,14 +258,14 @@ export function PricingFaqSection({
     >
       {/* Section Heading */}
       <div className="text-center max-w-2xl mx-auto">
-        <p className="text-xs font-semibold uppercase tracking-[0.16em] text-blue-700 flex items-center justify-center gap-1.5">
+        <p className="text-xs font-semibold uppercase tracking-[0.14em] text-blue-700 flex items-center justify-center gap-1.5">
           <HelpCircle className="h-3.5 w-3.5" aria-hidden="true" /> Frequently Asked Questions
         </p>
-        <h2 className="mt-2 text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl">
-          Common questions about plans, billing &amp; ServiceTitan
+        <h2 className="mt-2.5 text-2xl font-semibold tracking-[-0.01em] leading-tight text-slate-950 sm:text-3xl text-balance">
+          Everything you need to know
         </h2>
-        <p className="mt-2 text-sm text-slate-600">
-          Search across all topics or browse by category to find exact plan, ServiceTitan, and billing details.
+        <p className="mt-2.5 text-sm leading-6 text-slate-600 text-balance">
+          Explore common questions about plans, billing, pricing automation and ServiceTitan.
         </p>
       </div>
 
@@ -383,24 +383,24 @@ export function PricingFaqSection({
               >
                 <div className="border-b border-slate-100 bg-slate-50/75 px-5 py-4 sm:px-6">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h3 className="text-base font-bold tracking-tight text-slate-950">
+                    <h3 className="text-[15px] sm:text-base font-semibold tracking-normal leading-snug text-slate-950">
                       {category.title}
                     </h3>
                     {category.id === "founding-program" && (
                       <span
-                        className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${campaignStatusBadge.className}`}
+                        className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${campaignStatusBadge.className}`}
                         data-testid="faq-founding-status-badge"
                       >
                         {effectiveCampaignState === "open" ? (
                           <Sparkles className="h-3 w-3" aria-hidden="true" />
                         ) : (
-                          <Lock className="h-3 w-3" aria-hidden="true" />
+                          <Clock className="h-3 w-3" aria-hidden="true" />
                         )}
                         {campaignStatusBadge.label}
                       </span>
                     )}
                   </div>
-                  <p className="mt-0.5 text-xs text-slate-600">{category.description}</p>
+                  <p className="mt-0.5 text-xs leading-5 text-slate-600">{category.description}</p>
                 </div>
 
                 <Accordion
@@ -438,7 +438,7 @@ export function PricingFaqSection({
       >
         <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
           <div className="max-w-xl space-y-2">
-            <h3 className="text-xl font-bold tracking-tight text-white">
+            <h3 className="text-xl sm:text-2xl font-semibold tracking-[-0.01em] leading-snug text-white">
               Still have questions?
             </h3>
             <p className="text-sm leading-6 text-slate-200">
@@ -479,16 +479,16 @@ export function PricingFaqSection({
               </Button>
             ) : (
               <div
-                className="rounded-xl border border-white/15 bg-white/5 px-4 py-2.5 text-xs text-slate-200"
+                className="rounded-xl border border-blue-300/20 bg-white/5 px-4 py-2.5 text-xs text-slate-200"
                 role="status"
                 data-testid="faq-closing-closed-notice"
               >
-                <span className="inline-flex items-center gap-1.5 font-semibold text-white">
-                  <Lock className="h-3.5 w-3.5 text-blue-300" aria-hidden="true" />
-                  Pre-launch enrollment is currently closed
+                <span className="inline-flex items-center gap-1.5 font-medium text-white">
+                  <Clock className="h-3.5 w-3.5 text-blue-300" aria-hidden="true" />
+                  Founding Customer enrollment is coming soon
                 </span>
                 <p className="mt-0.5 text-[11px] text-slate-300">
-                  Enterprise &amp; Partner inquiries remain open.
+                  Seat requests will open shortly. Enterprise &amp; Partner inquiries are open.
                 </p>
               </div>
             )}
