@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { RefreshCw, Search, Building2, Users, CheckCircle2 } from "lucide-react";
+import { RefreshCw, Search, Building2, Users, CheckCircle2, ShieldCheck, Lock, Unlock } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -9,6 +9,7 @@ import { paGet, paSend, fmtDate, errorText } from "@/lib/platformAdmin";
 
 interface SalesInquiryRow {
   id: number;
+  environment?: "development" | "production";
   inquiry_type: "enterprise" | "consultant_partner" | "founding_customer";
   status: "new" | "contacted" | "qualified" | "proposal_sent" | "won" | "lost";
   first_name: string;
@@ -27,6 +28,12 @@ interface SalesInquiryRow {
   interested_plan_id: string | null;
   preferred_interval: string | null;
   additional_pro_tenants: number | null;
+  contact_consent?: boolean;
+  marketing_consent?: boolean;
+  consent_recorded_at?: string | null;
+  disclosure_version?: string | null;
+  duplicate_submission_count?: number;
+  last_duplicate_at?: string | null;
   qualification_status: string | null;
   created_at: string;
   updated_at: string;
@@ -35,11 +42,52 @@ interface SalesInquiryRow {
 interface SalesInquiryAuditRow {
   id: number;
   inquiry_id: number;
+  environment?: string;
   actor_name: string | null;
   previous_status: string | null;
   new_status: string;
   note: string | null;
   created_at: string;
+}
+
+interface WaitlistAvailability {
+  environment: "development" | "production";
+  publicWaitlistOpen: boolean;
+  campaignWaitlistEnabled: boolean;
+  campaignLifecycleState: string | null;
+  foundingWaitlistOpen: boolean;
+  configLoaded: boolean;
+  otherCommercialFlags: {
+    publicRegistrationOpen: boolean;
+    customerCheckoutEnabled: boolean;
+    liveBillingEnabled: boolean;
+    productionEnforcementEnabled: boolean;
+  };
+}
+
+interface AvailabilityAuditRow {
+  id: number;
+  actor_user_id: number | null;
+  actor_name: string | null;
+  action: string;
+  reason: string;
+  before: { publicWaitlistOpen?: boolean; environment?: string } | null;
+  after: { publicWaitlistOpen?: boolean; environment?: string } | null;
+  created_at: string;
+}
+
+interface InquiriesResponse {
+  environment?: "development" | "production";
+  availability?: WaitlistAvailability;
+  availabilityAudit?: AvailabilityAuditRow[];
+  counts?: {
+    total: number;
+    foundingCustomer: number;
+    enterprise: number;
+    consultantPartner: number;
+  };
+  inquiries: SalesInquiryRow[];
+  audit: SalesInquiryAuditRow[];
 }
 
 const STATUS_LABELS: Record<SalesInquiryRow["status"], string> = {
@@ -62,17 +110,30 @@ export default function SalesPartnershipsPanel() {
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
 
+  // Waitlist availability control state
+  const [availabilityReason, setAvailabilityReason] = useState("");
+  const [togglingWaitlist, setTogglingWaitlist] = useState(false);
+  const [availabilityMessage, setAvailabilityMessage] = useState<string | null>(null);
+
   const queryParams = new URLSearchParams();
   if (typeFilter !== "all") queryParams.set("type", typeFilter);
   if (statusFilter !== "all") queryParams.set("status", statusFilter);
   if (search.trim()) queryParams.set("q", search.trim());
 
-  const q = useQuery<{ inquiries: SalesInquiryRow[]; audit: SalesInquiryAuditRow[] }>({
+  const q = useQuery<InquiriesResponse>({
     queryKey: ["platform-admin", "inquiries", typeFilter, statusFilter, search],
     queryFn: () => paGet(`/inquiries${queryParams.toString() ? `?${queryParams.toString()}` : ""}`),
   });
 
   const inquiries = q.data?.inquiries ?? [];
+  const availability = q.data?.availability;
+  const availabilityAudit = q.data?.availabilityAudit ?? [];
+  const counts = q.data?.counts ?? {
+    total: inquiries.length,
+    foundingCustomer: inquiries.filter((i) => i.inquiry_type === "founding_customer").length,
+    enterprise: inquiries.filter((i) => i.inquiry_type === "enterprise").length,
+    consultantPartner: inquiries.filter((i) => i.inquiry_type === "consultant_partner").length,
+  };
   const selected = inquiries.find((i) => i.id === selectedId) ?? null;
 
   const openRow = (row: SalesInquiryRow) => {
@@ -100,13 +161,38 @@ export default function SalesPartnershipsPanel() {
     }
   };
 
+  const handleToggleWaitlist = async (nextOpen: boolean) => {
+    const trimmed = availabilityReason.trim();
+    if (trimmed.length < 5) {
+      setAvailabilityMessage("Enter a brief audit reason (at least 5 characters) before changing waitlist availability.");
+      return;
+    }
+    setTogglingWaitlist(true);
+    setAvailabilityMessage(null);
+    try {
+      await paSend("PATCH", "/waitlist/availability", {
+        publicWaitlistOpen: nextOpen,
+        reason: trimmed,
+      });
+      setAvailabilityReason("");
+      setAvailabilityMessage(
+        `Public waitlist set to ${nextOpen ? "Open" : "Closed"} and audited. Other commercial launch flags remain unchanged.`,
+      );
+      await qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
+    } catch (e) {
+      setAvailabilityMessage(errorText(e));
+    } finally {
+      setTogglingWaitlist(false);
+    }
+  };
+
   return (
     <div className="space-y-4" data-testid="sales-partnerships-panel">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold">Sales &amp; Waitlist</h2>
           <p className="text-xs text-muted-foreground">
-            Founding Customer waitlist requests, Enterprise inquiries, and Consultant Partner applications submitted from the public pricing page. Marking a lead Won never automatically provisions a subscription or grants workspace access.
+            Environment-scoped Founding Customer waitlist requests, Enterprise inquiries, and Consultant Partner applications. Marking a lead Won never automatically provisions a subscription or grants workspace access.
           </p>
         </div>
         <Button size="sm" variant="outline" onClick={() => q.refetch()} className="gap-1.5">
@@ -114,13 +200,114 @@ export default function SalesPartnershipsPanel() {
         </Button>
       </div>
 
+      {/* Independent Public Waitlist Availability & Environment Summary */}
+      <div className="rounded-xl border border-border bg-card p-4 space-y-3" data-testid="waitlist-availability-card">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ShieldCheck size={16} className="text-blue-700" aria-hidden="true" />
+            <h3 className="text-sm font-semibold">Public Waitlist Availability &amp; Environment Scope</h3>
+          </div>
+          <span
+            className="inline-flex items-center rounded-full border border-border bg-muted px-2.5 py-0.5 text-[11px] font-medium uppercase tracking-wide"
+            data-testid="waitlist-environment-badge"
+          >
+            Environment: {q.data?.environment ?? availability?.environment ?? "development"}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="rounded-lg border border-border/70 bg-muted/30 p-3">
+            <p className="text-[11px] text-muted-foreground">Global Public Waitlist</p>
+            <p className="mt-0.5 text-sm font-semibold" data-testid="status-global-waitlist">
+              {availability?.publicWaitlistOpen ? "Open" : "Closed"}
+            </p>
+          </div>
+          <div className="rounded-lg border border-border/70 bg-muted/30 p-3">
+            <p className="text-[11px] text-muted-foreground">Founding Campaign Flag</p>
+            <p className="mt-0.5 text-sm font-semibold" data-testid="status-campaign-waitlist">
+              {availability?.campaignWaitlistEnabled ? "Enabled" : "Disabled"}
+              {availability?.campaignLifecycleState ? ` (${availability.campaignLifecycleState})` : ""}
+            </p>
+          </div>
+          <div className="rounded-lg border border-border/70 bg-muted/30 p-3">
+            <p className="text-[11px] text-muted-foreground">Effective Founding Waitlist</p>
+            <p className="mt-0.5 text-sm font-semibold" data-testid="status-effective-waitlist">
+              {availability?.foundingWaitlistOpen ? "Accepting Requests" : "Closed"}
+            </p>
+          </div>
+          <div className="rounded-lg border border-border/70 bg-muted/30 p-3">
+            <p className="text-[11px] text-muted-foreground">Environment Request Counts</p>
+            <p className="mt-0.5 text-xs font-medium tabular-nums" data-testid="waitlist-env-counts">
+              {counts.total} total · {counts.foundingCustomer} waitlist · {counts.enterprise} enterprise · {counts.consultantPartner} partner
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <Input
+            value={availabilityReason}
+            onChange={(e) => setAvailabilityReason(e.target.value)}
+            placeholder="Audit reason for opening or closing the public waitlist (min 5 chars)..."
+            className="h-9 flex-1 text-xs"
+            maxLength={500}
+            aria-label="Audit reason for waitlist availability change"
+            data-testid="input-waitlist-reason"
+          />
+          <Button
+            type="button"
+            size="sm"
+            variant={availability?.publicWaitlistOpen ? "outline" : "default"}
+            disabled={togglingWaitlist || !availability?.configLoaded}
+            onClick={() => handleToggleWaitlist(!availability?.publicWaitlistOpen)}
+            className="gap-1.5 shrink-0"
+            data-testid="button-toggle-waitlist-availability"
+          >
+            {availability?.publicWaitlistOpen ? (
+              <>
+                <Lock size={14} aria-hidden="true" /> Close Public Waitlist
+              </>
+            ) : (
+              <>
+                <Unlock size={14} aria-hidden="true" /> Open Public Waitlist
+              </>
+            )}
+          </Button>
+        </div>
+        <p className="text-[11px] text-muted-foreground">
+          Independent of public registration, customer checkout, live billing, and production enforcement (all remain separately controlled).
+        </p>
+        {availabilityMessage && (
+          <p className="text-xs font-medium text-foreground" role="status" data-testid="waitlist-availability-message">
+            {availabilityMessage}
+          </p>
+        )}
+
+        {availabilityAudit.length > 0 && (
+          <div className="border-t border-border/60 pt-2.5 space-y-1">
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+              Recent Waitlist Availability Audit
+            </p>
+            <div className="space-y-1 max-h-28 overflow-y-auto">
+              {availabilityAudit.slice(0, 5).map((entry) => (
+                <p key={entry.id} className="text-[11px] text-muted-foreground">
+                  <span className="font-medium text-foreground">{entry.actor_name ?? "Platform Admin"}</span>{" "}
+                  changed waitlist{" "}
+                  <strong>{entry.before?.publicWaitlistOpen ? "Open" : "Closed"}</strong> →{" "}
+                  <strong>{entry.after?.publicWaitlistOpen ? "Open" : "Closed"}</strong> ({fmtDate(entry.created_at)}) — {entry.reason}
+                </p>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* Quick inquiry-type shortcuts */}
       <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Quick inquiry type filter">
         {[
-          { value: "all", label: "All Inquiries" },
-          { value: "founding_customer", label: "Founding Customer Waitlist" },
-          { value: "enterprise", label: "Enterprise / PE" },
-          { value: "consultant_partner", label: "Consultant Partner" },
+          { value: "all", label: `All Inquiries (${counts.total})` },
+          { value: "founding_customer", label: `Founding Customer Waitlist (${counts.foundingCustomer})` },
+          { value: "enterprise", label: `Enterprise / PE (${counts.enterprise})` },
+          { value: "consultant_partner", label: `Consultant Partner (${counts.consultantPartner})` },
         ].map((pill) => (
           <Button
             key={pill.value}
@@ -145,6 +332,7 @@ export default function SalesPartnershipsPanel() {
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search company, contact name, or email..."
             className="pl-8 h-9"
+            aria-label="Search inquiries"
           />
         </div>
         <Select value={typeFilter} onValueChange={setTypeFilter}>
@@ -176,7 +364,7 @@ export default function SalesPartnershipsPanel() {
         <div className="lg:col-span-2 rounded-xl border border-border bg-card overflow-hidden">
           {inquiries.length === 0 ? (
             <div className="p-8 text-center text-sm text-muted-foreground">
-              No Enterprise or Consultant Partner inquiries match the current filters.
+              No waitlist, Enterprise, or Consultant Partner inquiries match the current filters in this environment.
             </div>
           ) : (
             <div className="divide-y divide-border">
@@ -188,14 +376,14 @@ export default function SalesPartnershipsPanel() {
                   className={`w-full text-left p-4 hover:bg-muted/40 transition-colors ${selectedId === row.id ? "bg-muted/60" : ""}`}
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="flex items-center gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
                         {row.inquiry_type === "enterprise" ? (
-                          <Building2 size={14} className="text-blue-700" />
+                          <Building2 size={14} className="text-blue-700 shrink-0" />
                         ) : (
-                          <Users size={14} className="text-indigo-700" />
+                          <Users size={14} className="text-indigo-700 shrink-0" />
                         )}
-                        <span className="font-semibold text-sm">{row.company_name}</span>
+                        <span className="font-semibold text-sm truncate">{row.company_name}</span>
                         <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
                           {row.inquiry_type === "founding_customer"
                             ? "Founding Waitlist"
@@ -204,8 +392,12 @@ export default function SalesPartnershipsPanel() {
                               : "Consultant Partner"}
                         </span>
                       </div>
-                      <p className="text-xs text-muted-foreground mt-0.5">
+                      <p className="text-xs text-muted-foreground mt-0.5 truncate">
                         {row.first_name} {row.last_name} · {row.business_email}
+                      </p>
+                      <p className="text-[11px] text-muted-foreground mt-0.5">
+                        Consent: {row.contact_consent ? "Operational confirmed" : "Pending"}
+                        {row.marketing_consent ? " · Marketing opt-in" : ""}
                       </p>
                     </div>
                     <div className="text-right shrink-0">
@@ -225,13 +417,18 @@ export default function SalesPartnershipsPanel() {
         <div className="rounded-xl border border-border bg-card p-4 space-y-3">
           {!selected ? (
             <p className="text-sm text-muted-foreground py-8 text-center">
-              Select an inquiry to inspect details, update lead status, or add internal notes.
+              Select an inquiry to inspect details, consent status, update lead status, or add internal notes.
             </p>
           ) : (
             <>
               <div>
                 <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  {selected.inquiry_type === "enterprise" ? "Enterprise Inquiry" : "Consultant Partner Inquiry"} #{selected.id}
+                  {selected.inquiry_type === "founding_customer"
+                    ? "Founding Waitlist Request"
+                    : selected.inquiry_type === "enterprise"
+                      ? "Enterprise Inquiry"
+                      : "Consultant Partner Inquiry"}{" "}
+                  #{selected.id}
                 </p>
                 <h3 className="text-base font-semibold mt-0.5">{selected.company_name}</h3>
                 <p className="text-xs text-muted-foreground">
@@ -262,6 +459,15 @@ export default function SalesPartnershipsPanel() {
                     )}
                     {selected.company_website && <p><strong>Website:</strong> {selected.company_website}</p>}
                   </>
+                )}
+                <p className="pt-1 border-t border-border/60">
+                  <strong>Consent:</strong> {selected.contact_consent ? "Operational contact confirmed" : "Not confirmed"}
+                  {selected.marketing_consent ? " · Marketing opted in" : " · Marketing not opted in"}
+                  {selected.disclosure_version ? ` (${selected.disclosure_version})` : ""}
+                </p>
+                <p><strong>Submitted:</strong> {fmtDate(selected.created_at)}</p>
+                {(selected.duplicate_submission_count ?? 0) > 0 && (
+                  <p><strong>Repeat Submissions:</strong> {selected.duplicate_submission_count}</p>
                 )}
                 <p className="pt-1 border-t border-border/60"><strong>Requirements:</strong> {selected.requirements}</p>
               </div>

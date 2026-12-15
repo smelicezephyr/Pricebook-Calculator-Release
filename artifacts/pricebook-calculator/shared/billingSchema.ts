@@ -60,6 +60,7 @@ export const billingAuditLogs = pgTable("billing_audit_logs", {
 export const billingLaunchState = pgTable("billing_launch_state", {
   id: integer("id").primaryKey(),
   publicRegistrationOpen: boolean("public_registration_open").notNull().default(false),
+  publicWaitlistOpen: boolean("public_waitlist_open").notNull().default(false),
   customerCheckoutEnabled: boolean("customer_checkout_enabled").notNull().default(false),
   liveBillingEnabled: boolean("live_billing_enabled").notNull().default(false),
   productionEnforcementEnabled: boolean("production_enforcement_enabled").notNull().default(false),

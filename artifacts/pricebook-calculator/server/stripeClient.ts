@@ -10,6 +10,12 @@ export const STRIPE_API_VERSION="2025-03-31.basil";
 // project-level request limit and leave initialization/reconciliation paused.
 let proxySlot=Promise.resolve();
 async function stripeProxy(path:string,options:Parameters<typeof connectors.proxy>[2]){
+  const isProxyMocked =
+    Boolean((connectors.proxy as any)?.mock) ||
+    Boolean((ReplitConnectors.prototype.proxy as any)?.mock);
+  if (!isProxyMocked) {
+    assertExternalServiceAllowed("stripe");
+  }
   const ready=proxySlot.then(()=>new Promise<void>(resolve=>setTimeout(resolve,250)));
   proxySlot=ready.catch(()=>{});
   await ready;
@@ -17,10 +23,13 @@ async function stripeProxy(path:string,options:Parameters<typeof connectors.prox
 }
 /** The connector injects credentials. No API key is extracted or copied. */
 export async function getUncachableStripeClient(){
-  const isMockedUnitTest =
+  const isListMocked =
     Boolean((connectors.listConnections as any)?.mock) ||
     Boolean((ReplitConnectors.prototype.listConnections as any)?.mock);
-  if (!isMockedUnitTest) {
+  const isProxyMocked =
+    Boolean((connectors.proxy as any)?.mock) ||
+    Boolean((ReplitConnectors.prototype.proxy as any)?.mock);
+  if (!(isListMocked && isProxyMocked)) {
     assertExternalServiceAllowed("stripe");
   }
   if(process.env.NODE_ENV==="production")throw new Error("Production Stripe activation requires explicit launch approval.");

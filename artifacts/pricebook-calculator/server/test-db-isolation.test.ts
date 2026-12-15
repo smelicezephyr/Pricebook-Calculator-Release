@@ -447,6 +447,86 @@ test("18. Deterministic baseline fixture state inside fresh disposable database"
   assert.ok(plans.some((p: any) => p.id === "pro"));
 });
 
+test("19. Catalog privilege audit confirms disposable role is least-privilege and PUBLIC has zero table/sequence grants", async () => {
+  const { rows: [roleMeta] } = await pool.query<{
+    rolsuper: boolean;
+    rolcreatedb: boolean;
+    rolcreaterole: boolean;
+    rolbypassrls: boolean;
+  }>(`SELECT rolsuper, rolcreatedb, rolcreaterole, rolbypassrls FROM pg_roles WHERE rolname = current_user`);
+  assert.equal(roleMeta.rolsuper, false);
+  assert.equal(roleMeta.rolcreatedb, false);
+  assert.equal(roleMeta.rolcreaterole, false);
+  assert.equal(roleMeta.rolbypassrls, false);
+
+  const { rows: [pubGrants] } = await pool.query<{ tbl_cnt: number; seq_cnt: number }>(`
+    SELECT
+      (SELECT COUNT(*)::int FROM information_schema.role_table_grants WHERE grantee = 'PUBLIC' AND table_schema = 'public') AS tbl_cnt,
+      (SELECT COUNT(*)::int FROM information_schema.role_usage_grants WHERE grantee = 'PUBLIC' AND object_schema = 'public') AS seq_cnt
+  `);
+  assert.equal(pubGrants.tbl_cnt, 0, "PUBLIC must hold zero table grants in public schema");
+  assert.equal(pubGrants.seq_cnt, 0, "PUBLIC must hold zero sequence grants in public schema");
+});
+
+test("20. ServiceTitan fail-closed transport guard blocks .invalid/.local hosts and auth calls via nativeFetch, while permitting injected fetchImpl", async () => {
+  const fakeTenant = {
+    id: 1,
+    workspaceId: 1,
+    name: "Isolated Test Tenant",
+    tenantId: "12345678",
+    clientId: "cid_test",
+    clientSecret: "csec_test",
+    appKey: "akey_test",
+    zipCode: "75001",
+    taxRate: 0.0825,
+    isActive: true,
+    afterHoursMultiplier: 1.5,
+    afterHoursTechPayMultiplier: 1.5,
+    manualTechRateFallback: null,
+    manualTechRateUpdatedAt: null,
+    manualTechRateUpdatedByUserId: null,
+    createdAt: new Date(),
+  } as any;
+
+  // Non-loopback .invalid host must still be blocked when using nativeFetch
+  const blockedApi = new ServiceTitanAPI(fakeTenant, {
+    baseUrl: "https://fake.servicetitan.invalid",
+    authUrl: "https://auth.servicetitan.invalid/connect/token",
+  });
+  await assert.rejects(() => blockedApi.getAccessToken(true), ExternalServiceBlockedError);
+  await assert.rejects(() => (blockedApi as any).request("/pricebook/v2/tenant/12345678/services"), ExternalServiceBlockedError);
+
+  // Explicitly injected fetchImpl test double is permitted without touching network
+  let injectedCalls = 0;
+  const injectedApi = new ServiceTitanAPI(fakeTenant, {
+    baseUrl: "https://api.servicetitan.io",
+    authUrl: "https://auth.servicetitan.io/connect/token",
+    fetchImpl: async () => {
+      injectedCalls += 1;
+      return new Response(JSON.stringify({ access_token: "tok_injected", token_type: "Bearer", expires_in: 900 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+  const token = await injectedApi.getAccessToken(true);
+  assert.equal(token, "tok_injected");
+  assert.equal(injectedCalls, 1);
+});
+
+test("21. Stripe connector rejects partial mocks when proxy is not mocked", async () => {
+  const { ReplitConnectors } = await import("@replit/connectors-sdk");
+  const origList = ReplitConnectors.prototype.listConnections;
+  const partialMock: any = async () => [{ id: "conn_1", environment: "development" }];
+  partialMock.mock = {};
+  ReplitConnectors.prototype.listConnections = partialMock;
+  try {
+    await assert.rejects(() => getUncachableStripeClient(), ExternalServiceBlockedError);
+  } finally {
+    ReplitConnectors.prototype.listConnections = origList;
+  }
+});
+
 test.after(async () => {
   await pool.end();
 });

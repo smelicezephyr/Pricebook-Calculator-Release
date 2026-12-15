@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "wouter";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -124,9 +124,13 @@ interface PublicPricingResponse {
   faqs: typeof COMMERCIAL_PRICING_FAQS;
   launch: {
     publicRegistrationOpen: boolean;
+    publicWaitlistOpen?: boolean;
     customerCheckoutEnabled: boolean;
     liveBillingEnabled: boolean;
     productionEnforcementEnabled: boolean;
+  };
+  waitlist?: {
+    foundingOpen: boolean;
   };
 }
 
@@ -159,8 +163,12 @@ export default function Pricing() {
   const [activeModal, setActiveModal] = useState<null | "founding_customer" | "enterprise" | "consultant_partner" | "privacy" | "terms" | "support">(null);
   const [waitlistPlan, setWaitlistPlan] = useState<"starter" | "growth" | "pro">("growth");
   const [waitlistConsent, setWaitlistConsent] = useState(false);
+  const [marketingConsent, setMarketingConsent] = useState(false);
+  const [websiteTrap, setWebsiteTrap] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitResult, setSubmitResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const modalPanelRef = useRef<HTMLDivElement | null>(null);
+  const lastTriggerRef = useRef<HTMLElement | null>(null);
 
   // Shared inquiry form state
   const [firstName, setFirstName] = useState("");
@@ -194,14 +202,36 @@ export default function Pricing() {
   const faqs = pricingQuery.data?.faqs ?? COMMERCIAL_PRICING_FAQS;
   const launch = pricingQuery.data?.launch ?? {
     publicRegistrationOpen: false,
+    publicWaitlistOpen: false,
     customerCheckoutEnabled: false,
     liveBillingEnabled: false,
     productionEnforcementEnabled: false,
   };
   const checkoutOpen = launch.publicRegistrationOpen && launch.customerCheckoutEnabled;
+  const foundingWaitlistOpen = Boolean(pricingQuery.data?.waitlist?.foundingOpen);
+
+  useEffect(() => {
+    if (!activeModal) return;
+    modalPanelRef.current?.focus();
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setActiveModal(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      lastTriggerRef.current?.focus?.();
+    };
+  }, [activeModal]);
 
   const openInquiryModal = (kind: "founding_customer" | "enterprise" | "consultant_partner", preselectedPlan?: "starter" | "growth" | "pro") => {
+    if (kind === "founding_customer" && !foundingWaitlistOpen) return;
+    lastTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setSubmitResult(null);
+    setWaitlistConsent(false);
+    setMarketingConsent(false);
+    setWebsiteTrap("");
     if (preselectedPlan) setWaitlistPlan(preselectedPlan);
     setActiveModal(kind);
   };
@@ -258,7 +288,8 @@ export default function Pricing() {
               annualRevenueRange,
               requirements,
               contactConsent: waitlistConsent,
-              websiteTrap: "",
+              marketingConsent,
+              websiteTrap,
             }
           : activeModal === "enterprise"
             ? {
@@ -271,7 +302,8 @@ export default function Pricing() {
                 tenantCountLabel,
                 annualRevenueRange,
                 requirements,
-                websiteTrap: "",
+                marketingConsent,
+                websiteTrap,
               }
             : {
                 inquiryType: "consultant_partner" as const,
@@ -283,7 +315,8 @@ export default function Pricing() {
                 currentClientTenants: partnerClientTenants,
                 anticipatedClientTenants: anticipatedClientTenants.trim() ? Number(anticipatedClientTenants) : null,
                 requirements,
-                websiteTrap: "",
+                marketingConsent,
+                websiteTrap,
               };
 
       const res = await fetch("/api/public/inquiries", {
@@ -353,15 +386,25 @@ export default function Pricing() {
             <Button variant="outline" size="sm" asChild data-testid="public-nav-signin">
               <Link href="/login">Sign in</Link>
             </Button>
-            <Button
-              type="button"
-              size="sm"
-              onClick={() => openInquiryModal("founding_customer", "growth")}
-              className="bg-blue-700 hover:bg-blue-800 text-white font-semibold"
-              data-testid="public-nav-request-seat"
-            >
-              Request a Seat
-            </Button>
+            {foundingWaitlistOpen ? (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => openInquiryModal("founding_customer", "growth")}
+                className="bg-blue-700 hover:bg-blue-800 text-white font-semibold"
+                data-testid="public-nav-request-seat"
+              >
+                Request a Seat
+              </Button>
+            ) : (
+              <span
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-100 px-3 py-1.5 text-xs font-medium text-slate-600"
+                data-testid="public-nav-waitlist-closed"
+              >
+                <Lock className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+                Waitlist Closed
+              </span>
+            )}
           </div>
         </div>
         <nav
@@ -492,14 +535,29 @@ export default function Pricing() {
                   </p>
                 </div>
                 <div className="shrink-0">
-                  <Button
-                    type="button"
-                    onClick={() => openInquiryModal("founding_customer", "growth")}
-                    className="w-full lg:w-auto min-h-[44px] bg-blue-600 hover:bg-blue-500 text-white font-semibold gap-2 px-5"
-                    data-testid="cta-founding-waitlist"
-                  >
-                    Join the Founding Customer Waitlist <ArrowRight className="h-4 w-4" />
-                  </Button>
+                  {foundingWaitlistOpen ? (
+                    <Button
+                      type="button"
+                      onClick={() => openInquiryModal("founding_customer", "growth")}
+                      className="w-full lg:w-auto min-h-[44px] bg-blue-600 hover:bg-blue-500 text-white font-semibold gap-2 px-5"
+                      data-testid="cta-founding-waitlist"
+                    >
+                      Join the Founding Customer Waitlist <ArrowRight className="h-4 w-4" />
+                    </Button>
+                  ) : (
+                    <div
+                      className="rounded-xl border border-white/15 bg-white/5 px-4 py-3 text-left lg:max-w-xs"
+                      role="status"
+                      data-testid="waitlist-closed-notice"
+                    >
+                      <p className="text-xs font-semibold text-white">
+                        Founding Customer waitlist is currently closed
+                      </p>
+                      <p className="mt-1 text-[11px] leading-4 text-slate-300">
+                        Public pricing remains available to review. Check back soon for upcoming enrollment windows, or submit an Enterprise or Consultant Partner inquiry below.
+                      </p>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -729,7 +787,7 @@ export default function Pricing() {
                         >
                           {copy.activeCta} <ArrowRight className="h-4 w-4" />
                         </Button>
-                      ) : showFounding ? (
+                      ) : showFounding && foundingWaitlistOpen ? (
                         <Button
                           type="button"
                           onClick={() => openInquiryModal("founding_customer", tier.id as "starter" | "growth" | "pro")}
@@ -738,6 +796,16 @@ export default function Pricing() {
                           data-testid={`cta-plan-${tier.id}`}
                         >
                           Join Founding Waitlist <ArrowRight className="h-4 w-4" />
+                        </Button>
+                      ) : showFounding ? (
+                        <Button
+                          type="button"
+                          disabled
+                          variant="outline"
+                          className="w-full min-h-[44px] gap-1.5 font-semibold text-slate-500"
+                          data-testid={`cta-plan-${tier.id}-closed`}
+                        >
+                          <Lock className="h-3.5 w-3.5" aria-hidden="true" /> Waitlist Currently Closed
                         </Button>
                       ) : (
                         <Button
@@ -1020,45 +1088,56 @@ export default function Pricing() {
         </div>
       </footer>
 
-      {/* Enterprise & Consultant Partner Inquiry Modals + Legal/Support Modals */}
+      {/* Enterprise, Founding Waitlist & Consultant Partner Inquiry Modals + Legal/Support Modals */}
       {activeModal && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
           role="dialog"
           aria-modal="true"
+          aria-labelledby="pricing-modal-title"
+          aria-describedby="pricing-modal-description"
           data-testid={`modal-${activeModal}`}
         >
-          <div className="relative w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl bg-white p-6 shadow-2xl">
+          <div
+            ref={modalPanelRef}
+            tabIndex={-1}
+            className="relative w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl bg-white p-6 shadow-2xl focus:outline-none"
+          >
             <button
               type="button"
               onClick={() => setActiveModal(null)}
               aria-label="Close dialog"
-              className="absolute right-4 top-4 rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+              className="absolute right-4 top-4 rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
             >
               <X className="h-5 w-5" />
             </button>
 
             {activeModal === "founding_customer" || activeModal === "enterprise" || activeModal === "consultant_partner" ? (
               <div>
-                <h3 className="text-lg font-bold text-slate-950">
+                <h3 id="pricing-modal-title" className="text-lg font-bold text-slate-950 pr-8">
                   {activeModal === "founding_customer"
                     ? "Join the Founding Customer Waitlist"
                     : activeModal === "enterprise"
                       ? "Contact Enterprise Sales"
                       : "Consultant Partner Program Inquiry"}
                 </h3>
-                <p className="mt-1 text-xs leading-5 text-slate-600">
+                <p id="pricing-modal-description" className="mt-1 text-xs leading-5 text-slate-600">
                   {activeModal === "founding_customer"
-                    ? `${FOUNDING_DISCOUNT_PERCENT}% off your first ${FOUNDING_DURATION_MONTHS} months on Starter, Growth, or Multi-Location / Pro base subscriptions (limited to ${FOUNDING_MAX_QUALIFYING_ORGS} qualifying customer organizations). Joining the waitlist is an expression of interest — no payment is required and no account is created.`
+                    ? `${FOUNDING_DISCOUNT_PERCENT}% off your first ${FOUNDING_DURATION_MONTHS} months on Starter, Growth, or Multi-Location / Pro base subscriptions (limited to ${FOUNDING_MAX_QUALIFYING_ORGS} qualifying customer organizations). Submitting a waitlist request does not guarantee a promotional allocation, create an account, or create a paid subscription.`
                     : activeModal === "enterprise"
                       ? "Enterprise / PE agreements are custom-scoped for multi-brand operators (starting at $1,500+/month). Submitting an inquiry does not create an account or charge a card."
                       : `Monthly partner program: $399/month base + $75/month per authorized client ServiceTitan tenant (estimated ${fmtWholeDollars(partnerEstimateCents)}/month for ${partnerClientTenants} client tenants). Enrollment requires manual approval and explicit client workspace authorization.`}
                 </p>
 
                 {submitResult?.ok ? (
-                  <div className="mt-5 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900 space-y-2" data-testid="inquiry-success">
+                  <div
+                    className="mt-5 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900 space-y-2"
+                    role="status"
+                    aria-live="polite"
+                    data-testid="inquiry-success"
+                  >
                     <div className="flex items-center gap-2 font-semibold">
-                      <CheckCircle2 className="h-4 w-4 text-emerald-600" /> Inquiry Received
+                      <CheckCircle2 className="h-4 w-4 text-emerald-600" aria-hidden="true" /> Request Received
                     </div>
                     <p className="text-xs leading-5">{submitResult.message}</p>
                     <Button type="button" size="sm" variant="outline" onClick={() => setActiveModal(null)}>
@@ -1066,26 +1145,39 @@ export default function Pricing() {
                     </Button>
                   </div>
                 ) : (
-                  <form onSubmit={handleInquirySubmit} className="mt-4 space-y-3.5">
+                  <form onSubmit={handleInquirySubmit} className="mt-4 space-y-3.5" noValidate={false}>
+                    {/* Accessibility-safe honeypot field (hidden from assistive tech & keyboard navigation) */}
+                    <div className="sr-only" aria-hidden="true">
+                      <label htmlFor="inq-website-trap">Leave this field blank</label>
+                      <input
+                        id="inq-website-trap"
+                        name="websiteTrap"
+                        type="text"
+                        tabIndex={-1}
+                        autoComplete="off"
+                        value={websiteTrap}
+                        onChange={(e) => setWebsiteTrap(e.target.value)}
+                      />
+                    </div>
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div>
                         <Label htmlFor="inq-first">First name *</Label>
-                        <Input id="inq-first" required value={firstName} onChange={(e) => setFirstName(e.target.value)} maxLength={80} />
+                        <Input id="inq-first" required value={firstName} onChange={(e) => setFirstName(e.target.value)} maxLength={80} autoComplete="given-name" />
                       </div>
                       <div>
                         <Label htmlFor="inq-last">Last name *</Label>
-                        <Input id="inq-last" required value={lastName} onChange={(e) => setLastName(e.target.value)} maxLength={80} />
+                        <Input id="inq-last" required value={lastName} onChange={(e) => setLastName(e.target.value)} maxLength={80} autoComplete="family-name" />
                       </div>
                     </div>
                     <div>
                       <Label htmlFor="inq-email">Business email *</Label>
-                      <Input id="inq-email" type="email" required value={businessEmail} onChange={(e) => setBusinessEmail(e.target.value)} maxLength={160} />
+                      <Input id="inq-email" type="email" required value={businessEmail} onChange={(e) => setBusinessEmail(e.target.value)} maxLength={160} autoComplete="email" />
                     </div>
                     <div>
                       <Label htmlFor="inq-company">
-                        {activeModal === "enterprise" ? "Company name *" : "Consulting company *"}
+                        {activeModal === "consultant_partner" ? "Consulting company *" : "Company name *"}
                       </Label>
-                      <Input id="inq-company" required value={companyName} onChange={(e) => setCompanyName(e.target.value)} maxLength={140} />
+                      <Input id="inq-company" required value={companyName} onChange={(e) => setCompanyName(e.target.value)} maxLength={140} autoComplete="organization" />
                     </div>
 
                     {activeModal === "founding_customer" ? (
@@ -1140,17 +1232,42 @@ export default function Pricing() {
                             </select>
                           </div>
                         </div>
-                        <label className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700 cursor-pointer">
+                        {/* Privacy & Consent Disclosure */}
+                        <div className="rounded-lg border border-slate-200 bg-slate-50/80 p-3 text-[11px] leading-4 text-slate-600 space-y-1.5" data-testid="waitlist-privacy-disclosure">
+                          <p className="font-semibold text-slate-800">How we use your waitlist information</p>
+                          <p>
+                            We collect your name, business email, company details, and plan preferences solely to evaluate pre-launch interest and notify you about Founding Customer or commercial enrollment availability.
+                          </p>
+                          <p>
+                            Submitting this request does not create an account, guarantee a promotional allocation, or create any payment obligation. To request correction or removal of your details, email{" "}
+                            <span className="font-medium text-slate-800">support@pricebookcalc.com</span>.
+                          </p>
+                        </div>
+                        <label htmlFor="inq-contact-consent" className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-white p-3 text-xs text-slate-700 cursor-pointer">
                           <input
+                            id="inq-contact-consent"
                             type="checkbox"
                             required
                             checked={waitlistConsent}
                             onChange={(e) => setWaitlistConsent(e.target.checked)}
-                            className="mt-0.5 h-4 w-4"
+                            className="mt-0.5 h-4 w-4 shrink-0"
                             data-testid="checkbox-waitlist-consent"
                           />
                           <span>
-                            I agree to be contacted when Founding Customer enrollment opens and acknowledge the draft Privacy Policy and promotional terms (no payment or binding commitment today).
+                            <strong>Required:</strong> I agree that Pricebook Calc may contact me regarding waitlist availability and enrollment opportunities. I understand no account or payment obligation is created today.
+                          </span>
+                        </label>
+                        <label htmlFor="inq-marketing-consent" className="flex items-start gap-2.5 rounded-lg border border-slate-200/80 bg-slate-50/50 p-3 text-xs text-slate-600 cursor-pointer">
+                          <input
+                            id="inq-marketing-consent"
+                            type="checkbox"
+                            checked={marketingConsent}
+                            onChange={(e) => setMarketingConsent(e.target.checked)}
+                            className="mt-0.5 h-4 w-4 shrink-0"
+                            data-testid="checkbox-marketing-consent"
+                          />
+                          <span>
+                            Optional: Send me occasional product updates and launch announcements from Pricebook Calc.
                           </span>
                         </label>
                       </>
@@ -1245,7 +1362,9 @@ export default function Pricing() {
                     </div>
 
                     {submitResult && !submitResult.ok && (
-                      <p className="text-xs font-medium text-red-700">{submitResult.message}</p>
+                      <p className="text-xs font-medium text-red-700" role="alert" data-testid="inquiry-error">
+                        {submitResult.message}
+                      </p>
                     )}
 
                     <div className="flex justify-end gap-2 pt-2">

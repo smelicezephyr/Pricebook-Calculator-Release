@@ -240,7 +240,10 @@ test("P6B-3. Founding Customer waitlist submission, duplicate protection, notifi
   const base = `http://127.0.0.1:${(server.address() as any).port}`;
 
   try {
-    // 1) Signed-out Founding Customer waitlist submission succeeds without creating account/payment
+    // Open public waitlist inside this isolated disposable DB to exercise open-waitlist submission
+    await pool.query("UPDATE billing_launch_state SET public_waitlist_open = true WHERE id = 1");
+
+    // 1) Signed-out Founding Customer waitlist submission succeeds with enumeration-safe 202 without creating account/payment
     const wlRes = await fetch(`${base}/api/public/inquiries`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.55" },
@@ -257,11 +260,19 @@ test("P6B-3. Founding Customer waitlist submission, duplicate protection, notifi
         contactConsent: true,
       }),
     });
-    assert.equal(wlRes.status, 201);
+    assert.equal(wlRes.status, 202);
     const wlBody = await wlRes.json();
-    createdInquiryIds.push(wlBody.inquiryId);
-    assert.ok(wlBody.message.includes("No payment has been collected"));
+    assert.equal(wlBody.accepted, true);
+    assert.equal("inquiryId" in wlBody, false, "Public response must not disclose internal inquiryId");
+    assert.ok(wlBody.message.includes("No payment is required"));
     assert.equal(notifiedCount, 1);
+
+    const { rows: [wlDb] } = await pool.query(
+      `SELECT id FROM sales_inquiries WHERE business_email = $1`,
+      [`${tag}@example.invalid`],
+    );
+    assert.ok(wlDb);
+    createdInquiryIds.push(wlDb.id);
 
     // 2) Customer cannot access Platform Admin promotions (403)
     const custPromo = await fetch(`${base}/api/platform-admin/promotions`, { headers: { "x-test-role": "customer" } });
@@ -284,7 +295,7 @@ test("P6B-3. Founding Customer waitlist submission, duplicate protection, notifi
 
     // 4) Scoped invitation preparation stores hashed token only and suppresses email delivery
     const inv = await prepareScopedFoundingInvitation({
-      inquiryId: wlBody.inquiryId,
+      inquiryId: wlDb.id,
       organizationKey: `org-${tag}`,
       actorUserId: null,
       actorName: "Platform Owner",

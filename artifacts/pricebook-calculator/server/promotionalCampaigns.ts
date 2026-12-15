@@ -615,11 +615,15 @@ export function registerPromotionalCampaignRoutes(app: Express) {
       const { rows: enrollments } = await pool.query(`SELECT id, campaign_id, campaign_version_id, organization_key, workspace_id, inquiry_id, state, plan_id, billing_interval, additional_tenants, invitation_expires_at, reservation_expires_at, stripe_subscription_id, promo_starts_at, promo_expires_at, standard_amount_cents, discount_amount_cents, net_amount_cents, created_at, updated_at FROM promotional_enrollments ORDER BY created_at DESC LIMIT 200`);
       const { rows: audit } = await pool.query(`SELECT * FROM promotional_audit_log ORDER BY created_at DESC LIMIT 100`);
 
+      const { resolveInquiryEnvironment } = await import("./salesInquiries");
+      const currentEnv = resolveInquiryEnvironment();
       const { rows: [waitlistStats] } = await pool.query(
         `SELECT
            COUNT(*) FILTER (WHERE inquiry_type = 'founding_customer')::int AS total_waitlist,
            COUNT(*) FILTER (WHERE inquiry_type = 'founding_customer' AND qualification_status = 'qualified')::int AS qualified_orgs
-         FROM sales_inquiries`,
+         FROM sales_inquiries
+         WHERE environment = $1`,
+        [currentEnv],
       );
 
       const redeemed = enrollments.filter((e: any) => e.state === "redeemed");

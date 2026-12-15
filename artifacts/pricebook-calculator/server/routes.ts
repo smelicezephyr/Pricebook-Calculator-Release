@@ -187,10 +187,8 @@ export async function registerRoutes(
   // and live read-only launch flags (never exposes credentials or activates Stripe Checkout).
   app.get("/api/public/pricing", async (_req, res) => {
     try {
-      const { rows: [launch] } = await pool.query(
-        `SELECT public_registration_open, customer_checkout_enabled, live_billing_enabled, production_enforcement_enabled
-         FROM billing_launch_state WHERE id = 1`,
-      );
+      const { evaluateFoundingWaitlistAvailability } = await import("./salesInquiries");
+      const availability = await evaluateFoundingWaitlistAvailability();
       res.setHeader("Cache-Control", "no-store");
       res.json({
         catalogVersion: COMMERCIAL_CATALOG_VERSION,
@@ -199,10 +197,14 @@ export async function registerRoutes(
         guidedOnboarding: GUIDED_ONBOARDING_POLICY,
         faqs: COMMERCIAL_PRICING_FAQS,
         launch: {
-          publicRegistrationOpen: Boolean(launch?.public_registration_open),
-          customerCheckoutEnabled: Boolean(launch?.customer_checkout_enabled),
-          liveBillingEnabled: Boolean(launch?.live_billing_enabled),
-          productionEnforcementEnabled: Boolean(launch?.production_enforcement_enabled),
+          publicRegistrationOpen: availability.otherCommercialFlags.publicRegistrationOpen,
+          publicWaitlistOpen: availability.publicWaitlistOpen,
+          customerCheckoutEnabled: availability.otherCommercialFlags.customerCheckoutEnabled,
+          liveBillingEnabled: availability.otherCommercialFlags.liveBillingEnabled,
+          productionEnforcementEnabled: availability.otherCommercialFlags.productionEnforcementEnabled,
+        },
+        waitlist: {
+          foundingOpen: availability.foundingWaitlistOpen,
         },
       });
     } catch (err: any) {

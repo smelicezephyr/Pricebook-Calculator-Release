@@ -1,0 +1,790 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { readFileSync } from "node:fs";
+import express from "express";
+import { pool } from "./db";
+import {
+  FOUNDING_PUBLIC_ACK_MESSAGE,
+  PUBLIC_WAITLIST_DISCLOSURE_VERSION,
+  evaluateFoundingWaitlistAvailability,
+  registerSalesInquiries,
+  resetInquiryRateLimitsForTests,
+  setInquiryEnvironmentForTests,
+  setInquiryNotificationHookForTests,
+  setInquiryRateLimitClockForTests,
+  setInquiryRateLimitConfigForTests,
+} from "./salesInquiries";
+import { FOUNDING_CAMPAIGN_KEY } from "@shared/billing";
+import { reserveFoundingMembership } from "./promotionalCampaigns";
+
+function createTestServer(opts: { trustProxy?: boolean } = {}) {
+  const app = express();
+  if (opts.trustProxy) {
+    app.set("trust proxy", 1);
+  }
+  app.use(
+    express.json({
+      limit: "25mb",
+      verify: (req: any, _res, buf) => {
+        req.rawBody = buf;
+      },
+    }),
+  );
+  // Gracefully catch malformed JSON just like production error middleware
+  app.use((err: any, _req: any, res: any, next: any) => {
+    if (err?.type === "entity.parse.failed") {
+      return res.status(400).json({ code: "invalid_json", message: "Malformed JSON request body." });
+    }
+    next(err);
+  });
+  app.use((req: any, _res, next) => {
+    const role = req.headers["x-test-role"];
+    req.session = { platformCsrf: "test-csrf-token" };
+    if (role === "super_admin") {
+      req.isAuthenticated = () => true;
+      req.user = { id: null, name: "Platform Owner", email: "owner@example.invalid", platformRole: "super_admin", appStatus: "active" };
+    } else if (role === "customer") {
+      req.isAuthenticated = () => true;
+      req.user = { id: null, name: "Customer User", email: "cust@example.invalid", platformRole: "none", appStatus: "active" };
+    } else {
+      req.isAuthenticated = () => false;
+    }
+    next();
+  });
+  registerSalesInquiries(app);
+  const server = http.createServer(app);
+  return {
+    app,
+    server,
+    async listen(): Promise<string> {
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      const addr = server.address() as any;
+      return `http://127.0.0.1:${addr.port}`;
+    },
+    async close(): Promise<void> {
+      await new Promise<void>((r) => server.close(() => r()));
+    },
+  };
+}
+
+function validFoundingPayload(overrides: Record<string, unknown> = {}) {
+  return {
+    inquiryType: "founding_customer",
+    firstName: "Taylor",
+    lastName: "Brooks",
+    businessEmail: "Taylor.Brooks@AcmeHVAC.example.invalid",
+    companyName: "Acme HVAC Services",
+    jobTitle: "Operations Director",
+    tenantCountLabel: "2–3 locations",
+    interestedPlanId: "growth",
+    preferredInterval: "annual",
+    additionalProTenants: 0,
+    annualRevenueRange: "$2M–$10M",
+    requirements: "Looking to standardize install and repair pricing across 3 branches.",
+    contactConsent: true,
+    marketingConsent: false,
+    websiteTrap: "",
+    ...overrides,
+  };
+}
+
+async function resetWaitlistFixtures() {
+  setInquiryEnvironmentForTests(null);
+  setInquiryRateLimitClockForTests(null);
+  setInquiryRateLimitConfigForTests(null);
+  setInquiryNotificationHookForTests(null);
+  await resetInquiryRateLimitsForTests();
+  await pool.query("DELETE FROM sales_inquiry_audit");
+  await pool.query("DELETE FROM sales_inquiries");
+  await pool.query("DELETE FROM promotional_enrollments");
+  await pool.query("DELETE FROM billing_audit_logs WHERE action = 'waitlist.availability_updated'");
+  await pool.query(
+    `INSERT INTO billing_launch_state (id, public_registration_open, public_waitlist_open, customer_checkout_enabled, live_billing_enabled, production_enforcement_enabled)
+     VALUES (1, false, false, false, false, false)
+     ON CONFLICT (id) DO UPDATE SET
+       public_registration_open = false,
+       public_waitlist_open = false,
+       customer_checkout_enabled = false,
+       live_billing_enabled = false,
+       production_enforcement_enabled = false`,
+  );
+  await pool.query(
+    `UPDATE promotional_campaigns
+        SET lifecycle_state = 'approved', waitlist_enabled = true
+      WHERE campaign_key = $1`,
+    [FOUNDING_CAMPAIGN_KEY],
+  );
+}
+
+test("6G3B-01..07. Waitlist availability defaults, fail-closed, precedence, audit, and Enterprise/Partner independence", async () => {
+  await resetWaitlistFixtures();
+  const srv = createTestServer({ trustProxy: true });
+  const base = await srv.listen();
+
+  try {
+    // 1. Waitlist closed by default
+    const defAvail = await evaluateFoundingWaitlistAvailability();
+    assert.equal(defAvail.configLoaded, true);
+    assert.equal(defAvail.publicWaitlistOpen, false);
+    assert.equal(defAvail.foundingWaitlistOpen, false);
+    assert.deepEqual(defAvail.otherCommercialFlags, {
+      publicRegistrationOpen: false,
+      customerCheckoutEnabled: false,
+      liveBillingEnabled: false,
+      productionEnforcementEnabled: false,
+    });
+
+    // 4. Closed waitlist rejects Founding Customer submissions
+    const closedRes = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(validFoundingPayload()),
+    });
+    assert.equal(closedRes.status, 403);
+    assert.equal((await closedRes.json()).code, "waitlist_closed");
+
+    // 7. Enterprise and Consultant Partner inquiries remain independent when Founding waitlist is closed
+    const entRes = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        inquiryType: "enterprise",
+        firstName: "Morgan",
+        lastName: "Lee",
+        businessEmail: "morgan@ent-group.example.invalid",
+        companyName: "Enterprise Holdings LLC",
+        tenantCountLabel: "11–25 locations",
+        requirements: "Multi-brand enterprise pricing governance across 15 HVAC locations.",
+      }),
+    });
+    assert.equal(entRes.status, 202);
+
+    const partRes = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        inquiryType: "consultant_partner",
+        firstName: "Casey",
+        lastName: "Diaz",
+        businessEmail: "casey@advisory.example.invalid",
+        companyName: "Trade Margin Advisory",
+        currentClientTenants: 4,
+        requirements: "Consulting firm supporting 4 independent ServiceTitan plumbing contractors.",
+      }),
+    });
+    assert.equal(partRes.status, 202);
+
+    // 2. Missing waitlist configuration fails closed
+    await pool.query("DELETE FROM billing_launch_state WHERE id = 1");
+    const missingAvail = await evaluateFoundingWaitlistAvailability();
+    assert.equal(missingAvail.configLoaded, false);
+    assert.equal(missingAvail.foundingWaitlistOpen, false);
+    const missingRes = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(validFoundingPayload()),
+    });
+    assert.equal(missingRes.status, 403);
+
+    // Restore row and open public_waitlist_open via Super Admin API
+    await resetWaitlistFixtures();
+
+    // 22. Unauthorized admin requests rejected
+    const unauthGet = await fetch(`${base}/api/platform-admin/waitlist/availability`);
+    assert.equal(unauthGet.status, 401);
+    const custPatch = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", "x-test-role": "customer", "x-platform-csrf": "test-csrf-token" },
+      body: JSON.stringify({ publicWaitlistOpen: true, reason: "Unauthorized attempt" }),
+    });
+    assert.equal(custPatch.status, 403);
+    const custInq = await fetch(`${base}/api/platform-admin/inquiries`, {
+      headers: { "x-test-role": "customer" },
+    });
+    assert.equal(custInq.status, 403);
+
+    // 3 & 23. Super Admin opens public_waitlist_open -> audited, other 4 commercial flags remain false
+    const openRes = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        "origin": base,
+        "x-test-role": "super_admin",
+        "x-platform-csrf": "test-csrf-token",
+      },
+      body: JSON.stringify({ publicWaitlistOpen: true, reason: "Authorized Phase 6G.3B verification toggle" }),
+    });
+    assert.equal(openRes.status, 200);
+    const openBody = await openRes.json();
+    assert.equal(openBody.availability.publicWaitlistOpen, true);
+    assert.equal(openBody.availability.foundingWaitlistOpen, true);
+    assert.deepEqual(openBody.availability.otherCommercialFlags, {
+      publicRegistrationOpen: false,
+      customerCheckoutEnabled: false,
+      liveBillingEnabled: false,
+      productionEnforcementEnabled: false,
+    });
+
+    const { rows: [auditRow] } = await pool.query(
+      `SELECT action, reason, "before", "after", created_at FROM billing_audit_logs WHERE action = 'waitlist.availability_updated' ORDER BY id DESC LIMIT 1`,
+    );
+    assert.ok(auditRow, "Availability change must write an audit record");
+    assert.equal(auditRow.before.publicWaitlistOpen, false);
+    assert.equal(auditRow.after.publicWaitlistOpen, true);
+    assert.equal(auditRow.reason, "Authorized Phase 6G.3B verification toggle");
+    assert.ok(auditRow.created_at);
+
+    // 5 & 32. Open waitlist accepts valid Founding Customer submission with enumeration-safe acknowledgment
+    const okRes = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(validFoundingPayload()),
+    });
+    assert.equal(okRes.status, 202);
+    const okBody = await okRes.json();
+    assert.deepEqual(okBody, {
+      accepted: true,
+      message: FOUNDING_PUBLIC_ACK_MESSAGE,
+    });
+    assert.equal("inquiryId" in okBody, false, "Must never expose internal inquiryId");
+    assert.equal("duplicate" in okBody, false, "Must never expose duplicate flag");
+    assert.equal("status" in okBody, false, "Must never expose internal prospect status");
+
+    const { rows: [stored] } = await pool.query(
+      `SELECT business_email, contact_consent, marketing_consent, consent_recorded_at, disclosure_version, environment
+         FROM sales_inquiries WHERE inquiry_type = 'founding_customer' LIMIT 1`,
+    );
+    assert.equal(stored.business_email, "taylor.brooks@acmehvac.example.invalid");
+    assert.equal(stored.contact_consent, true);
+    assert.equal(stored.marketing_consent, false);
+    assert.ok(stored.consent_recorded_at);
+    assert.equal(stored.disclosure_version, PUBLIC_WAITLIST_DISCLOSURE_VERSION);
+    assert.equal(stored.environment, "development");
+
+    // 6. Campaign-specific closure prevents Founding Customer submissions even when global public_waitlist_open is true
+    await pool.query(
+      `UPDATE promotional_campaigns SET waitlist_enabled = false WHERE campaign_key = $1`,
+      [FOUNDING_CAMPAIGN_KEY],
+    );
+    const campClosedRes = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(validFoundingPayload({ businessEmail: "other@acmehvac.example.invalid" })),
+    });
+    assert.equal(campClosedRes.status, 403);
+    assert.equal((await campClosedRes.json()).code, "waitlist_closed");
+  } finally {
+    await srv.close();
+  }
+});
+
+test("6G3B-08..13. Input validation, consent, size limits, malformed JSON, XSS, and mass-assignment protection", async () => {
+  await resetWaitlistFixtures();
+  await pool.query("UPDATE billing_launch_state SET public_waitlist_open = true WHERE id = 1");
+  setInquiryRateLimitConfigForTests({ maxPerIp: 50, maxPerEmail: 50, windowSeconds: 900 });
+
+  const srv = createTestServer({ trustProxy: true });
+  const base = await srv.listen();
+
+  try {
+    // 8. Invalid inquiry type rejected
+    const badType = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(validFoundingPayload({ inquiryType: "free_enterprise_backdoor" })),
+    });
+    assert.equal(badType.status, 400);
+    assert.equal((await badType.json()).code, "invalid_inquiry_type");
+
+    // 9. Invalid emails rejected
+    for (const badEmail of ["not-an-email", "a@b", "bad<script>@example.com", "user@domain..com", "a\r\nb@example.com"]) {
+      const r = await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(validFoundingPayload({ businessEmail: badEmail })),
+      });
+      assert.equal(r.status, 400, `Expected 400 for invalid email '${badEmail}'`);
+    }
+
+    // 10. Missing required contact consent rejected
+    const noConsent = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(validFoundingPayload({ contactConsent: false })),
+    });
+    assert.equal(noConsent.status, 400);
+
+    // 11. Oversized request (> 16 KB) rejected with 413 & unsupported content-type rejected with 415
+    const bigRes = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(validFoundingPayload({ requirements: "A".repeat(20_000) })),
+    });
+    assert.equal(bigRes.status, 413);
+    assert.equal((await bigRes.json()).code, "payload_too_large");
+
+    const badCt = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: "hello",
+    });
+    assert.equal(badCt.status, 415);
+
+    // 12. Malformed JSON, array body, and XSS script payloads rejected
+    const badJson = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{not valid json",
+    });
+    assert.equal(badJson.status, 400);
+
+    const arrBody = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify([validFoundingPayload()]),
+    });
+    assert.equal(arrBody.status, 400);
+
+    const xssRes = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(validFoundingPayload({ companyName: "<script>alert(1)</script> HVAC" })),
+    });
+    assert.equal(xssRes.status, 400);
+
+    // 13 & 19. Protected-field mass assignment & environment override rejected
+    const protectedPayloads = [
+      { status: "won" },
+      { qualificationStatus: "qualified" },
+      { environment: "production" },
+      { campaignId: 999 },
+      { internalNotes: "Injected admin note" },
+      { promotionalAllocation: true },
+      { linkedWorkspaceId: 1 },
+    ];
+    for (const extra of protectedPayloads) {
+      const r = await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(validFoundingPayload(extra)),
+      });
+      assert.equal(r.status, 400, `Expected 400 for protected field ${Object.keys(extra)[0]}`);
+      assert.equal((await r.json()).code, "protected_field_rejected");
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+test("6G3B-14..15. Enumeration-safe duplicates, concurrent duplicate safety, and non-merging legitimate cases", async () => {
+  await resetWaitlistFixtures();
+  await pool.query("UPDATE billing_launch_state SET public_waitlist_open = true WHERE id = 1");
+  setInquiryRateLimitConfigForTests({ maxPerIp: 50, maxPerEmail: 50, windowSeconds: 900 });
+
+  const srv = createTestServer({ trustProxy: true });
+  const base = await srv.listen();
+
+  try {
+    // 14. First submission + duplicate submission return identical enumeration-safe response
+    const first = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(validFoundingPayload()),
+    });
+    assert.equal(first.status, 202);
+    const firstBody = await first.json();
+
+    // Mark record as reviewed/qualified with internal notes to verify duplicate NEVER overwrites it
+    await pool.query(
+      `UPDATE sales_inquiries SET status = 'qualified', internal_notes = 'Reviewed by owner' WHERE business_email = 'taylor.brooks@acmehvac.example.invalid'`,
+    );
+
+    const dup = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(validFoundingPayload({ firstName: "Overwritten", requirements: "Attempt to overwrite" })),
+    });
+    assert.equal(dup.status, 202);
+    const dupBody = await dup.json();
+    assert.deepEqual(dupBody, firstBody, "New and duplicate submissions must return identical public acknowledgments");
+
+    const { rows: [preserved] } = await pool.query(
+      `SELECT first_name, status, internal_notes, duplicate_submission_count
+         FROM sales_inquiries WHERE business_email = 'taylor.brooks@acmehvac.example.invalid'`,
+    );
+    assert.equal(preserved.first_name, "Taylor", "Duplicate must not overwrite existing prospect name");
+    assert.equal(preserved.status, "qualified", "Duplicate must not overwrite reviewed status");
+    assert.equal(preserved.internal_notes, "Reviewed by owner", "Duplicate must not overwrite internal notes");
+    assert.equal(preserved.duplicate_submission_count, 1);
+
+    // Distinct legitimate cases are NOT merged:
+    // (a) Second employee at same organization
+    const emp2 = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(validFoundingPayload({ firstName: "Jordan", businessEmail: "jordan@acmehvac.example.invalid" })),
+    });
+    assert.equal(emp2.status, 202);
+
+    // (b) Two distinct companies using personal gmail.com domain are NOT merged by domain
+    const gmail1 = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(validFoundingPayload({ businessEmail: "owner1@gmail.com", companyName: "Northside Plumbing" })),
+    });
+    const gmail2 = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(validFoundingPayload({ businessEmail: "owner2@gmail.com", companyName: "Southside Heating" })),
+    });
+    assert.equal(gmail1.status, 202);
+    assert.equal(gmail2.status, 202);
+
+    // (c) Same contact submitting a distinct inquiry type (Enterprise) is preserved separately
+    const entSame = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        inquiryType: "enterprise",
+        firstName: "Taylor",
+        lastName: "Brooks",
+        businessEmail: "taylor.brooks@acmehvac.example.invalid",
+        companyName: "Acme HVAC Services",
+        tenantCountLabel: "11–25 locations",
+        requirements: "Also exploring Enterprise multi-brand deployment.",
+      }),
+    });
+    assert.equal(entSame.status, 202);
+
+    const { rows: [cnt] } = await pool.query(`SELECT COUNT(*)::int AS c FROM sales_inquiries`);
+    assert.equal(cnt.c, 5, "All 5 distinct legitimate records must be preserved separately");
+
+    // 15. Concurrent duplicate submissions (5 parallel requests) -> exactly 1 row, 0 DB errors
+    const racePayload = validFoundingPayload({
+      businessEmail: "race@concurrent-hvac.example.invalid",
+      companyName: "Concurrent HVAC Co",
+    });
+    const raceResponses = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        fetch(`${base}/api/public/inquiries`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(racePayload),
+        }),
+      ),
+    );
+    for (const r of raceResponses) {
+      assert.equal(r.status, 202);
+      const b = await r.json();
+      assert.deepEqual(b, { accepted: true, message: FOUNDING_PUBLIC_ACK_MESSAGE });
+    }
+    const { rows: raceRows } = await pool.query(
+      `SELECT id, duplicate_submission_count FROM sales_inquiries WHERE business_email = 'race@concurrent-hvac.example.invalid'`,
+    );
+    assert.equal(raceRows.length, 1);
+    assert.equal(raceRows[0].duplicate_submission_count, 4);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("6G3B-16..18. Durable multi-instance rate limiting, window expiration, and spoofed X-Forwarded-For resistance", async () => {
+  await resetWaitlistFixtures();
+  await pool.query("UPDATE billing_launch_state SET public_waitlist_open = true WHERE id = 1");
+
+  let fakeNow = Date.UTC(2026, 3, 15, 12, 0, 0);
+  setInquiryRateLimitClockForTests(() => fakeNow);
+  setInquiryRateLimitConfigForTests({ windowSeconds: 60, maxPerIp: 3, maxPerEmail: 10 });
+
+  // Two completely independent Express app instances sharing PostgreSQL
+  const srvA = createTestServer({ trustProxy: true });
+  const srvB = createTestServer({ trustProxy: true });
+  const baseA = await srvA.listen();
+  const baseB = await srvB.listen();
+
+  try {
+    // 16 & 18. Send 2 requests to Instance A and 1 to Instance B with DIFFERENT spoofed leftmost X-Forwarded-For headers
+    // Express trust proxy=1 trusts only the rightmost hop (203.0.113.42), ignoring attacker-prepended IPs
+    for (let i = 0; i < 3; i++) {
+      const targetBase = i < 2 ? baseA : baseB;
+      const r = await fetch(`${targetBase}/api/public/inquiries`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": `198.51.100.${i + 1}, 203.0.113.42`,
+        },
+        body: JSON.stringify(validFoundingPayload({ businessEmail: `rl-${i}@example.invalid`, companyName: `Co ${i}` })),
+      });
+      assert.equal(r.status, 202, `Request ${i + 1} within limit should succeed`);
+    }
+
+    // 4th request to Instance B with yet another spoofed leftmost XFF must be rate-limited (429)
+    const blocked = await fetch(`${baseB}/api/public/inquiries`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": "192.0.2.99, 203.0.113.42",
+      },
+      body: JSON.stringify(validFoundingPayload({ businessEmail: "rl-blocked@example.invalid", companyName: "Co Blocked" })),
+    });
+    assert.equal(blocked.status, 429);
+    assert.ok(Number(blocked.headers.get("retry-after")) >= 1);
+    const blockedBody = await blocked.json();
+    assert.equal(blockedBody.code, "rate_limited");
+    assert.equal("inquiryId" in blockedBody, false);
+
+    // Verify raw IP address is NEVER stored in public_inquiry_rate_limits
+    const { rows: rlRows } = await pool.query(`SELECT scope_key FROM public_inquiry_rate_limits`);
+    assert.ok(rlRows.length >= 1);
+    for (const row of rlRows) {
+      assert.equal(row.scope_key.includes("203.0.113.42"), false, "Raw IP must never be persisted");
+      assert.match(row.scope_key, /^[a-f0-9]{64}$/, "Rate limit key must be a SHA-256 HMAC digest");
+    }
+
+    // 17. Advance clock past the 60-second expiration window -> submission succeeds and expired buckets pruned
+    fakeNow += 61_000;
+    const afterExpiry = await fetch(`${baseA}/api/public/inquiries`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": "203.0.113.42",
+      },
+      body: JSON.stringify(validFoundingPayload({ businessEmail: "rl-after@example.invalid", companyName: "Co After" })),
+    });
+    assert.equal(afterExpiry.status, 202);
+
+    const { rows: [expiredRemaining] } = await pool.query(
+      `SELECT COUNT(*)::int AS c FROM public_inquiry_rate_limits WHERE expires_at <= $1`,
+      [new Date(fakeNow)],
+    );
+    assert.equal(expiredRemaining.c, 0, "Expired rate-limit records must be pruned");
+  } finally {
+    setInquiryRateLimitClockForTests(null);
+    setInquiryRateLimitConfigForTests(null);
+    await srvA.close();
+    await srvB.close();
+  }
+});
+
+test("6G3B-20..21. Development and production environment isolation & environment-scoped admin queries", async () => {
+  await resetWaitlistFixtures();
+  await pool.query("UPDATE billing_launch_state SET public_waitlist_open = true WHERE id = 1");
+  setInquiryRateLimitConfigForTests({ maxPerIp: 50, maxPerEmail: 50, windowSeconds: 900 });
+
+  const srv = createTestServer({ trustProxy: true });
+  const base = await srv.listen();
+
+  try {
+    // Submit same contact in development
+    setInquiryEnvironmentForTests("development");
+    const devRes = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(validFoundingPayload({ businessEmail: "shared@iso-hvac.example.invalid", companyName: "Iso HVAC" })),
+    });
+    assert.equal(devRes.status, 202);
+
+    // Submit same contact in production -> must NOT collide with development row
+    setInquiryEnvironmentForTests("production");
+    const prodRes = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(validFoundingPayload({ businessEmail: "shared@iso-hvac.example.invalid", companyName: "Iso HVAC" })),
+    });
+    assert.equal(prodRes.status, 202);
+
+    // Admin query in production sees ONLY production row
+    const prodAdminRes = await fetch(`${base}/api/platform-admin/inquiries`, {
+      headers: { "x-test-role": "super_admin" },
+    });
+    assert.equal(prodAdminRes.status, 200);
+    const prodAdmin = await prodAdminRes.json();
+    assert.equal(prodAdmin.environment, "production");
+    assert.equal(prodAdmin.counts.total, 1);
+    assert.equal(prodAdmin.inquiries.length, 1);
+    assert.equal(prodAdmin.inquiries[0].environment, "production");
+    const prodId = prodAdmin.inquiries[0].id;
+
+    // Switch back to development -> admin sees ONLY development row and CANNOT patch production row ID
+    setInquiryEnvironmentForTests("development");
+    const devAdminRes = await fetch(`${base}/api/platform-admin/inquiries`, {
+      headers: { "x-test-role": "super_admin" },
+    });
+    const devAdmin = await devAdminRes.json();
+    assert.equal(devAdmin.environment, "development");
+    assert.equal(devAdmin.counts.total, 1);
+    assert.equal(devAdmin.inquiries[0].environment, "development");
+    assert.notEqual(devAdmin.inquiries[0].id, prodId);
+
+    const crossEnvPatch = await fetch(`${base}/api/platform-admin/inquiries/${prodId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", "x-test-role": "super_admin" },
+      body: JSON.stringify({ status: "contacted" }),
+    });
+    assert.equal(crossEnvPatch.status, 404, "Admin PATCH in development must not access production inquiry ID");
+  } finally {
+    setInquiryEnvironmentForTests(null);
+    await srv.close();
+  }
+});
+
+test("6G3B-24..31. Zero prohibited side effects, >25 waitlist capacity, and preserved 25th/26th allocation ceiling", async () => {
+  await resetWaitlistFixtures();
+  await pool.query("UPDATE billing_launch_state SET public_waitlist_open = true WHERE id = 1");
+  setInquiryRateLimitConfigForTests({ maxPerIp: 100, maxPerEmail: 100, windowSeconds: 900 });
+
+  const srv = createTestServer({ trustProxy: true });
+  const base = await srv.listen();
+
+  try {
+    const beforeCounts = await pool.query(`
+      SELECT
+        (SELECT COUNT(*)::int FROM users) AS users,
+        (SELECT COUNT(*)::int FROM workspaces) AS workspaces,
+        (SELECT COUNT(*)::int FROM tenants) AS tenants,
+        (SELECT COUNT(*)::int FROM promotional_enrollments) AS enrollments,
+        (SELECT COUNT(*)::int FROM billing_workspace_subscriptions) AS subs,
+        (SELECT COUNT(*)::int FROM notification_outbox WHERE state IN ('accepted', 'delivered')) AS real_emails
+    `);
+
+    // 30. Submit 28 legitimate prospective organizations (> 25) to prove waitlist is NOT capped at 25
+    for (let i = 1; i <= 28; i++) {
+      const r = await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(
+          validFoundingPayload({
+            firstName: `Owner${i}`,
+            lastName: "Contractor",
+            businessEmail: `org${i}@contractor${i}.example.invalid`,
+            companyName: `Contractor Co ${i}`,
+          }),
+        ),
+      });
+      assert.equal(r.status, 202, `Waitlist submission #${i} must succeed`);
+    }
+
+    const { rows: [wlCount] } = await pool.query(
+      `SELECT COUNT(*)::int AS c FROM sales_inquiries WHERE inquiry_type = 'founding_customer'`,
+    );
+    assert.equal(wlCount.c, 28, "Waitlist must accept more than 25 legitimate prospective organizations");
+
+    // 24..29. Verify ZERO prohibited side effects occurred
+    const afterCounts = await pool.query(`
+      SELECT
+        (SELECT COUNT(*)::int FROM users) AS users,
+        (SELECT COUNT(*)::int FROM workspaces) AS workspaces,
+        (SELECT COUNT(*)::int FROM tenants) AS tenants,
+        (SELECT COUNT(*)::int FROM promotional_enrollments) AS enrollments,
+        (SELECT COUNT(*)::int FROM billing_workspace_subscriptions) AS subs,
+        (SELECT COUNT(*)::int FROM notification_outbox WHERE state IN ('accepted', 'delivered')) AS real_emails
+    `);
+    assert.deepEqual(afterCounts.rows[0], beforeCounts.rows[0], "Waitlist submissions must not create users, workspaces, tenants, allocations, subscriptions, or send real emails");
+    assert.equal(process.env.EMAIL_DELIVERY_MODE, "suppressed");
+
+    // 31. Verify existing 25th/26th promotional allocation boundary remains strictly enforced
+    const { rows: [camp] } = await pool.query(
+      `SELECT id FROM promotional_campaigns WHERE campaign_key = $1`,
+      [FOUNDING_CAMPAIGN_KEY],
+    );
+    const { rows: [ver] } = await pool.query(
+      `SELECT id FROM promotional_campaign_versions WHERE campaign_id = $1 AND state = 'approved' ORDER BY version_number DESC LIMIT 1`,
+      [camp.id],
+    );
+    for (let i = 1; i <= 24; i++) {
+      await pool.query(
+        `INSERT INTO promotional_enrollments (campaign_id, campaign_version_id, organization_key, state, plan_id, billing_interval)
+         VALUES ($1, $2, $3, 'redeemed', 'growth', 'annual')`,
+        [camp.id, ver.id, `boundary-org-${i}`],
+      );
+    }
+
+    const slot25 = await reserveFoundingMembership({
+      organizationKey: "boundary-org-25",
+      planId: "growth",
+      billingInterval: "annual",
+    });
+    assert.equal(slot25.reserved, true, "25th qualifying organization must succeed");
+    assert.equal(slot25.remainingCapacity, 0);
+
+    const slot26 = await reserveFoundingMembership({
+      organizationKey: "boundary-org-26",
+      planId: "growth",
+      billingInterval: "annual",
+    });
+    assert.equal(slot26.reserved, false, "26th qualifying organization must be rejected");
+    assert.equal(slot26.code, "campaign_capacity_exhausted");
+    assert.equal(slot26.remainingCapacity, 0);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("6G3B-33. Forward migration 0011 is idempotent and upgrades prior schema while preserving existing rows", async () => {
+  const schemaName = `p6g3b_mig_${process.pid}`;
+  const sql0008 = readFileSync(new URL("../migrations/0008_phase6_sales_inquiries_and_managed_item_lifecycle.sql", import.meta.url), "utf8");
+  const sql0009 = readFileSync(new URL("../migrations/0009_phase6b_founding_campaigns_and_waitlist.sql", import.meta.url), "utf8");
+  const sql0011 = readFileSync(new URL("../migrations/0011_phase6g3b_secure_public_waitlist.sql", import.meta.url), "utf8");
+
+  const client = await pool.connect();
+  try {
+    await client.query(`DROP SCHEMA IF EXISTS ${schemaName} CASCADE`);
+    await client.query(`CREATE SCHEMA ${schemaName}`);
+    await client.query(`SET search_path TO ${schemaName}`);
+
+    // Minimal prerequisite tables matching prior schema before 0011
+    await client.query(`
+      CREATE TABLE users (id serial PRIMARY KEY);
+      CREATE TABLE workspaces (id serial PRIMARY KEY);
+      CREATE TABLE managed_pricebook_items (id serial PRIMARY KEY, workspace_id integer, tenant_id integer, status text);
+      CREATE TABLE billing_launch_state (
+        id integer PRIMARY KEY,
+        public_registration_open boolean NOT NULL DEFAULT false,
+        customer_checkout_enabled boolean NOT NULL DEFAULT false,
+        live_billing_enabled boolean NOT NULL DEFAULT false,
+        production_enforcement_enabled boolean NOT NULL DEFAULT false
+      );
+      INSERT INTO billing_launch_state (id) VALUES (1);
+    `);
+    await client.query(sql0008);
+    await client.query(sql0009);
+
+    // Seed a pre-existing inquiry row prior to 0011
+    await client.query(`
+      INSERT INTO sales_inquiries (inquiry_type, status, first_name, last_name, business_email, company_name, requirements, dedup_hash)
+      VALUES ('enterprise', 'qualified', 'Legacy', 'Lead', 'legacy@example.invalid', 'Legacy Corp', 'Prior record must survive', 'legacy-hash-1')
+    `);
+
+    // Apply 0011 twice to prove forward upgrade + repeatability
+    await client.query(sql0011);
+    await client.query(sql0011);
+
+    const { rows: [launch] } = await client.query(`SELECT public_waitlist_open FROM billing_launch_state WHERE id = 1`);
+    assert.equal(launch.public_waitlist_open, false, "public_waitlist_open must default closed");
+
+    const { rows: [preserved] } = await client.query(`SELECT first_name, status, environment, marketing_consent FROM sales_inquiries WHERE dedup_hash = 'legacy-hash-1'`);
+    assert.equal(preserved.first_name, "Legacy");
+    assert.equal(preserved.status, "qualified");
+    assert.equal(preserved.environment, "development");
+    assert.equal(preserved.marketing_consent, false);
+
+    const { rows: [rlTbl] } = await client.query(
+      `SELECT COUNT(*)::int AS c FROM information_schema.tables WHERE table_schema = $1 AND table_name = 'public_inquiry_rate_limits'`,
+      [schemaName],
+    );
+    assert.equal(rlTbl.c, 1);
+  } finally {
+    await client.query(`SET search_path TO public`).catch(() => {});
+    await client.query(`DROP SCHEMA IF EXISTS ${schemaName} CASCADE`).catch(() => {});
+    client.release();
+  }
+});
+
+test.after(async () => {
+  setInquiryEnvironmentForTests(null);
+  setInquiryRateLimitClockForTests(null);
+  setInquiryRateLimitConfigForTests(null);
+  setInquiryNotificationHookForTests(null);
+  await pool.end();
+});

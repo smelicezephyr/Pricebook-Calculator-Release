@@ -270,7 +270,7 @@ test("P6-4 (P5-005 & P5-006). Enterprise & Consultant Partner inquiry capture, s
     assert.equal(computePartnerEstimateMonthlyCents(0), 39900);
     assert.equal(computePartnerEstimateMonthlyCents(5), 77400);
 
-    // 1) Enterprise inquiry submission (signed out)
+    // 1) Enterprise inquiry submission (signed out) — enumeration-safe 202 acknowledgment
     const entRes = await fetch(`${base}/api/public/inquiries`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.10" },
@@ -286,12 +286,19 @@ test("P6-4 (P5-005 & P5-006). Enterprise & Consultant Partner inquiry capture, s
         requirements: "Centralized margin governance across 14 HVAC and plumbing ServiceTitan tenants.",
       }),
     });
-    assert.equal(entRes.status, 201);
+    assert.equal(entRes.status, 202);
     const entBody = await entRes.json();
-    createdIds.push(entBody.inquiryId);
-    assert.equal(entBody.status, "new");
+    assert.equal(entBody.accepted, true);
+    assert.equal("inquiryId" in entBody, false, "Public response must not expose internal inquiryId");
+    const { rows: [entDb] } = await pool.query(
+      `SELECT id, status FROM sales_inquiries WHERE business_email = $1`,
+      [`${tag}-ent@example.invalid`],
+    );
+    assert.ok(entDb);
+    createdIds.push(entDb.id);
+    assert.equal(entDb.status, "new");
 
-    // 2) Duplicate submission within 15 minutes returns duplicate: true without creating a second row
+    // 2) Duplicate submission returns identical enumeration-safe 202 without creating a second row
     const dupRes = await fetch(`${base}/api/public/inquiries`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.10" },
@@ -307,8 +314,15 @@ test("P6-4 (P5-005 & P5-006). Enterprise & Consultant Partner inquiry capture, s
         requirements: "Centralized margin governance across 14 HVAC and plumbing ServiceTitan tenants.",
       }),
     });
-    assert.equal(dupRes.status, 200);
-    assert.equal((await dupRes.json()).duplicate, true);
+    assert.equal(dupRes.status, 202);
+    const dupBody = await dupRes.json();
+    assert.equal("duplicate" in dupBody, false, "Public response must not disclose duplicate status");
+    const { rows: [dupCheck] } = await pool.query(
+      `SELECT COUNT(*)::int AS cnt, MAX(duplicate_submission_count)::int AS dup_cnt FROM sales_inquiries WHERE business_email = $1`,
+      [`${tag}-ent@example.invalid`],
+    );
+    assert.equal(dupCheck.cnt, 1);
+    assert.equal(dupCheck.dup_cnt, 1);
 
     // 3) Consultant Partner inquiry submission (signed out)
     const partRes = await fetch(`${base}/api/public/inquiries`, {
@@ -326,9 +340,13 @@ test("P6-4 (P5-005 & P5-006). Enterprise & Consultant Partner inquiry capture, s
         requirements: "Managing pricebook calibration for 6 independent plumbing contractors.",
       }),
     });
-    assert.equal(partRes.status, 201);
-    const partBody = await partRes.json();
-    createdIds.push(partBody.inquiryId);
+    assert.equal(partRes.status, 202);
+    const { rows: [partDb] } = await pool.query(
+      `SELECT id FROM sales_inquiries WHERE business_email = $1`,
+      [`${tag}-partner@example.invalid`],
+    );
+    assert.ok(partDb);
+    createdIds.push(partDb.id);
     assert.equal(notifications.length, 2, "Mocked notification hook received both inquiries without real email send");
 
     // 4) Honeypot spam trap returns 202 without inserting a record
@@ -361,13 +379,13 @@ test("P6-4 (P5-005 & P5-006). Enterprise & Consultant Partner inquiry capture, s
     const listBody = await listRes.json();
     assert.equal(listBody.inquiries.length, 2);
 
-    const patchRes = await fetch(`${base}/api/platform-admin/inquiries/${entBody.inquiryId}`, {
+    const patchRes = await fetch(`${base}/api/platform-admin/inquiries/${entDb.id}`, {
       method: "PATCH",
       headers: { "content-type": "application/json", "x-test-role": "super_admin" },
       body: JSON.stringify({ status: "won", internalNotes: "Approved for manual scoping." }),
     });
     assert.equal(patchRes.status, 200);
-    const { rows: auditRows } = await pool.query(`SELECT * FROM sales_inquiry_audit WHERE inquiry_id = $1`, [entBody.inquiryId]);
+    const { rows: auditRows } = await pool.query(`SELECT * FROM sales_inquiry_audit WHERE inquiry_id = $1`, [entDb.id]);
     assert.equal(auditRows.length, 1);
     assert.equal(auditRows[0].previous_status, "new");
     assert.equal(auditRows[0].new_status, "won");

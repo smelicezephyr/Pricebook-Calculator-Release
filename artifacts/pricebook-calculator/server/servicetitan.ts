@@ -342,8 +342,9 @@ export class ServiceTitanAPI {
   private retryBaseDelayMs: number;
   private metrics?: ServiceTitanMetricsCollector;
   private signal?: AbortSignal;
+  private fetchImpl?: typeof fetch;
 
-  constructor(tenant: Tenant, options: ServiceTitanAPIOptions = {}) {
+  constructor(tenant: Tenant, options: ServiceTitanAPIOptions & { fetchImpl?: typeof fetch } = {}) {
     this.tenant = tenant;
     this.environment = options.environment ?? (process.env.NODE_ENV || "development");
     const devSynthetic = (!options.baseUrl && !options.authUrl)
@@ -357,6 +358,22 @@ export class ServiceTitanAPI {
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? 1000;
     this.metrics = options.metrics;
     this.signal = options.signal;
+    this.fetchImpl = options.fetchImpl;
+  }
+
+  private resolveTransportFetch(targetUrl: string): typeof fetch {
+    if (this.fetchImpl) {
+      return this.fetchImpl;
+    }
+    if (globalThis.fetch !== nativeFetch) {
+      return globalThis.fetch;
+    }
+    const hostname = new URL(targetUrl).hostname.toLowerCase();
+    const isLoopback = hostname === "127.0.0.1" || hostname === "::1" || hostname === "localhost";
+    if (!isLoopback) {
+      assertExternalServiceAllowed("servicetitan_write");
+    }
+    return nativeFetch;
   }
 
   getTokenCacheKey(): string {
@@ -405,7 +422,8 @@ export class ServiceTitanAPI {
           this.metrics?.recordRequest("auth");
           const { signal, cleanup, wasTimeout } = combineAbortSignals(this.authTimeoutMs, this.signal);
           try {
-            const response = await fetch(this.authUrl, {
+            const transportFetch = this.resolveTransportFetch(this.authUrl);
+            const response = await transportFetch(this.authUrl, {
               method: "POST",
               signal,
               headers: {
@@ -486,17 +504,8 @@ export class ServiceTitanAPI {
   ): Promise<T> {
     const operation = meta.operation ?? "other";
     const method = (options.method ?? "GET").toUpperCase();
-    if (method !== "GET" && method !== "HEAD" && globalThis.fetch === nativeFetch) {
-      const targetHost = new URL(this.baseUrl).hostname.toLowerCase();
-      const isIsolatedTestHost =
-        targetHost === "127.0.0.1" ||
-        targetHost === "localhost" ||
-        targetHost.endsWith(".local") ||
-        targetHost.endsWith(".invalid");
-      if (!isIsolatedTestHost) {
-        assertExternalServiceAllowed("servicetitan_write");
-      }
-    }
+    const requestUrl = `${this.baseUrl}${endpoint}`;
+    const transportFetch = this.resolveTransportFetch(requestUrl);
     const isIdempotent = meta.idempotent ?? (method !== "POST");
     const effectiveMaxRetries = isIdempotent ? (meta.maxRetries ?? this.maxRetries) : 0;
     const cacheKey = this.getTokenCacheKey();
@@ -509,7 +518,7 @@ export class ServiceTitanAPI {
 
         try {
           this.metrics?.recordRequest(operation);
-          let response = await fetch(`${this.baseUrl}${endpoint}`, {
+          let response = await transportFetch(requestUrl, {
             ...options,
             signal,
             headers: {
@@ -526,7 +535,7 @@ export class ServiceTitanAPI {
             this.invalidateCachedToken(cacheKey, token);
             const freshToken = await this.getAccessToken();
             this.metrics?.recordRequest(operation);
-            response = await fetch(`${this.baseUrl}${endpoint}`, {
+            response = await transportFetch(requestUrl, {
               ...options,
               signal,
               headers: {
