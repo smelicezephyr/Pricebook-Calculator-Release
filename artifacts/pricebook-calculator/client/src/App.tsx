@@ -271,10 +271,28 @@ function Router() {
   }
 
   if (!user.workspace) {
+    if (
+      isSuperAdmin &&
+      (location === "/" ||
+        location === "/login" ||
+        location === "/sign-in" ||
+        location.startsWith("/sign-in/"))
+    ) {
+      return <Redirect to="/platform-admin" />;
+    }
     return <div className="min-h-screen grid place-items-center bg-slate-50 p-6">
       <section className="max-w-md rounded-2xl border bg-white p-8 space-y-3">
         <h1 className="text-xl font-semibold">No workspace access</h1>
         <p>You are signed in, but do not currently belong to a workspace. Open a valid invitation link or contact your workspace owner. Public workspace registration remains closed.</p>
+        {isSuperAdmin && (
+          <a
+            href={`${basePath}/platform-admin`}
+            className="block font-semibold text-blue-700 underline"
+            data-testid="link-open-platform-admin"
+          >
+            Open Platform Administration
+          </a>
+        )}
         <button className="font-semibold text-blue-700 underline" onClick={()=>window.location.reload()}>Check access again</button>
       </section>
     </div>;
