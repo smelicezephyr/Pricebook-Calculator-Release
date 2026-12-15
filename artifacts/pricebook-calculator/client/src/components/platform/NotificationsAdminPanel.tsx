@@ -206,15 +206,22 @@ export default function NotificationsAdminPanel() {
                 <p className="text-xl font-bold mt-0.5 text-blue-700" data-testid="budget-remaining">{b.remaining}</p>
               </div>
             </div>
-            <div className="grid grid-cols-3 gap-2 text-xs text-muted-foreground">
-              <div className="rounded-lg bg-muted/30 p-2 text-center">
-                Accepted: <strong className="text-foreground">{b.acceptedCount}</strong>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs text-muted-foreground">
+              <div className="rounded-lg border border-amber-200/70 bg-amber-50/60 p-2 text-center" data-testid="count-accepted">
+                <p className="text-[10px] uppercase tracking-wider text-amber-900/80">Accepted</p>
+                <p className="text-base font-bold text-amber-950 mt-0.5 tabular-nums">{b.acceptedCount}</p>
               </div>
-              <div className="rounded-lg bg-muted/30 p-2 text-center">
-                Failed: <strong className="text-foreground">{b.failedCount}</strong>
+              <div className="rounded-lg border border-emerald-200/80 bg-emerald-50/70 p-2 text-center" data-testid="count-delivered">
+                <p className="text-[10px] uppercase tracking-wider text-emerald-900/80">Delivered</p>
+                <p className="text-base font-bold text-emerald-900 mt-0.5 tabular-nums">{b.deliveredCount}</p>
               </div>
-              <div className="rounded-lg bg-muted/30 p-2 text-center">
-                Reconcile: <strong className="text-foreground">{b.reconciliationRequiredCount}</strong>
+              <div className="rounded-lg border border-border bg-muted/30 p-2 text-center" data-testid="count-failed">
+                <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Failed</p>
+                <p className="text-base font-bold text-foreground mt-0.5 tabular-nums">{b.failedCount}</p>
+              </div>
+              <div className="rounded-lg border border-border bg-muted/30 p-2 text-center" data-testid="count-reconcile">
+                <p className="text-[10px] uppercase tracking-wider text-muted-foreground">Reconcile</p>
+                <p className="text-base font-bold text-foreground mt-0.5 tabular-nums">{b.reconciliationRequiredCount}</p>
               </div>
             </div>
 
@@ -356,22 +363,26 @@ export default function NotificationsAdminPanel() {
                 </p>
               </div>
             </div>
-            <dl className="rounded-lg bg-muted/40 p-3 text-xs space-y-1.5">
-              <div className="flex justify-between gap-2">
-                <dt className="text-muted-foreground">Approved Recipient</dt>
-                <dd className="font-mono font-medium">{r.testRecipientMasked ?? "—"}</dd>
+            <dl className="rounded-lg bg-muted/40 p-3 text-xs space-y-2">
+              <div className="flex flex-col sm:flex-row sm:justify-between gap-1 sm:gap-3">
+                <dt className="text-muted-foreground shrink-0">Approved Recipient</dt>
+                <dd className="font-mono font-medium break-all sm:text-right">{r.testRecipientMasked ?? "—"}</dd>
               </div>
-              <div className="flex justify-between gap-2">
-                <dt className="text-muted-foreground">Configured Sender</dt>
-                <dd className="font-mono text-[11px] truncate max-w-[230px]">{r.fromAddress}</dd>
+              <div className="flex flex-col sm:flex-row sm:justify-between gap-1 sm:gap-3">
+                <dt className="text-muted-foreground shrink-0">Configured Sender</dt>
+                <dd className="font-mono text-[11px] font-medium break-all sm:text-right" data-testid="confirm-sender-address">{r.fromAddress}</dd>
               </div>
-              <div className="flex justify-between gap-2">
-                <dt className="text-muted-foreground">Notification Type</dt>
-                <dd className="font-mono font-medium">connectivity_test</dd>
+              <div className="flex flex-col sm:flex-row sm:justify-between gap-1 sm:gap-3">
+                <dt className="text-muted-foreground shrink-0">Configured Reply-To</dt>
+                <dd className="font-mono text-[11px] break-all sm:text-right" data-testid="confirm-reply-to">{r.replyToMasked ?? "Not configured"}</dd>
               </div>
-              <div className="flex justify-between gap-2">
-                <dt className="text-muted-foreground">Remaining Test Budget</dt>
-                <dd className="font-semibold">{b.remaining} of {b.totalAuthorizedBudget}</dd>
+              <div className="flex flex-col sm:flex-row sm:justify-between gap-1 sm:gap-3">
+                <dt className="text-muted-foreground shrink-0">Notification Type</dt>
+                <dd className="font-mono font-medium sm:text-right">connectivity_test</dd>
+              </div>
+              <div className="flex flex-col sm:flex-row sm:justify-between gap-1 sm:gap-3">
+                <dt className="text-muted-foreground shrink-0">Remaining Test Budget</dt>
+                <dd className="font-semibold sm:text-right">{b.remaining} of {b.totalAuthorizedBudget}</dd>
               </div>
             </dl>
             <div className="text-[11px] text-muted-foreground space-y-1">

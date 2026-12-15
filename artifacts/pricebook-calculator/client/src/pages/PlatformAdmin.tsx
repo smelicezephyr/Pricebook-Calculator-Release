@@ -1,9 +1,11 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "wouter";
+import { useClerk } from "@clerk/react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft, Building2, Users, PlugZap, ListChecks, ScrollText, SlidersHorizontal, LayoutGrid,
   Search, AlertTriangle, RefreshCw, ChevronLeft, ChevronRight, LifeBuoy, X, ShieldCheck, Eye, Handshake, Tag, Mail,
+  PanelLeftClose, PanelLeftOpen, Menu, LogOut, CreditCard, ChevronDown,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -14,9 +16,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/components/ui/sheet";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useToast } from "@/hooks/use-toast";
-import { useAuth } from "@/contexts/AuthContext";
+import { clearAuthSessionMarker, useAuth } from "@/contexts/AuthContext";
 import { paGet, paSend, qs, errorText, fmtDate, PlatformApiError, type ListEnvelope } from "@/lib/platformAdmin";
 import clsx from "clsx";
 import BillingAdminPanel from "@/components/billing/BillingAdminPanel";
@@ -64,20 +68,61 @@ interface AuditRow {
 interface SupportSession { id: string; workspace_id: number; workspace_name: string; reason: string; expires_at: string }
 interface QuoteRow { id: number; title: string; customer_name: string; tenant_id: string; calculated_price: number | string; created_at: string }
 
-const SECTIONS = [
-  { id: "overview", label: "Overview", icon: LayoutGrid },
-  { id: "workspaces", label: "Workspaces", icon: Building2 },
-  { id: "users", label: "Users", icon: Users },
-  { id: "connections", label: "ServiceTitan Connections", icon: PlugZap },
-  { id: "onboarding", label: "Onboarding", icon: ListChecks },
-  { id: "audit", label: "Audit Logs", icon: ScrollText },
-  { id: "settings", label: "Platform Settings", icon: SlidersHorizontal },
-  { id: "billing", label: "Billing", icon: ShieldCheck },
-  { id: "notifications", label: "Notifications", icon: Mail },
-  { id: "promotions", label: "Promotional Campaigns", icon: Tag },
-  { id: "sales", label: "Sales & Partnerships", icon: Handshake },
-] as const;
-type SectionId = (typeof SECTIONS)[number]["id"];
+type SectionId =
+  | "overview"
+  | "workspaces"
+  | "users"
+  | "connections"
+  | "onboarding"
+  | "billing"
+  | "sales"
+  | "promotions"
+  | "notifications"
+  | "audit"
+  | "settings";
+
+interface NavItem {
+  id: SectionId;
+  label: string;
+  icon: typeof LayoutGrid;
+}
+
+const NAV_GROUPS: readonly { label: string; items: readonly NavItem[] }[] = [
+  {
+    label: "Operations",
+    items: [
+      { id: "overview", label: "Overview", icon: LayoutGrid },
+      { id: "workspaces", label: "Workspaces", icon: Building2 },
+      { id: "users", label: "Users", icon: Users },
+      { id: "connections", label: "ServiceTitan Connections", icon: PlugZap },
+      { id: "onboarding", label: "Onboarding", icon: ListChecks },
+    ],
+  },
+  {
+    label: "Commercial",
+    items: [
+      { id: "billing", label: "Billing", icon: ShieldCheck },
+      { id: "sales", label: "Sales & Waitlist", icon: Handshake },
+      { id: "promotions", label: "Promotions", icon: Tag },
+    ],
+  },
+  {
+    label: "Communications",
+    items: [
+      { id: "notifications", label: "Notifications", icon: Mail },
+    ],
+  },
+  {
+    label: "Governance",
+    items: [
+      { id: "audit", label: "Audit Logs", icon: ScrollText },
+      { id: "settings", label: "Platform Settings", icon: SlidersHorizontal },
+    ],
+  },
+];
+
+const SECTIONS: readonly NavItem[] = NAV_GROUPS.flatMap((g) => [...g.items]);
+const SIDEBAR_STORAGE_KEY = "pbc.platformAdmin.sidebarCollapsed";
 
 /* ---------- small primitives ---------- */
 function ErrorPanel({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
@@ -276,16 +321,51 @@ function ConfirmDialog({ spec, onClose }: { spec: ConfirmSpec | null; onClose: (
 }
 
 /* ---------- overview ---------- */
-const METRICS: { key: string; label: string; group: string }[] = [
-  { key: "total_workspaces", label: "Workspaces", group: "Workspaces" },
-  { key: "active_workspaces", label: "Active workspaces", group: "Workspaces" },
-  { key: "workspaces_pending_setup", label: "Pending setup", group: "Workspaces" },
-  { key: "total_users", label: "Users", group: "People" },
-  { key: "active_users", label: "Active users", group: "People" },
-  { key: "registered_tenants", label: "Registered tenants", group: "ServiceTitan" },
-  { key: "connected_tenants", label: "Connected tenants", group: "ServiceTitan" },
-  { key: "failed_connections", label: "Failed connections", group: "ServiceTitan" },
-  { key: "pending_configurations", label: "Pending configurations", group: "ServiceTitan" },
+const OVERVIEW_GROUPS: {
+  id: string;
+  title: string;
+  subtitle: string;
+  attention?: boolean;
+  metrics: { key: string; label: string }[];
+}[] = [
+  {
+    id: "workspaces",
+    title: "Workspaces",
+    subtitle: "Provisioned workspaces across the platform (active workspace status is independent of paid subscription billing).",
+    metrics: [
+      { key: "total_workspaces", label: "Total workspaces" },
+      { key: "active_workspaces", label: "Active workspaces" },
+    ],
+  },
+  {
+    id: "people",
+    title: "People",
+    subtitle: "Registered accounts and active platform users.",
+    metrics: [
+      { key: "total_users", label: "Total users" },
+      { key: "active_users", label: "Active users" },
+    ],
+  },
+  {
+    id: "connections",
+    title: "ServiceTitan Connections",
+    subtitle: "Registered ServiceTitan tenants and verified healthy connections.",
+    metrics: [
+      { key: "registered_tenants", label: "Registered tenants" },
+      { key: "connected_tenants", label: "Connected tenants" },
+    ],
+  },
+  {
+    id: "attention",
+    title: "Items Requiring Attention",
+    subtitle: "Incomplete workspace setup, failed ServiceTitan checks, or pending configurations.",
+    attention: true,
+    metrics: [
+      { key: "workspaces_pending_setup", label: "Workspaces pending setup" },
+      { key: "failed_connections", label: "Failed connections" },
+      { key: "pending_configurations", label: "Pending configurations" },
+    ],
+  },
 ];
 
 function OverviewSection() {
@@ -293,23 +373,52 @@ function OverviewSection() {
   if (q.error) return <ErrorPanel error={q.error} onRetry={() => q.refetch()} />;
   const defs = q.data?.definitions ?? {};
   return (
-    <div>
+    <div className="space-y-6">
       <SectionTitle title="Overview" sub="Live counts from the platform database." />
-      <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-        {METRICS.map((m) => {
-          const v = q.data?.[m.key];
-          const warn = (m.key === "failed_connections" || m.key === "pending_configurations") && typeof v === "number" && v > 0;
-          return (
-            <div key={m.key} className={clsx("rounded-2xl border bg-card p-4", warn ? "border-amber-300" : "border-border")} data-testid={`metric-${m.key}`}>
-              <p className="text-[11px] uppercase tracking-[0.14em] text-muted-foreground font-semibold">{m.group}</p>
-              {q.isLoading ? <Skeleton className="h-9 w-16 mt-2" /> : (
-                <p className={clsx("text-3xl font-display font-bold mt-1 tabular-nums", warn && "text-amber-700")}>{typeof v === "number" ? v.toLocaleString() : "—"}</p>
-              )}
-              <p className="text-sm font-medium mt-1">{m.label}</p>
-              {defs[m.key] && <p className="text-xs text-muted-foreground mt-1 leading-snug">{defs[m.key]}</p>}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+        {OVERVIEW_GROUPS.map((group) => (
+          <section
+            key={group.id}
+            className={clsx(
+              "rounded-2xl border bg-card p-5 shadow-sm flex flex-col gap-4",
+              group.attention ? "border-amber-200/80 xl:col-span-2" : "border-border",
+            )}
+            data-testid={`overview-group-${group.id}`}
+          >
+            <div>
+              <h3 className="text-sm font-semibold tracking-tight text-foreground">{group.title}</h3>
+              <p className="text-xs text-muted-foreground mt-0.5">{group.subtitle}</p>
             </div>
-          );
-        })}
+            <div className={clsx("grid gap-3", group.attention ? "grid-cols-1 sm:grid-cols-3" : "grid-cols-1 sm:grid-cols-2")}>
+              {group.metrics.map((m) => {
+                const v = q.data?.[m.key];
+                const warn = Boolean(group.attention && typeof v === "number" && v > 0);
+                return (
+                  <div
+                    key={m.key}
+                    className={clsx(
+                      "rounded-xl border p-4 h-full flex flex-col justify-between",
+                      warn ? "border-amber-300 bg-amber-50/50" : "border-border bg-muted/20",
+                    )}
+                    data-testid={`metric-${m.key}`}
+                  >
+                    <div>
+                      <p className="text-xs font-medium text-muted-foreground">{m.label}</p>
+                      {q.isLoading ? (
+                        <Skeleton className="h-9 w-16 mt-2" />
+                      ) : (
+                        <p className={clsx("text-3xl font-display font-bold mt-1.5 tabular-nums", warn ? "text-amber-800" : "text-foreground")}>
+                          {typeof v === "number" ? v.toLocaleString() : "—"}
+                        </p>
+                      )}
+                    </div>
+                    {defs[m.key] && <p className="text-xs text-muted-foreground mt-2 leading-snug">{defs[m.key]}</p>}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        ))}
       </div>
     </div>
   );
@@ -861,65 +970,333 @@ function SupportBanner({ session }: { session: SupportSession }) {
 /* ---------- page ---------- */
 export default function PlatformAdmin() {
   const { user } = useAuth();
+  const { signOut } = useClerk();
   const [section, setSection] = useState<SectionId>("overview");
+  const [collapsed, setCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [wsId, setWsId] = useState<number | null>(null);
   const [userId, setUserId] = useState<number | null>(null);
   const [spec, setSpec] = useState<ConfirmSpec | null>(null);
   const qc = useQueryClient();
+  const basePath = import.meta.env.BASE_URL.replace(/\/$/, "");
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SIDEBAR_STORAGE_KEY, String(collapsed));
+    } catch {
+      // Ignore storage failures in restricted browser contexts.
+    }
+  }, [collapsed]);
+
   const support = useQuery<{ session: SupportSession | null }>({
     queryKey: ["platform-admin", "/support"], queryFn: () => paGet("/support"),
     refetchInterval: 15_000, refetchOnWindowFocus: false, staleTime: 0,
   });
   const session = support.data?.session ?? null;
   const canUseApp = user?.appStatus === "active" && user?.workspace?.status !== "suspended" && user?.workspace?.onboardingStatus === "complete";
+  const activeSectionMeta = SECTIONS.find((s) => s.id === section) ?? SECTIONS[0];
+  const userInitials = (user?.name || user?.email || "PA")
+    .split(/[\s@]+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => p[0]?.toUpperCase() ?? "")
+    .join("");
+  const verifiedRoleLabel = user?.platformRole === "super_admin" ? "Platform Super Admin" : "Platform Account";
+
+  const handleSignOut = async () => {
+    clearAuthSessionMarker();
+    await signOut({ redirectUrl: `${basePath}/` });
+  };
+
+  const handlePreviewCustomer = async () => {
+    try {
+      await customerBillingRequest("/preview", { enabled: true });
+      window.location.assign(import.meta.env.BASE_URL);
+    } catch (error) {
+      window.alert(errorText(error));
+    }
+  };
+
+  const renderNavGroups = (isCollapsed: boolean, onSelect?: () => void) => (
+    <nav className="flex-1 overflow-y-auto px-2.5 py-4 space-y-5" aria-label="Platform administration navigation">
+      {NAV_GROUPS.map((group) => (
+        <div key={group.label} className="space-y-1">
+          {!isCollapsed && (
+            <p className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-400">
+              {group.label}
+            </p>
+          )}
+          {group.items.map((item) => {
+            const active = section === item.id;
+            const buttonEl = (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setSection(item.id);
+                  onSelect?.();
+                }}
+                aria-current={active ? "page" : undefined}
+                aria-label={isCollapsed ? item.label : undefined}
+                data-testid={`tab-${item.id}`}
+                className={clsx(
+                  "group flex w-full items-center rounded-lg text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400",
+                  isCollapsed ? "justify-center px-2 py-2.5" : "gap-2.5 px-2.5 py-2",
+                  active
+                    ? "bg-sky-500/15 text-white font-medium shadow-inset ring-1 ring-sky-400/30"
+                    : "text-slate-300 hover:bg-white/5 hover:text-white",
+                )}
+              >
+                <item.icon size={17} className={clsx("shrink-0", active ? "text-sky-300" : "text-slate-400 group-hover:text-slate-200")} aria-hidden="true" />
+                {!isCollapsed && <span className="truncate">{item.label}</span>}
+              </button>
+            );
+
+            if (isCollapsed) {
+              return (
+                <Tooltip key={item.id} delayDuration={150}>
+                  <TooltipTrigger asChild>{buttonEl}</TooltipTrigger>
+                  <TooltipContent side="right" className="text-xs font-medium">
+                    {item.label}
+                  </TooltipContent>
+                </Tooltip>
+              );
+            }
+            return buttonEl;
+          })}
+        </div>
+      ))}
+    </nav>
+  );
 
   return (
-    <div className="min-h-[100dvh] bg-background font-body">
-      <header className="sticky top-0 z-30 bg-slate-950 text-white">
-        <div className="max-w-7xl mx-auto px-4 md:px-8 h-14 flex items-center gap-3">
-          <ShieldCheck size={20} className="text-sky-300" />
-          <span className="font-display font-bold tracking-tight">Platform Administration</span>
-          <span className="hidden sm:inline text-xs text-slate-400 border-l border-slate-700 pl-3">Pricebook Calc · {user?.email}</span>
-          <div className="ml-auto flex items-center gap-2">
-            <a href={`${import.meta.env.BASE_URL.replace(/\/$/,"")}/subscription`} className="text-sm text-slate-300 hover:text-white">Workspaces & Billing</a>
-            <Button size="sm" variant="ghost" className="text-slate-300 hover:text-white hover:bg-white/10" onClick={async()=>{
-              try{await customerBillingRequest("/preview",{enabled:true});window.location.assign(import.meta.env.BASE_URL);}
-              catch(error){window.alert(errorText(error));}
-            }}>Preview as customer</Button>
-            <Button size="sm" variant="ghost" className="text-slate-300 hover:text-white hover:bg-white/10 h-8 w-8 p-0" onClick={() => qc.invalidateQueries({ queryKey: ["platform-admin"] })} data-testid="button-refresh-all"><RefreshCw size={15} /></Button>
-            {canUseApp && (
-              <Link href="/" className="inline-flex items-center gap-1.5 text-sm text-slate-300 hover:text-white" data-testid="link-back-to-app">
-                <ArrowLeft size={15} />Back to app
+    <div className="flex min-h-[100dvh] w-full bg-background font-body overflow-x-clip" data-testid="platform-admin-shell">
+      {/* Collapsible Desktop Sidebar */}
+      <aside
+        className={clsx(
+          "hidden lg:flex lg:flex-col lg:shrink-0 bg-slate-950 text-white border-r border-slate-800 transition-[width] duration-200 sticky top-0 h-[100dvh]",
+          collapsed ? "w-[68px]" : "w-[252px]",
+        )}
+        data-testid="platform-admin-sidebar"
+        data-collapsed={String(collapsed)}
+      >
+        <div className={clsx("h-14 flex items-center border-b border-slate-800/90 px-3", collapsed ? "justify-center" : "justify-between gap-2")}>
+          {!collapsed && (
+            <div className="flex items-center gap-2 min-w-0">
+              <ShieldCheck size={20} className="text-sky-300 shrink-0" aria-hidden="true" />
+              <div className="min-w-0">
+                <p className="font-display text-sm font-bold tracking-tight truncate">Platform Admin</p>
+                <p className="text-[10px] text-slate-400 truncate">Pricebook Calc</p>
+              </div>
+            </div>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            onClick={() => setCollapsed((c) => !c)}
+            aria-expanded={!collapsed}
+            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            className="h-8 w-8 p-0 text-slate-300 hover:text-white hover:bg-white/10 shrink-0"
+            data-testid="button-toggle-sidebar"
+          >
+            {collapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
+          </Button>
+        </div>
+
+        {renderNavGroups(collapsed)}
+
+        {canUseApp && (
+          <div className="border-t border-slate-800/90 p-2.5">
+            {collapsed ? (
+              <Tooltip delayDuration={150}>
+                <TooltipTrigger asChild>
+                  <Link
+                    href="/"
+                    className="flex items-center justify-center rounded-lg p-2 text-slate-300 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                    aria-label="Back to app"
+                    data-testid="link-back-to-app"
+                  >
+                    <ArrowLeft size={16} />
+                  </Link>
+                </TooltipTrigger>
+                <TooltipContent side="right" className="text-xs font-medium">Back to app</TooltipContent>
+              </Tooltip>
+            ) : (
+              <Link
+                href="/"
+                className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-300 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                data-testid="link-back-to-app"
+              >
+                <ArrowLeft size={15} />
+                <span>Back to app</span>
               </Link>
             )}
           </div>
-        </div>
-        <nav className="max-w-7xl mx-auto px-4 md:px-8 flex gap-1 overflow-x-auto">
-          {SECTIONS.map((s) => (
-            <button key={s.id} onClick={() => setSection(s.id)} data-testid={`tab-${s.id}`}
-              className={clsx("flex items-center gap-2 px-3 py-2.5 text-sm whitespace-nowrap border-b-2 transition-colors",
-                section === s.id ? "border-sky-300 text-white font-medium" : "border-transparent text-slate-400 hover:text-slate-200")}>
-              <s.icon size={15} />{s.label}
-            </button>
-          ))}
-        </nav>
-      </header>
+        )}
+      </aside>
 
-      <main className="max-w-7xl mx-auto px-4 md:px-8 py-6 md:py-8 space-y-6">
-        {session && <SupportBanner session={session} />}
-        {support.error ? <ErrorPanel error={support.error} onRetry={() => support.refetch()} /> : null}
-        {section === "overview" && <OverviewSection />}
-        {section === "workspaces" && <WorkspacesSection onOpen={setWsId} />}
-        {section === "users" && <UsersSection onOpen={setUserId} />}
-        {section === "connections" && <ConnectionsSection confirm={setSpec} />}
-        {section === "onboarding" && <WorkspacesSection onOpen={setWsId} onboardingMode />}
-        {section === "audit" && <AuditSection />}
-        {section === "settings" && <SettingsSection confirm={setSpec} />}
-        {section === "billing" && <BillingAdminPanel />}
-        {section === "notifications" && <NotificationsAdminPanel />}
-        {section === "promotions" && <PromotionalCampaignsPanel />}
-        {section === "sales" && <SalesPartnershipsPanel />}
-      </main>
+      {/* Mobile Navigation Drawer */}
+      <Sheet open={mobileNavOpen} onOpenChange={setMobileNavOpen}>
+        <SheetContent side="left" className="w-[272px] p-0 bg-slate-950 text-white border-r border-slate-800 flex flex-col" data-testid="mobile-nav-drawer">
+          <SheetHeader className="h-14 px-4 flex-row items-center gap-2.5 border-b border-slate-800 space-y-0 text-left">
+            <ShieldCheck size={20} className="text-sky-300 shrink-0" aria-hidden="true" />
+            <div className="min-w-0">
+              <SheetTitle className="text-sm font-display font-bold text-white">Platform Admin</SheetTitle>
+              <SheetDescription className="text-[11px] text-slate-400">Pricebook Calc</SheetDescription>
+            </div>
+          </SheetHeader>
+          {renderNavGroups(false, () => setMobileNavOpen(false))}
+          {canUseApp && (
+            <div className="border-t border-slate-800 p-3">
+              <Link
+                href="/"
+                onClick={() => setMobileNavOpen(false)}
+                className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-300 hover:bg-white/10 hover:text-white"
+              >
+                <ArrowLeft size={15} />
+                <span>Back to app</span>
+              </Link>
+            </div>
+          )}
+        </SheetContent>
+      </Sheet>
+
+      {/* Main Content Area */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="sticky top-0 z-20 h-14 border-b border-border bg-card/95 backdrop-blur px-4 md:px-6 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={() => setMobileNavOpen(true)}
+              aria-label="Open navigation menu"
+              className="lg:hidden h-9 w-9 p-0 shrink-0"
+              data-testid="button-mobile-nav"
+            >
+              <Menu size={19} />
+            </Button>
+            <div className="flex items-center gap-2 min-w-0">
+              <activeSectionMeta.icon size={17} className="text-blue-700 shrink-0 hidden sm:inline" aria-hidden="true" />
+              <h1 className="font-display text-sm sm:text-base font-semibold tracking-tight truncate">
+                {activeSectionMeta.label}
+              </h1>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <a
+              href={`${basePath}/subscription`}
+              className="hidden md:inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+              data-testid="link-workspaces-billing"
+            >
+              <CreditCard size={14} aria-hidden="true" />
+              <span>Workspaces &amp; Billing</span>
+            </a>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="hidden sm:inline-flex h-8 text-xs gap-1.5"
+              onClick={handlePreviewCustomer}
+              data-testid="button-preview-customer"
+            >
+              <Eye size={14} aria-hidden="true" />
+              <span>Preview as customer</span>
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-8 w-8 p-0"
+              aria-label="Refresh platform data"
+              onClick={() => qc.invalidateQueries({ queryKey: ["platform-admin"] })}
+              data-testid="button-refresh-all"
+            >
+              <RefreshCw size={15} />
+            </Button>
+
+            {/* Accessible Account Menu & Sign-Out */}
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-9 gap-2 pl-2 pr-2.5 max-w-[200px] sm:max-w-[240px]"
+                  data-testid="button-account-menu"
+                >
+                  <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-slate-900 text-[11px] font-semibold text-white">
+                    {userInitials}
+                  </span>
+                  <span className="hidden sm:inline truncate text-xs font-medium">{user?.name || user?.email}</span>
+                  <ChevronDown size={13} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-64" data-testid="menu-account">
+                <DropdownMenuLabel className="space-y-1">
+                  <p className="text-sm font-semibold text-foreground truncate">{user?.name || "Platform Administrator"}</p>
+                  <p className="text-xs font-normal text-muted-foreground break-all">{user?.email}</p>
+                  <Badge variant="secondary" className="mt-1 text-[10px] font-medium">
+                    {verifiedRoleLabel}
+                  </Badge>
+                </DropdownMenuLabel>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem asChild>
+                  <a href={`${basePath}/subscription`} className="cursor-pointer flex items-center gap-2">
+                    <CreditCard size={14} />
+                    <span>Workspaces &amp; Billing</span>
+                  </a>
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={handlePreviewCustomer} className="cursor-pointer flex items-center gap-2">
+                  <Eye size={14} />
+                  <span>Preview as customer</span>
+                </DropdownMenuItem>
+                {canUseApp && (
+                  <DropdownMenuItem asChild>
+                    <Link href="/" className="cursor-pointer flex items-center gap-2">
+                      <ArrowLeft size={14} />
+                      <span>Back to app</span>
+                    </Link>
+                  </DropdownMenuItem>
+                )}
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  onSelect={() => void handleSignOut()}
+                  className="cursor-pointer text-red-700 focus:text-red-700 flex items-center gap-2"
+                  data-testid="button-sign-out"
+                >
+                  <LogOut size={14} />
+                  <span>Sign out</span>
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        </header>
+
+        <main className="flex-1 w-full max-w-7xl mx-auto px-4 md:px-6 lg:px-8 py-6 space-y-6">
+          {session && <SupportBanner session={session} />}
+          {support.error ? <ErrorPanel error={support.error} onRetry={() => support.refetch()} /> : null}
+          {section === "overview" && <OverviewSection />}
+          {section === "workspaces" && <WorkspacesSection onOpen={setWsId} />}
+          {section === "users" && <UsersSection onOpen={setUserId} />}
+          {section === "connections" && <ConnectionsSection confirm={setSpec} />}
+          {section === "onboarding" && <WorkspacesSection onOpen={setWsId} onboardingMode />}
+          {section === "audit" && <AuditSection />}
+          {section === "settings" && <SettingsSection confirm={setSpec} />}
+          {section === "billing" && <BillingAdminPanel />}
+          {section === "notifications" && <NotificationsAdminPanel />}
+          {section === "promotions" && <PromotionalCampaignsPanel />}
+          {section === "sales" && <SalesPartnershipsPanel />}
+        </main>
+      </div>
 
       <WorkspaceSheet id={wsId} onClose={() => setWsId(null)} confirm={setSpec} support={session} />
       <UserSheet id={userId} onClose={() => setUserId(null)} confirm={setSpec} />

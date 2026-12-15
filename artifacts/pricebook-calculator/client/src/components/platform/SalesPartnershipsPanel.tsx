@@ -104,14 +104,36 @@ export default function SalesPartnershipsPanel() {
     <div className="space-y-4" data-testid="sales-partnerships-panel">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold">Sales &amp; Partnerships</h2>
+          <h2 className="text-lg font-semibold">Sales &amp; Waitlist</h2>
           <p className="text-xs text-muted-foreground">
-            Enterprise and Consultant Partner leads submitted from the public pricing page. Marking a lead Won never automatically provisions a subscription or grants workspace access.
+            Founding Customer waitlist requests, Enterprise inquiries, and Consultant Partner applications submitted from the public pricing page. Marking a lead Won never automatically provisions a subscription or grants workspace access.
           </p>
         </div>
         <Button size="sm" variant="outline" onClick={() => q.refetch()} className="gap-1.5">
           <RefreshCw size={14} /> Refresh
         </Button>
+      </div>
+
+      {/* Quick inquiry-type shortcuts */}
+      <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Quick inquiry type filter">
+        {[
+          { value: "all", label: "All Inquiries" },
+          { value: "founding_customer", label: "Founding Customer Waitlist" },
+          { value: "enterprise", label: "Enterprise / PE" },
+          { value: "consultant_partner", label: "Consultant Partner" },
+        ].map((pill) => (
+          <Button
+            key={pill.value}
+            type="button"
+            size="sm"
+            variant={typeFilter === pill.value ? "default" : "outline"}
+            onClick={() => setTypeFilter(pill.value)}
+            data-testid={`filter-inquiry-${pill.value}`}
+            className="h-8 text-xs"
+          >
+            {pill.label}
+          </Button>
+        ))}
       </div>
 
       {/* Filters */}
