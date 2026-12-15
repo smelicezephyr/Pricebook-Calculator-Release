@@ -4,19 +4,24 @@ import { EventEmitter } from "node:events";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { connect as netConnect } from "node:net";
 import {
+  APPROVED_DEV_DB_HOSTNAME,
+  APPROVED_DEV_DB_NAME,
   createResendWebhookGateway,
   evaluateDevelopmentGatewaySafety,
   RESEND_GATEWAY_HOST,
   RESEND_GATEWAY_MAX_BODY_BYTES,
   RESEND_WEBHOOK_PATH,
+  validateDevelopmentDatabaseConfig,
   type DevelopmentSafetySnapshot,
   type ResendWebhookGatewayOptions,
 } from "./resendWebhookGateway";
 import {
   buildCloudflaredArgs,
+  loadAuthoritativeDevelopmentSafetySnapshot,
   LOCAL_LIFECYCLE_CHECK_FLAG,
   MANUAL_ACTIVATION_FLAG,
   startResendWebhookTunnel,
+  type SafetyVerificationDeps,
   type TunnelChildLike,
 } from "../script/resend-webhook-tunnel";
 
@@ -117,11 +122,14 @@ function makeValidSafetySnapshot(overrides: Partial<DevelopmentSafetySnapshot> =
   return {
     nodeEnv: "development",
     replitDeployment: undefined,
+    replitDevDomainPresent: true,
     isDevelopmentEnv: true,
+    developmentDatabaseTargetVerified: true,
+    connectedDevelopmentDatabaseVerified: true,
+    upstreamDevelopmentDatabaseVerified: true,
     deliveryMode: "suppressed",
     productionDeliveryLocked: true,
     webhookSecretConfigured: true,
-    databaseConfigured: true,
     launchFlagsAllFalse: true,
     localAppReachable: true,
     localAppPublicRegistrationOpen: false,
@@ -266,6 +274,257 @@ test("Route & method isolation (1-13): exact POST forwards; all other methods, p
     assert.equal(okResp.status, 200);
     assert.equal(calls.length, 1);
   });
+});
+
+// Phase 6F.6A: independently reported tests. All credentials and identities below
+// are fabricated fixtures. No production/default verifier is used by these tests.
+const FIXTURE_DATABASE_URL = "postgresql://fixture:fixture-only@helium/heliumdb?sslmode=disable";
+const FIXTURE_ENV = {
+  NODE_ENV: "development",
+  REPLIT_DEV_DOMAIN: "fixture-workspace.replit.dev",
+  DATABASE_URL: FIXTURE_DATABASE_URL,
+  PGHOST: "helium",
+  PGDATABASE: "heliumdb",
+  PGPORT: "5432",
+};
+
+const staticCases: Array<{
+  name: string;
+  url?: string;
+  env?: Record<string, string>;
+  ok: boolean;
+}> = [
+  { name: "01 exact internal helium/heliumdb target passes", url: FIXTURE_DATABASE_URL, ok: true },
+  { name: "02 missing DATABASE_URL fails", ok: false },
+  { name: "03 empty DATABASE_URL fails", url: "", ok: false },
+  { name: "04 malformed DATABASE_URL fails", url: "not-a-url", ok: false },
+  { name: "05 unsupported URL protocol fails", url: "https://helium/heliumdb", ok: false },
+  { name: "06 external production-like hostname fails", url: "postgresql://db.example.invalid/production", ok: false },
+  { name: "07 external heliumdb fails", url: "postgresql://db.example.invalid/heliumdb", ok: false },
+  { name: "08 internal host with wrong database fails", url: "postgresql://helium/other", ok: false },
+  { name: "09 hostname substring impersonation fails", url: "postgresql://not-helium/heliumdb", ok: false },
+  { name: "10 hostname suffix impersonation fails", url: "postgresql://helium.example.invalid/heliumdb", ok: false },
+  { name: "11 unexpected port fails", url: "postgresql://helium:5433/heliumdb", ok: false },
+  { name: "12 ambiguous connection options fail", url: "postgresql://helium/heliumdb?options=-c%20search_path=other", ok: false },
+  { name: "13 URL host/database overrides fail", url: "postgresql://helium/heliumdb?host=db.example.invalid&dbname=other", ok: false },
+  { name: "14 unsupported connection configuration fails", url: FIXTURE_DATABASE_URL, env: { PGSERVICE: "fixture-service" }, ok: false },
+  { name: "15 localhost and loopback are not approved", url: "postgresql://localhost/heliumdb", ok: false },
+];
+for (const fixture of staticCases) {
+  test(`6F.6A static ${fixture.name}`, () => {
+    const result = validateDevelopmentDatabaseConfig({ databaseUrl: fixture.url, env: fixture.env });
+    assert.equal(result.ok, fixture.ok);
+    if (fixture.ok) {
+      assert.equal(result.effectiveDatabaseUrl, fixture.url);
+      assert.equal(result.sanitizedTarget?.hostname, APPROVED_DEV_DB_HOSTNAME);
+      assert.equal(result.sanitizedTarget?.database, APPROVED_DEV_DB_NAME);
+    } else {
+      assert.equal(result.effectiveDatabaseUrl, undefined);
+      assert.ok(result.reasons.length > 0);
+    }
+    if (fixture.name.startsWith("10")) {
+      assert.equal(validateDevelopmentDatabaseConfig({ databaseUrl: "postgresql://prefix-helium/heliumdb" }).ok, false);
+    }
+    if (fixture.name.startsWith("12")) {
+      assert.equal(validateDevelopmentDatabaseConfig({ databaseUrl: `${FIXTURE_DATABASE_URL}&sslmode=require` }).ok, false);
+    }
+    if (fixture.name.startsWith("13")) {
+      for (const key of ["host", "hostaddr", "port", "database", "dbname", "connectionString", "service"]) {
+        assert.equal(validateDevelopmentDatabaseConfig({ databaseUrl: `${FIXTURE_DATABASE_URL}&${key}=other` }).ok, false);
+      }
+    }
+    if (fixture.name.startsWith("14")) {
+      for (const env of [{ PGHOST: "db.example.invalid" }, { PGDATABASE: "other" }, { PGPORT: "5433" }, { PGOPTIONS: "-c fixture=1" }]) {
+        assert.equal(validateDevelopmentDatabaseConfig({ databaseUrl: FIXTURE_DATABASE_URL, env }).ok, false);
+      }
+    }
+    if (fixture.name.startsWith("15")) {
+      assert.equal(validateDevelopmentDatabaseConfig({ databaseUrl: "postgresql://127.0.0.1/heliumdb" }).ok, false);
+    }
+  });
+}
+
+function isolationMocks(overrides: Partial<SafetyVerificationDeps> = {}) {
+  const calls = { database: 0, upstream: 0, flags: 0, email: 0, child: 0 };
+  const stages: string[] = [];
+  let receivedDatabaseUrl: string | undefined;
+  const deps: SafetyVerificationDeps = {
+    env: { ...FIXTURE_ENV },
+    onStage: stage => stages.push(stage),
+    verifyConnectedDatabase: async url => {
+      calls.database++;
+      receivedDatabaseUrl = url;
+      return { currentDatabase: "heliumdb", launchFlagsAllFalse: false };
+    },
+    verifyUpstreamApplication: async params => {
+      calls.upstream++;
+      assert.equal(params.expectedDatabaseUrl, FIXTURE_DATABASE_URL);
+      return { reachable: true, publicRegistrationOpen: false, upstreamDatabaseVerified: true };
+    },
+    readEmailConfig: async () => {
+      calls.email++;
+      return { isDevelopmentEnv: true, deliveryMode: "suppressed", productionDeliveryLocked: true, webhookSecretConfigured: true };
+    },
+    verifyCommercialLaunchState: async url => {
+      calls.flags++;
+      assert.equal(url, FIXTURE_DATABASE_URL);
+      return true;
+    },
+    ...overrides,
+  };
+  return { deps, calls, stages, receivedUrl: () => receivedDatabaseUrl };
+}
+
+test("6F.6A static 16 validated and effective connection targets cannot diverge", async () => {
+  const m = isolationMocks();
+  assert.equal(evaluateDevelopmentGatewaySafety(await loadAuthoritativeDevelopmentSafetySnapshot(m.deps)).ok, true);
+  assert.equal(m.receivedUrl(), FIXTURE_DATABASE_URL);
+});
+
+for (const [number, domain] of [[17, undefined], [18, "   "]] as const) {
+  test(`6F.6A identity ${number} missing or blank REPLIT_DEV_DOMAIN fails before DB access`, async () => {
+    const m = isolationMocks({ env: { ...FIXTURE_ENV, REPLIT_DEV_DOMAIN: domain } });
+    const snapshot = await loadAuthoritativeDevelopmentSafetySnapshot(m.deps);
+    assert.equal(evaluateDevelopmentGatewaySafety(snapshot).ok, false);
+    assert.equal(m.calls.database, 0);
+  });
+}
+for (const [number, indicators] of [[19, ["1", "true", "TRUE"]], [20, ["", " ", "unknown", "yes", "2"]]] as const) {
+  test(`6F.6A identity ${number} production or ambiguous deployment indicators fail`, async () => {
+    for (const indicator of indicators) {
+      const m = isolationMocks({ env: { ...FIXTURE_ENV, REPLIT_DEPLOYMENT: indicator } });
+      const snapshot = await loadAuthoritativeDevelopmentSafetySnapshot(m.deps);
+      assert.equal(evaluateDevelopmentGatewaySafety(snapshot).ok, false);
+      assert.equal(m.calls.database, 0);
+    }
+  });
+}
+test("6F.6A identity 21 incorrect current_database fails", async () => {
+  const m = isolationMocks({ verifyConnectedDatabase: async () => ({ currentDatabase: "other", launchFlagsAllFalse: true }) });
+  const snapshot = await loadAuthoritativeDevelopmentSafetySnapshot(m.deps);
+  assert.equal(evaluateDevelopmentGatewaySafety(snapshot).ok, false);
+  assert.equal(m.calls.upstream, 0);
+  assert.equal(m.calls.flags, 0);
+});
+test("6F.6A identity 22 database identity query failure fails closed", async () => {
+  const m = isolationMocks({ verifyConnectedDatabase: async () => { throw new Error("fixture connection failure"); } });
+  const snapshot = await loadAuthoritativeDevelopmentSafetySnapshot(m.deps);
+  assert.equal(evaluateDevelopmentGatewaySafety(snapshot).ok, false);
+  assert.equal(m.calls.upstream, 0);
+});
+test("6F.6A identity 23 missing connected database verification fails", () => {
+  const snapshot: Partial<DevelopmentSafetySnapshot> = makeValidSafetySnapshot();
+  delete snapshot.connectedDevelopmentDatabaseVerified;
+  assert.equal(evaluateDevelopmentGatewaySafety(snapshot).ok, false);
+});
+test("6F.6A identity 24 missing upstream database verification fails", () => {
+  const snapshot: Partial<DevelopmentSafetySnapshot> = makeValidSafetySnapshot();
+  delete snapshot.upstreamDevelopmentDatabaseVerified;
+  assert.equal(evaluateDevelopmentGatewaySafety(snapshot).ok, false);
+});
+test("6F.6A identity 25 mismatched upstream database target fails", async () => {
+  const m = isolationMocks({
+    verifyUpstreamApplication: async () => ({ reachable: true, publicRegistrationOpen: false, upstreamDatabaseVerified: false }),
+  });
+  await assert.rejects(() => loadAuthoritativeDevelopmentSafetySnapshot(m.deps), /upstream application development identity/);
+  assert.equal(m.calls.email, 0);
+  assert.equal(m.calls.flags, 0);
+});
+test("6F.6A identity 26 correct development identities and safety controls pass", async () => {
+  const m = isolationMocks();
+  assert.equal(evaluateDevelopmentGatewaySafety(await loadAuthoritativeDevelopmentSafetySnapshot(m.deps)).ok, true);
+});
+test("6F.6A identity 27 disabled launch flags cannot compensate for invalid database identity", async () => {
+  const m = isolationMocks({ env: { ...FIXTURE_ENV, DATABASE_URL: "postgresql://db.example.invalid/heliumdb" } });
+  assert.equal(evaluateDevelopmentGatewaySafety(await loadAuthoritativeDevelopmentSafetySnapshot(m.deps)).ok, false);
+  assert.equal(m.calls.database, 0);
+  assert.equal(m.calls.flags, 0);
+});
+test("6F.6A identity 28 missing safety snapshot verification fields fail closed", () => {
+  for (const key of Object.keys(makeValidSafetySnapshot()) as Array<keyof DevelopmentSafetySnapshot>) {
+    if (key === "replitDeployment") continue; // undefined explicitly means non-deployment
+    const snapshot: Partial<DevelopmentSafetySnapshot> = makeValidSafetySnapshot();
+    delete snapshot[key];
+    assert.equal(evaluateDevelopmentGatewaySafety(snapshot).ok, false, `Missing ${key} must fail`);
+  }
+});
+
+async function expectRejectedBeforeBind(m: ReturnType<typeof isolationMocks>) {
+  await assert.rejects(() => startResendWebhookTunnel({
+    argv: [MANUAL_ACTIVATION_FLAG],
+    gatewayPort: 0,
+    safetyDeps: m.deps,
+    registerSignalHandlers: false,
+    spawnTunnel: () => { m.calls.child++; return new MockTunnelChild(); },
+  }));
+  assert.equal(m.stages.includes("bind_gateway"), false);
+  assert.equal(m.calls.child, 0);
+}
+test("6F.6A order 29 invalid static DB target causes zero connections and zero binds", async () => {
+  const m = isolationMocks({ env: { ...FIXTURE_ENV, DATABASE_URL: "postgresql://db.example.invalid/heliumdb" } });
+  await expectRejectedBeforeBind(m);
+  assert.equal(m.calls.database, 0);
+});
+test("6F.6A order 30 invalid development environment causes zero connections", async () => {
+  const m = isolationMocks({ env: { ...FIXTURE_ENV, NODE_ENV: "production" } });
+  await expectRejectedBeforeBind(m);
+  assert.equal(m.calls.database, 0);
+});
+test("6F.6A order 31 failed connected database identity prevents bind and spawn", async () => {
+  await expectRejectedBeforeBind(isolationMocks({
+    verifyConnectedDatabase: async () => ({ currentDatabase: "other", launchFlagsAllFalse: true }),
+  }));
+});
+test("6F.6A order 32 failed upstream verification prevents bind and spawn", async () => {
+  await expectRejectedBeforeBind(isolationMocks({
+    verifyUpstreamApplication: async () => ({ reachable: true, publicRegistrationOpen: false, upstreamDatabaseVerified: false }),
+  }));
+});
+test("6F.6A order 33 failed commercial safety verification prevents bind and spawn", async () => {
+  await expectRejectedBeforeBind(isolationMocks({ verifyCommercialLaunchState: async () => false }));
+});
+test("6F.6A order 34 any failed safety gate prevents cloudflared creation", async () => {
+  for (const change of [{ deliveryMode: "test_allowlist" }, { productionDeliveryLocked: false }, { webhookSecretConfigured: false }]) {
+    const m = isolationMocks({
+      readEmailConfig: async () => ({
+        isDevelopmentEnv: true, deliveryMode: "suppressed", productionDeliveryLocked: true, webhookSecretConfigured: true, ...change,
+      }),
+    });
+    await expectRejectedBeforeBind(m);
+    assert.equal(m.calls.flags, 0);
+  }
+});
+test("6F.6A order 35 successful mocked startup follows required sequence", async () => {
+  const m = isolationMocks();
+  const child = new MockTunnelChild();
+  const handle = await startResendWebhookTunnel({
+    argv: [MANUAL_ACTIVATION_FLAG], gatewayPort: 0, safetyDeps: m.deps, registerSignalHandlers: false,
+    spawnTunnel: () => { m.calls.child++; return child; },
+  });
+  try {
+    assert.deepEqual(m.stages, [
+      "validate_manual_activation", "validate_env_and_workspace", "validate_static_database_target",
+      "verify_connected_database", "verify_upstream_application", "verify_email_safety",
+      "verify_commercial_launch_flags", "validate_fixed_addresses", "bind_gateway", "spawn_cloudflared",
+    ]);
+    assert.equal(m.calls.child, 1);
+  } finally { await handle.shutdown("fixture_complete"); }
+});
+test("6F.6A order 36 local lifecycle verification never spawns real cloudflared", async () => {
+  const m = isolationMocks();
+  const handle = await startResendWebhookTunnel({
+    argv: [LOCAL_LIFECYCLE_CHECK_FLAG], gatewayPort: 0, safetyDeps: m.deps, registerSignalHandlers: false,
+    spawnTunnel: () => { throw new Error("Local-only mode must not invoke any child factory"); },
+  });
+  await handle.shutdown("local_fixture_complete");
+  assert.equal(handle.child, null);
+  assert.equal(m.stages.includes("spawn_cloudflared"), false);
+});
+test("6F.6A order 37 mocked safety verification uses only injected DB and identity clients", async () => {
+  const m = isolationMocks();
+  const snapshot = await loadAuthoritativeDevelopmentSafetySnapshot(m.deps);
+  assert.equal(evaluateDevelopmentGatewaySafety(snapshot).ok, true);
+  assert.deepEqual(m.calls, { database: 1, upstream: 1, flags: 1, email: 1, child: 0 });
 });
 
 // ============================================================================
@@ -610,7 +869,7 @@ test("Environment & lifecycle controls (41-50): prod/unsafe guard, loopback-only
     { deliveryMode: "test_allowlist" },
     { productionDeliveryLocked: false },
     { webhookSecretConfigured: false },
-    { databaseConfigured: false },
+    { developmentDatabaseTargetVerified: false },
     { launchFlagsAllFalse: false },
     { localAppReachable: false },
     { localAppPublicRegistrationOpen: true },

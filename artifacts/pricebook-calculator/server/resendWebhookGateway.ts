@@ -17,10 +17,156 @@ export const RESEND_GATEWAY_MAX_CONCURRENT_UPSTREAM = 16 as const;
 export const RESEND_GATEWAY_RATE_LIMIT_MAX = 60 as const;
 export const RESEND_GATEWAY_RATE_LIMIT_WINDOW_MS = 60_000 as const;
 
+export const APPROVED_DEV_DB_HOSTNAME = "helium" as const;
+export const APPROVED_DEV_DB_NAME = "heliumdb" as const;
+export const APPROVED_DEV_DB_PORT = "5432" as const;
+
+const SUPPORTED_PG_PROTOCOLS = new Set(["postgresql:", "postgres:"]);
+const ALLOWED_DEV_DB_QUERY_PARAMS = new Set(["sslmode"]);
+const ALLOWED_SSL_MODES = new Set(["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]);
+const FORBIDDEN_PG_OVERRIDE_ENV_VARS = [
+  "PGHOSTADDR",
+  "PGSERVICE",
+  "PGSERVICEFILE",
+  "PGOPTIONS",
+  "PGPASSFILE",
+] as const;
+
 const MAX_SVIX_ID_BYTES = 256;
 const MAX_SVIX_TIMESTAMP_BYTES = 64;
 const MAX_SVIX_SIGNATURE_BYTES = 4096;
 const MAX_CONTENT_TYPE_BYTES = 256;
+
+export interface StaticDatabaseValidationResult {
+  ok: boolean;
+  reasons: string[];
+  /** Present only when ok === true; callers must pass this exact string to the DB client. */
+  effectiveDatabaseUrl?: string;
+  sanitizedTarget?: {
+    protocol: string;
+    hostname: string;
+    port: string;
+    database: string;
+  };
+}
+
+/**
+ * Deterministic, zero-network validation of the effective PostgreSQL target.
+ * Must run BEFORE any database client is instantiated or any network connection is opened.
+ * Never includes credentials, passwords, or raw connection strings in error reasons.
+ */
+export function validateDevelopmentDatabaseConfig(params: {
+  databaseUrl: string | undefined;
+  env?: Record<string, string | undefined>;
+}): StaticDatabaseValidationResult {
+  const reasons: string[] = [];
+  const rawUrl = params.databaseUrl;
+
+  if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
+    return { ok: false, reasons: ["DATABASE_URL is missing or empty."] };
+  }
+
+  const trimmed = rawUrl.trim();
+  if (rawUrl !== trimmed) {
+    reasons.push("DATABASE_URL contains ambiguous leading or trailing whitespace.");
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, reasons: ["DATABASE_URL could not be parsed as a valid URL."] };
+  }
+
+  if (!SUPPORTED_PG_PROTOCOLS.has(parsed.protocol)) {
+    reasons.push("DATABASE_URL must use an approved PostgreSQL protocol (postgresql: or postgres:).");
+  }
+
+  // Reject multi-host libpq connection strings (e.g. helium,evil.example.com)
+  const authoritySection = trimmed.slice(parsed.protocol.length + 2).split(/[/?#]/)[0] ?? "";
+  const hostPortPart = authoritySection.includes("@")
+    ? authoritySection.slice(authoritySection.lastIndexOf("@") + 1)
+    : authoritySection;
+  if (hostPortPart.includes(",")) {
+    reasons.push("Ambiguous multi-host DATABASE_URL authority is rejected.");
+  }
+
+  const normalizedHost = parsed.hostname.toLowerCase();
+  if (normalizedHost !== APPROVED_DEV_DB_HOSTNAME) {
+    reasons.push(
+      `DATABASE_URL hostname does not exactly match the approved internal development host ('${APPROVED_DEV_DB_HOSTNAME}').`,
+    );
+  }
+
+  if (parsed.port !== "" && parsed.port !== APPROVED_DEV_DB_PORT) {
+    reasons.push(`DATABASE_URL port must be default or '${APPROVED_DEV_DB_PORT}'.`);
+  }
+
+  const rawPathname = parsed.pathname;
+  if (rawPathname !== `/${APPROVED_DEV_DB_NAME}`) {
+    reasons.push(`DATABASE_URL database pathname must be exactly '/${APPROVED_DEV_DB_NAME}'.`);
+  }
+
+  if (parsed.hash && parsed.hash.length > 0) {
+    reasons.push("DATABASE_URL must not contain a URL fragment.");
+  }
+
+  const queryKeys = new Set<string>();
+  for (const [key, value] of parsed.searchParams.entries()) {
+    if (!ALLOWED_DEV_DB_QUERY_PARAMS.has(key) || queryKeys.has(key)) {
+      reasons.push("Unsupported or ambiguous DATABASE_URL query parameters rejected.");
+    } else if (key === "sslmode" && !ALLOWED_SSL_MODES.has(value)) {
+      reasons.push("Unsupported sslmode value in DATABASE_URL.");
+    }
+    queryKeys.add(key);
+  }
+
+  // Check PG* environment overrides so no ambient libpq variable can diverge from the validated URL
+  const env = params.env ?? {};
+  if (env.PGHOST !== undefined && env.PGHOST !== "" && env.PGHOST !== APPROVED_DEV_DB_HOSTNAME) {
+    reasons.push(`PGHOST override does not match approved development host ('${APPROVED_DEV_DB_HOSTNAME}').`);
+  }
+  if (env.PGDATABASE !== undefined && env.PGDATABASE !== "" && env.PGDATABASE !== APPROVED_DEV_DB_NAME) {
+    reasons.push(`PGDATABASE override does not match approved development database ('${APPROVED_DEV_DB_NAME}').`);
+  }
+  if (env.PGPORT !== undefined && env.PGPORT !== "" && env.PGPORT !== APPROVED_DEV_DB_PORT) {
+    reasons.push(`PGPORT override does not match approved development port ('${APPROVED_DEV_DB_PORT}').`);
+  }
+  for (const forbidden of FORBIDDEN_PG_OVERRIDE_ENV_VARS) {
+    const val = env[forbidden];
+    if (typeof val === "string" && val.trim().length > 0) {
+      reasons.push(`Unsupported PostgreSQL connection override environment variable '${forbidden}' is set.`);
+    }
+  }
+  const approvedPgEnv = new Set(["PGHOST", "PGDATABASE", "PGPORT", "PGUSER", "PGPASSWORD"]);
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("PG") && !approvedPgEnv.has(key) && env[key]) {
+      reasons.push("Unsupported PostgreSQL environment connection configuration is set.");
+    }
+  }
+
+  if (reasons.length > 0) {
+    return { ok: false, reasons };
+  }
+
+  return {
+    ok: true,
+    reasons: [],
+    effectiveDatabaseUrl: trimmed,
+    sanitizedTarget: {
+      protocol: parsed.protocol,
+      hostname: normalizedHost,
+      port: parsed.port || APPROVED_DEV_DB_PORT,
+      database: APPROVED_DEV_DB_NAME,
+    },
+  };
+}
+
+export function isNonDeploymentIndicator(replitDeployment: string | undefined): boolean {
+  if (replitDeployment === undefined) return true;
+  const normalized = replitDeployment.trim().toLowerCase();
+  return normalized === "0" || normalized === "false";
+}
 
 export interface ResendWebhookGatewayOptions {
   targetPort?: number;
@@ -39,11 +185,14 @@ export interface ResendWebhookGatewayOptions {
 export interface DevelopmentSafetySnapshot {
   nodeEnv: string | undefined;
   replitDeployment: string | undefined;
+  replitDevDomainPresent: boolean;
   isDevelopmentEnv: boolean;
+  developmentDatabaseTargetVerified: boolean;
+  connectedDevelopmentDatabaseVerified: boolean;
+  upstreamDevelopmentDatabaseVerified: boolean;
   deliveryMode: string;
   productionDeliveryLocked: boolean;
   webhookSecretConfigured: boolean;
-  databaseConfigured: boolean;
   launchFlagsAllFalse: boolean;
   localAppReachable: boolean;
   localAppPublicRegistrationOpen: boolean;
@@ -56,40 +205,54 @@ export interface DevelopmentSafetyResult {
 
 /**
  * Pure, fail-closed validation of development isolation invariants.
+ * Missing, undefined, ambiguous, or false verification fields ALWAYS fail closed.
  * Operational callers must populate this snapshot from authoritative read-only checks.
  */
-export function evaluateDevelopmentGatewaySafety(snapshot: DevelopmentSafetySnapshot): DevelopmentSafetyResult {
+export function evaluateDevelopmentGatewaySafety(
+  snapshot: Partial<DevelopmentSafetySnapshot> | DevelopmentSafetySnapshot,
+): DevelopmentSafetyResult {
   const reasons: string[] = [];
 
   if (snapshot.nodeEnv !== "development") {
     reasons.push("NODE_ENV must be explicitly set to 'development'.");
   }
-  if (snapshot.replitDeployment === "1" || snapshot.replitDeployment === "true") {
-    reasons.push("Refusing to activate development webhook gateway in a deployed runtime.");
+  if (!isNonDeploymentIndicator(snapshot.replitDeployment)) {
+    reasons.push("Refusing to activate development webhook gateway in a deployed or ambiguous deployment runtime.");
   }
-  if (!snapshot.isDevelopmentEnv) {
+  if (snapshot.replitDevDomainPresent !== true) {
+    reasons.push("REPLIT_DEV_DOMAIN workspace identity is missing or blank.");
+  }
+  if (snapshot.isDevelopmentEnv !== true) {
     reasons.push("Authoritative email configuration does not report development environment.");
   }
-  if (snapshot.deliveryMode !== "suppressed") {
-    reasons.push(`EMAIL_DELIVERY_MODE must be 'suppressed' before tunnel activation (observed '${snapshot.deliveryMode}').`);
+  if (snapshot.developmentDatabaseTargetVerified !== true) {
+    reasons.push("Static development database target validation did not pass.");
   }
-  if (!snapshot.productionDeliveryLocked) {
+  if (snapshot.connectedDevelopmentDatabaseVerified !== true) {
+    reasons.push("Connected PostgreSQL database identity ('heliumdb') was not positively verified.");
+  }
+  if (snapshot.upstreamDevelopmentDatabaseVerified !== true) {
+    reasons.push("Running upstream Express application database isolation was not positively verified.");
+  }
+  if (snapshot.deliveryMode !== "suppressed") {
+    reasons.push(
+      `EMAIL_DELIVERY_MODE must be 'suppressed' before tunnel activation (observed '${snapshot.deliveryMode ?? "undefined"}').`,
+    );
+  }
+  if (snapshot.productionDeliveryLocked !== true) {
     reasons.push("Production email delivery lock is not active.");
   }
-  if (!snapshot.webhookSecretConfigured) {
+  if (snapshot.webhookSecretConfigured !== true) {
     reasons.push("RESEND_WEBHOOK_SECRET is not configured.");
   }
-  if (!snapshot.databaseConfigured) {
-    reasons.push("Development DATABASE_URL is not configured.");
-  }
-  if (!snapshot.launchFlagsAllFalse) {
+  if (snapshot.launchFlagsAllFalse !== true) {
     reasons.push("All four billing_launch_state commercial launch flags must be false.");
   }
-  if (!snapshot.localAppReachable) {
+  if (snapshot.localAppReachable !== true) {
     reasons.push(`Local development application is not reachable on http://${RESEND_UPSTREAM_HOST}:${RESEND_UPSTREAM_PORT}.`);
   }
-  if (snapshot.localAppPublicRegistrationOpen) {
-    reasons.push("Local development application reports publicRegistrationOpen=true.");
+  if (snapshot.localAppPublicRegistrationOpen !== false) {
+    reasons.push("Local development application does not confirm publicRegistrationOpen=false.");
   }
 
   return { ok: reasons.length === 0, reasons };
