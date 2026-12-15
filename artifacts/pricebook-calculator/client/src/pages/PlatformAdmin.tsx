@@ -704,14 +704,14 @@ function OverviewSection({ onNavigate }: { onNavigate: (section: SectionId) => v
                 </Button>
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 pt-1">
+              <div className="grid grid-cols-1 2xl:grid-cols-2 gap-x-5 gap-y-1.5 pt-1">
                 {commercialFlags.map((flag) => (
                   <div
                     key={flag.id}
-                    className="flex items-center justify-between gap-2 min-w-0"
+                    className="flex items-center justify-between gap-3 min-w-0"
                     data-testid={`commercial-flag-${flag.id}`}
                   >
-                    <span className="text-xs text-muted-foreground truncate">{flag.label}</span>
+                    <span className="text-xs text-muted-foreground leading-snug">{flag.label}</span>
                     {billingQ.isLoading || flag.enabled === undefined ? (
                       <Skeleton className="h-5 w-16 rounded-full shrink-0" />
                     ) : (

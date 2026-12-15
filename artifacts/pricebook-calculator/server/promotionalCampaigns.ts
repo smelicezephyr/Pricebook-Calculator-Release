@@ -20,7 +20,7 @@ export function resolveEffectiveCampaignMaxOrgs(
   campaignKey: string,
   persistedMaxOrgs: number | null | undefined,
 ): number {
-  const numeric = Number(persistedMaxOrgs);
+  const numeric = persistedMaxOrgs === null || persistedMaxOrgs === undefined ? NaN : Number(persistedMaxOrgs);
   const hasValidPersisted = Number.isFinite(numeric) && numeric >= 0;
   if (campaignKey === FOUNDING_CAMPAIGN_KEY) {
     return hasValidPersisted ? Math.min(numeric, FOUNDING_MAX_QUALIFYING_ORGS) : FOUNDING_MAX_QUALIFYING_ORGS;
