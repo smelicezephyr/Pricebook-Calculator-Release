@@ -19,6 +19,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { PricingStickyHeader } from "@/components/pricing/PricingStickyHeader";
+import { PricingFaqSection } from "@/components/pricing/PricingFaqSection";
+import { BackToTopButton } from "@/components/pricing/BackToTopButton";
 import {
   COMMERCIAL_CATALOG_VERSION,
   COMMERCIAL_PLAN_CATALOG,
@@ -370,57 +373,15 @@ export default function Pricing() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col overflow-x-clip" data-testid="public-pricing-page">
-      {/* Public Navigation */}
-      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3.5 sm:px-6 lg:px-8">
-          <Link href="/pricing" className="flex shrink-0 items-center gap-2.5" data-testid="public-nav-logo">
-            <img src={horizontalLogo} alt="Pricebook Calc" className="h-8 w-auto object-contain sm:h-9" />
-          </Link>
-          <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-600" aria-label="Public navigation">
-            <a href="#plans" className="hover:text-slate-950 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded-sm">Plans</a>
-            <a href="#comparison" className="hover:text-slate-950 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded-sm">Feature Comparison</a>
-            <a href="#onboarding-partners" className="hover:text-slate-950 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded-sm">Onboarding &amp; Partners</a>
-            <a href="#faq" className="hover:text-slate-950 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded-sm">FAQ</a>
-          </nav>
-          <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">
-            <Button variant="outline" size="sm" asChild data-testid="public-nav-signin">
-              <Link href="/login">Sign in</Link>
-            </Button>
-            {foundingWaitlistOpen ? (
-              <Button
-                type="button"
-                size="sm"
-                onClick={() => openInquiryModal("founding_customer", "growth")}
-                className="bg-blue-700 hover:bg-blue-800 text-white font-semibold"
-                data-testid="public-nav-request-seat"
-              >
-                Request a Seat
-              </Button>
-            ) : (
-              <span
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-100 px-3 py-1.5 text-xs font-medium text-slate-600"
-                data-testid="public-nav-waitlist-closed"
-              >
-                <Lock className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
-                Waitlist Closed
-              </span>
-            )}
-          </div>
-        </div>
-        <nav
-          className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 border-t border-slate-100 px-4 py-2 text-xs font-medium text-slate-600 md:hidden"
-          aria-label="Mobile public navigation"
-        >
-          <a href="#plans" className="hover:text-slate-950 transition-colors">Plans</a>
-          <a href="#comparison" className="hover:text-slate-950 transition-colors">Feature Comparison</a>
-          <a href="#onboarding-partners" className="hover:text-slate-950 transition-colors">Onboarding &amp; Partners</a>
-          <a href="#faq" className="hover:text-slate-950 transition-colors">FAQ</a>
-        </nav>
-      </header>
+      {/* Sticky Public Pricing Navigation */}
+      <PricingStickyHeader
+        foundingWaitlistOpen={foundingWaitlistOpen}
+        onRequestSeat={() => openInquiryModal("founding_customer", "growth")}
+      />
 
       <main className="flex-1">
-        {/* Hero + Billing Interval Toggle */}
-        <section id="plans" className="bg-gradient-to-b from-slate-950 via-slate-900 to-blue-950 px-4 py-12 text-white sm:px-6 lg:px-8 lg:py-16">
+        {/* Overview Hero + Billing Interval Toggle & Plans */}
+        <section id="overview" className="scroll-mt-24 bg-gradient-to-b from-slate-950 via-slate-900 to-blue-950 px-4 py-12 text-white sm:px-6 lg:px-8 lg:py-16">
           <div className="mx-auto max-w-7xl">
             <div className="mx-auto max-w-3xl text-center">
               <p className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/5 px-3.5 py-1 text-xs font-medium text-blue-100" data-testid="hero-eyebrow">
@@ -451,8 +412,12 @@ export default function Pricing() {
                 </p>
               )}
 
+              {/* Reserved insertion point for future Promotional Video workstream (do not render placeholder until video exists) */}
+
+              {/* Plans & Pricing Controls Anchor */}
+              <div id="plans" className="scroll-mt-24 pt-7">
               {/* Billing Interval & Promotional Pricing Mode Controls */}
-              <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
+              <div className="flex flex-wrap items-center justify-center gap-3">
                 <div className="inline-flex items-center rounded-xl border border-white/15 bg-white/10 p-1" role="tablist" aria-label="Billing interval">
                   <button
                     type="button"
@@ -510,6 +475,7 @@ export default function Pricing() {
                     Standard Pricing
                   </button>
                 </div>
+              </div>
               </div>
             </div>
 
@@ -830,7 +796,7 @@ export default function Pricing() {
         </section>
 
         {/* Feature Comparison Section */}
-        <section id="comparison" className="mx-auto max-w-7xl px-4 py-14 sm:px-6 lg:px-8" data-testid="section-feature-comparison">
+        <section id="comparison" className="scroll-mt-24 mx-auto max-w-7xl px-4 py-14 sm:px-6 lg:px-8" data-testid="section-feature-comparison">
           <div className="max-w-2xl">
             <p className="text-xs font-semibold uppercase tracking-[0.16em] text-blue-700">Feature Comparison</p>
             <h2 className="mt-2 text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl">
@@ -941,7 +907,7 @@ export default function Pricing() {
         </section>
 
         {/* Guided Onboarding & Consultant Partner Program */}
-        <section id="onboarding-partners" className="border-y border-slate-200 bg-white px-4 py-14 sm:px-6 lg:px-8" data-testid="section-onboarding-partners">
+        <section id="onboarding-partners" className="scroll-mt-24 border-y border-slate-200 bg-white px-4 py-14 sm:px-6 lg:px-8" data-testid="section-onboarding-partners">
           <div className="mx-auto grid max-w-7xl grid-cols-1 gap-8 lg:grid-cols-2">
             {/* Guided Onboarding */}
             <div className="rounded-2xl border border-slate-200 bg-slate-50 p-7 flex flex-col justify-between space-y-5" data-testid="card-guided-onboarding">
@@ -1037,26 +1003,17 @@ export default function Pricing() {
           </div>
         </section>
 
-        {/* Customer-Facing FAQs */}
-        <section id="faq" className="mx-auto max-w-6xl px-4 py-14 sm:px-6 lg:px-8" data-testid="section-pricing-faq">
-          <div className="text-center">
-            <p className="text-xs font-semibold uppercase tracking-[0.16em] text-blue-700 flex items-center justify-center gap-1.5">
-              <HelpCircle className="h-3.5 w-3.5" /> Frequently Asked Questions
-            </p>
-            <h2 className="mt-2 text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl">
-              Common questions about plans, billing &amp; ServiceTitan
-            </h2>
-          </div>
-          <div className="mt-8 grid grid-cols-1 gap-4 md:grid-cols-2">
-            {faqs.map((item) => (
-              <div key={item.q} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-                <h3 className="text-sm font-semibold text-slate-950">{item.q}</h3>
-                <p className="mt-2 text-xs leading-5 text-slate-600">{item.a}</p>
-              </div>
-            ))}
-          </div>
-        </section>
+        {/* Categorized, Searchable, Campaign-Aware FAQ Accordion + Closing CTA */}
+        <PricingFaqSection
+          faqs={faqs}
+          foundingWaitlistOpen={foundingWaitlistOpen}
+          checkoutOpen={checkoutOpen}
+          onRequestSeat={() => openInquiryModal("founding_customer", "growth")}
+          onContactEnterprise={() => openInquiryModal("enterprise")}
+        />
       </main>
+
+      <BackToTopButton />
 
       {/* Public Footer (no internal catalog version) */}
       <footer className="border-t border-slate-200 bg-white px-4 py-8 text-xs text-slate-500 sm:px-6 lg:px-8" data-testid="public-footer">
@@ -1067,9 +1024,11 @@ export default function Pricing() {
               <span>Independent financial pricing software for home service contractors.</span>
             </div>
             <div className="flex flex-wrap items-center gap-5 font-medium text-slate-600">
-              <a href="#plans" className="hover:text-slate-950">Pricing</a>
+              <a href="#overview" className="hover:text-slate-950">Overview</a>
+              <a href="#plans" className="hover:text-slate-950">Plans &amp; Pricing</a>
               <a href="#comparison" className="hover:text-slate-950">Feature Comparison</a>
-              <a href="#onboarding-partners" className="hover:text-slate-950">Partners</a>
+              <a href="#onboarding-partners" className="hover:text-slate-950">Onboarding &amp; Partners</a>
+              <a href="#faq" className="hover:text-slate-950">FAQ</a>
               <Link href="/login" className="hover:text-slate-950">Sign in</Link>
               <button type="button" onClick={() => setActiveModal("privacy")} className="hover:text-slate-950">
                 Privacy Policy
