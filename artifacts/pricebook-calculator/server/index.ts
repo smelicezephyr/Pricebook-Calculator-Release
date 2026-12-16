@@ -29,6 +29,7 @@ import {startBillingReconciler} from "./stripeFulfillment";
 import {registerStripeBilling} from "./stripeBillingRoutes";
 import {createWebhookTrace} from "./webhookTrace";
 import { registerInvitationEntry, registerInvitationAcceptance, registerWorkspaceTeam } from "./invitationRoutes";
+import { registerOwnerIdentityDiagnostic } from "./ownerIdentityDiagnostic";
 import { pushQueue } from "./pushQueue";
 
 const app = express();
@@ -178,6 +179,10 @@ app.use((req, res, next) => {
       ),
     })),
   );
+  // Temporary, disabled-by-default production owner identity verification diagnostic.
+  // Mounted after clerkMiddleware (always requires valid Clerk auth) and before bridgeClerkUser
+  // (read-only verification never creates app sessions or grants access to protected routes).
+  registerOwnerIdentityDiagnostic(app);
   registerInvitationEntry(app);
   app.use("/api", bridgeClerkUser);
   app.use("/api", refreshPlatformIdentity);
