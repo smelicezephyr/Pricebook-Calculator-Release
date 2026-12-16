@@ -50,13 +50,28 @@ function createTestServer(opts: { trustProxy?: boolean | number } = {}) {
   });
   app.use((req: any, _res, next) => {
     const role = req.headers["x-test-role"];
+    const fresh = req.headers["x-test-fresh"] !== "stale";
     req.session = { platformCsrf: "test-csrf-token" };
-    if (role === "super_admin") {
+    req.auth = Object.assign(
+      () => ({
+        tokenType: "session_token",
+        userId: role ? "user_test_waitlist" : null,
+        sessionId: role ? "sess_test_waitlist" : null,
+        sessionClaims: fresh
+          ? { fva: [1, -1], auth_time: Math.floor(Date.now() / 1000) - 30 }
+          : { fva: [45, -1], auth_time: Math.floor(Date.now() / 1000) - 3600 },
+      }),
+      { [Symbol.for("@clerk/express.auth")]: true },
+    );
+    if (role === "owner") {
       req.isAuthenticated = () => true;
-      req.user = { id: null, name: "Platform Owner", email: "owner@example.invalid", platformRole: "super_admin", appStatus: "active" };
+      req.user = { id: null, name: "Platform Owner", email: "owner@example.invalid", platformRole: "super_admin", appStatus: "active", isPlatformOwner: true };
+    } else if (role === "super_admin") {
+      req.isAuthenticated = () => true;
+      req.user = { id: null, name: "Secondary SuperAdmin", email: "admin2@example.invalid", platformRole: "super_admin", appStatus: "active", isPlatformOwner: false };
     } else if (role === "customer") {
       req.isAuthenticated = () => true;
-      req.user = { id: null, name: "Customer User", email: "cust@example.invalid", platformRole: "none", appStatus: "active" };
+      req.user = { id: null, name: "Customer User", email: "cust@example.invalid", platformRole: "none", appStatus: "active", isPlatformOwner: false };
     } else {
       req.isAuthenticated = () => false;
     }
@@ -213,16 +228,21 @@ test("6G3B-01..07. Waitlist availability defaults, fail-closed, precedence, audi
     });
     assert.equal(custInq.status, 403);
 
-    // 3 & 23. Super Admin opens public_waitlist_open -> audited, other 4 commercial flags remain false
+    // 3 & 23. Canonical Platform Owner opens public_waitlist_open -> audited, other 4 commercial flags remain false
     const openRes = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
       method: "PATCH",
       headers: {
         "content-type": "application/json",
         "origin": base,
-        "x-test-role": "super_admin",
+        "x-test-role": "owner",
         "x-platform-csrf": "test-csrf-token",
       },
-      body: JSON.stringify({ publicWaitlistOpen: true, reason: "Authorized Phase 6G.3B verification toggle" }),
+      body: JSON.stringify({
+        publicWaitlistOpen: true,
+        expectedEnvironment: "development",
+        reason: "Authorized Phase 6G.3B verification toggle",
+        confirmChange: true,
+      }),
     });
     assert.equal(openRes.status, 200);
     const openBody = await openRes.json();
@@ -1085,6 +1105,163 @@ test("6G3B.1-38. Stripe startup performs zero external webhook mutations by defa
     assert.equal(stripeRuntime.syncReady, true);
   } finally {
     Object.assign(stripeRuntime, prev);
+  }
+});
+
+test("Phase 6G.10A: Waitlist availability enforces canonical owner, CSRF, recent sign-in, env check, idempotency, and atomic dual audit", async () => {
+  await resetWaitlistFixtures();
+  const srv = createTestServer({ trustProxy: true });
+  const base = await srv.listen();
+
+  const validOpenBody = {
+    publicWaitlistOpen: true,
+    expectedEnvironment: "development",
+    reason: "Phase 6G.10A canonical owner waitlist open verification",
+    confirmChange: true,
+  };
+  const validCloseBody = {
+    publicWaitlistOpen: false,
+    expectedEnvironment: "development",
+    reason: "Phase 6G.10A canonical owner waitlist close verification",
+    confirmChange: true,
+  };
+
+  try {
+    const { rows: [beforeCounts] } = await pool.query(`
+      SELECT
+        (SELECT count(*)::int FROM billing_audit_logs WHERE action = 'waitlist.availability_updated') AS bill_audits,
+        (SELECT count(*)::int FROM platform_audit_logs WHERE action = 'waitlist_availability_updated') AS plat_audits
+    `);
+
+    // 1. Secondary Super Admin retains read-only visibility (GET 200, canManageWaitlistAvailability=false)
+    const secGet = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+      headers: { "x-test-role": "super_admin" },
+    });
+    assert.equal(secGet.status, 200);
+    assert.equal((await secGet.json()).canManageWaitlistAvailability, false);
+
+    const ownerGet = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+      headers: { "x-test-role": "owner" },
+    });
+    assert.equal(ownerGet.status, 200);
+    assert.equal((await ownerGet.json()).canManageWaitlistAvailability, true);
+
+    // 2. Unauthenticated, customer, and non-owner super_admin PATCH requests rejected
+    const rUnauth = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", origin: base, "x-platform-csrf": "test-csrf-token" },
+      body: JSON.stringify(validOpenBody),
+    });
+    assert.equal(rUnauth.status, 401);
+
+    const rCust = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", origin: base, "x-platform-csrf": "test-csrf-token", "x-test-role": "customer" },
+      body: JSON.stringify(validOpenBody),
+    });
+    assert.equal(rCust.status, 403);
+    assert.equal((await rCust.json()).code, "platform_owner_required");
+
+    const rSec = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", origin: base, "x-platform-csrf": "test-csrf-token", "x-test-role": "super_admin" },
+      body: JSON.stringify(validOpenBody),
+    });
+    assert.equal(rSec.status, 403);
+    assert.equal((await rSec.json()).code, "platform_owner_required");
+
+    // 3. Invalid CSRF rejected (403 csrf_invalid)
+    const rBadCsrf = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", origin: base, "x-platform-csrf": "wrong-csrf", "x-test-role": "owner" },
+      body: JSON.stringify(validOpenBody),
+    });
+    assert.equal(rBadCsrf.status, 403);
+    assert.equal((await rBadCsrf.json()).code, "csrf_invalid");
+
+    // 4. Stale sign-in rejected (403 reauthentication_required)
+    const rStale = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", origin: base, "x-platform-csrf": "test-csrf-token", "x-test-role": "owner", "x-test-fresh": "stale" },
+      body: JSON.stringify(validOpenBody),
+    });
+    assert.equal(rStale.status, 403);
+    assert.equal((await rStale.json()).code, "reauthentication_required");
+
+    // 5. Wrong target environment rejected (400 environment_mismatch)
+    const rWrongEnv = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", origin: base, "x-platform-csrf": "test-csrf-token", "x-test-role": "owner" },
+      body: JSON.stringify({ ...validOpenBody, expectedEnvironment: "production" }),
+    });
+    assert.equal(rWrongEnv.status, 400);
+    assert.equal((await rWrongEnv.json()).code, "environment_mismatch");
+
+    // 6. Missing explicit confirmation rejected (400)
+    const rNoConfirm = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", origin: base, "x-platform-csrf": "test-csrf-token", "x-test-role": "owner" },
+      body: JSON.stringify({ publicWaitlistOpen: true, expectedEnvironment: "development", reason: "Missing confirm" }),
+    });
+    assert.equal(rNoConfirm.status, 400);
+
+    // 7. Valid canonical owner open succeeds and writes BOTH billing_audit_logs & platform_audit_logs atomically
+    const rOpen = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", origin: base, "x-platform-csrf": "test-csrf-token", "x-test-role": "owner" },
+      body: JSON.stringify(validOpenBody),
+    });
+    assert.equal(rOpen.status, 200);
+    const openData = await rOpen.json();
+    assert.equal(openData.unchanged, false);
+    assert.equal(openData.availability.publicWaitlistOpen, true);
+    assert.ok(openData.platformAuditLogId);
+
+    // 8. Identical repeated request is idempotent (unchanged=true, ZERO duplicate audits!)
+    const rRepeat = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", origin: base, "x-platform-csrf": "test-csrf-token", "x-test-role": "owner" },
+      body: JSON.stringify(validOpenBody),
+    });
+    assert.equal(rRepeat.status, 200);
+    const repData = await rRepeat.json();
+    assert.equal(repData.unchanged, true);
+    assert.equal(repData.platformAuditLogId, null);
+
+    const { rows: [afterOpenCounts] } = await pool.query(`
+      SELECT
+        (SELECT count(*)::int FROM billing_audit_logs WHERE action = 'waitlist.availability_updated') AS bill_audits,
+        (SELECT count(*)::int FROM platform_audit_logs WHERE action = 'waitlist_availability_updated') AS plat_audits
+    `);
+    assert.equal(afterOpenCounts.bill_audits, beforeCounts.bill_audits + 1);
+    assert.equal(afterOpenCounts.plat_audits, beforeCounts.plat_audits + 1);
+
+    // 9. Valid canonical owner close succeeds, writes BOTH audits, keeps other 4 flags false
+    const rClose = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", origin: base, "x-platform-csrf": "test-csrf-token", "x-test-role": "owner" },
+      body: JSON.stringify(validCloseBody),
+    });
+    assert.equal(rClose.status, 200);
+    const closeData = await rClose.json();
+    assert.equal(closeData.unchanged, false);
+    assert.equal(closeData.availability.publicWaitlistOpen, false);
+    assert.deepEqual(closeData.availability.otherCommercialFlags, {
+      publicRegistrationOpen: false,
+      customerCheckoutEnabled: false,
+      liveBillingEnabled: false,
+      productionEnforcementEnabled: false,
+    });
+
+    const { rows: [afterCloseCounts] } = await pool.query(`
+      SELECT
+        (SELECT count(*)::int FROM billing_audit_logs WHERE action = 'waitlist.availability_updated') AS bill_audits,
+        (SELECT count(*)::int FROM platform_audit_logs WHERE action = 'waitlist_availability_updated') AS plat_audits
+    `);
+    assert.equal(afterCloseCounts.bill_audits, beforeCounts.bill_audits + 2);
+    assert.equal(afterCloseCounts.plat_audits, beforeCounts.plat_audits + 2);
+  } finally {
+    await srv.close();
   }
 });
 

@@ -4,7 +4,7 @@ import { isIP } from "node:net";
 import { z } from "zod";
 import { pool } from "./db";
 import { billingAudit } from "./billingState";
-import { platformCsrf, requireSuperAdmin } from "./platformSecurity";
+import { platformCsrf, requirePlatformOwner, requireRecentSignIn, requireSuperAdmin } from "./platformSecurity";
 import { scheduleNotification } from "./notificationService";
 
 export const INQUIRY_STATUSES = [
@@ -941,8 +941,8 @@ export function registerSalesInquiries(app: Express) {
     }
   });
 
-  // Platform Super Admin: View independent public waitlist availability and audit history
-  app.get("/api/platform-admin/waitlist/availability", requireSuperAdmin, async (_req, res) => {
+  // Platform Super Admin: View independent public waitlist availability and audit history (read-only for secondary Super Admins)
+  app.get("/api/platform-admin/waitlist/availability", requireSuperAdmin, async (req, res) => {
     try {
       res.setHeader("Cache-Control", "no-store");
       const availability = await evaluateFoundingWaitlistAvailability();
@@ -954,84 +954,140 @@ export function registerSalesInquiries(app: Express) {
           ORDER BY a.id DESC
           LIMIT 25`,
       );
-      return res.json({ availability, audit });
+      return res.json({
+        availability,
+        canManageWaitlistAvailability: Boolean(req.user?.isPlatformOwner),
+        audit,
+      });
     } catch {
       return res.status(500).json({ message: "Unable to load waitlist availability." });
     }
   });
 
-  // Platform Super Admin: Toggle independent public_waitlist_open control with mandatory audit log.
+  // Canonical Platform Owner: Toggle independent public_waitlist_open control with atomic dual audit logs.
   // NEVER modifies public_registration_open, customer_checkout_enabled, live_billing_enabled,
   // or production_enforcement_enabled.
-  app.patch("/api/platform-admin/waitlist/availability", requireSuperAdmin, platformCsrf, async (req, res) => {
-    try {
-      res.setHeader("Cache-Control", "no-store");
-      const schema = z
-        .object({
-          publicWaitlistOpen: z.boolean(),
-          reason: z.string().trim().min(5, "Provide a brief audit reason (at least 5 characters).").max(500),
-        })
-        .strict();
-      const parsed = schema.safeParse(req.body);
-      if (!parsed.success) {
-        return res.status(400).json({
-          message: parsed.error.errors[0]?.message ?? "Invalid waitlist availability update.",
-        });
-      }
-
-      const environment = resolveInquiryEnvironment();
-      const client = await pool.connect();
+  app.patch(
+    "/api/platform-admin/waitlist/availability",
+    requirePlatformOwner,
+    platformCsrf,
+    requireRecentSignIn,
+    async (req, res) => {
       try {
-        await client.query("BEGIN");
-        const { rows: [current] } = await client.query(
-          `SELECT public_waitlist_open,
-                  public_registration_open,
-                  customer_checkout_enabled,
-                  live_billing_enabled,
-                  production_enforcement_enabled
-             FROM billing_launch_state
-            WHERE id = 1
-              FOR UPDATE`,
-        );
-        if (!current) {
-          await client.query("ROLLBACK");
-          return res.status(409).json({ message: "Launch state configuration is missing." });
+        res.setHeader("Cache-Control", "no-store");
+        const schema = z
+          .object({
+            publicWaitlistOpen: z.boolean(),
+            expectedEnvironment: z.enum(["development", "production"]),
+            reason: z.string().trim().min(5, "Provide a brief audit reason (at least 5 characters).").max(500),
+            confirmChange: z.literal(true, {
+              errorMap: () => ({ message: "Explicit confirmation is required before changing waitlist availability." }),
+            }),
+          })
+          .strict();
+        const parsed = schema.safeParse(req.body);
+        if (!parsed.success) {
+          return res.status(400).json({
+            message: parsed.error.errors[0]?.message ?? "Invalid waitlist availability update.",
+          });
         }
 
-        const previousValue = current.public_waitlist_open === true;
-        const nextValue = parsed.data.publicWaitlistOpen;
+        const environment = resolveInquiryEnvironment();
+        if (parsed.data.expectedEnvironment !== environment) {
+          return res.status(400).json({
+            code: "environment_mismatch",
+            message: `Target environment mismatch: expected '${parsed.data.expectedEnvironment}', runtime is '${environment}'.`,
+          });
+        }
 
-        await client.query(
-          `UPDATE billing_launch_state
-              SET public_waitlist_open = $1
-            WHERE id = 1`,
-          [nextValue],
-        );
+        let unchanged = false;
+        let platformAuditLogId: number | null = null;
+        const client = await pool.connect();
+        try {
+          await client.query("BEGIN");
+          const { rows: [current] } = await client.query(
+            `SELECT public_waitlist_open,
+                    public_registration_open,
+                    customer_checkout_enabled,
+                    live_billing_enabled,
+                    production_enforcement_enabled
+               FROM billing_launch_state
+              WHERE id = 1
+                FOR UPDATE`,
+          );
+          if (!current) {
+            await client.query("ROLLBACK");
+            return res.status(409).json({ message: "Launch state configuration is missing." });
+          }
 
-        await billingAudit(
-          client,
-          req.user?.id ?? null,
-          "waitlist.availability_updated",
-          null,
-          parsed.data.reason,
-          { publicWaitlistOpen: previousValue, environment },
-          { publicWaitlistOpen: nextValue, environment },
-        );
+          const previousValue = current.public_waitlist_open === true;
+          const nextValue = parsed.data.publicWaitlistOpen;
 
-        await client.query("COMMIT");
-      } catch (txErr) {
-        await client.query("ROLLBACK").catch(() => {});
-        throw txErr;
-      } finally {
-        client.release();
+          if (previousValue === nextValue) {
+            await client.query("ROLLBACK");
+            unchanged = true;
+          } else {
+            await client.query(
+              `UPDATE billing_launch_state
+                  SET public_waitlist_open = $1
+                WHERE id = 1`,
+              [nextValue],
+            );
+
+            await billingAudit(
+              client,
+              req.user?.id ?? null,
+              "waitlist.availability_updated",
+              null,
+              parsed.data.reason,
+              { publicWaitlistOpen: previousValue, environment },
+              { publicWaitlistOpen: nextValue, environment },
+            );
+
+            const { rows: [platAudit] } = await client.query<{ id: number }>(
+              `INSERT INTO platform_audit_logs
+                 (actor_user_id, action, workspace_id, target_user_id, reason, details, outcome)
+               VALUES ($1, 'waitlist_availability_updated', NULL, $2, $3, $4::json, 'success')
+               RETURNING id`,
+              [
+                req.user?.id ?? null,
+                req.user?.id ?? null,
+                parsed.data.reason,
+                JSON.stringify({
+                  environment,
+                  previousPublicWaitlistOpen: previousValue,
+                  newPublicWaitlistOpen: nextValue,
+                  otherCommercialFlags: {
+                    publicRegistrationOpen: current.public_registration_open === true,
+                    customerCheckoutEnabled: current.customer_checkout_enabled === true,
+                    liveBillingEnabled: current.live_billing_enabled === true,
+                    productionEnforcementEnabled: current.production_enforcement_enabled === true,
+                  },
+                }),
+              ],
+            );
+            platformAuditLogId = platAudit?.id ?? null;
+
+            await client.query("COMMIT");
+          }
+        } catch (txErr) {
+          await client.query("ROLLBACK").catch(() => {});
+          throw txErr;
+        } finally {
+          client.release();
+        }
+
+        const availability = await evaluateFoundingWaitlistAvailability();
+        return res.json({
+          availability,
+          unchanged,
+          platformAuditLogId,
+        });
+      } catch {
+        return res.status(500).json({ message: "Unable to update waitlist availability." });
       }
-
-      const availability = await evaluateFoundingWaitlistAvailability();
-      return res.json({ availability });
-    } catch {
-      return res.status(500).json({ message: "Unable to update waitlist availability." });
-    }
-  });
+    },
+  );
 
   // Platform Super Admin: Environment-scoped Sales & Waitlist listing with search, filters, counts & availability
   app.get("/api/platform-admin/inquiries", requireSuperAdmin, async (req, res) => {
@@ -1115,6 +1171,7 @@ export function registerSalesInquiries(app: Express) {
       const c = countsRes.rows[0] ?? { total: 0, founding_customer: 0, enterprise: 0, consultant_partner: 0 };
       return res.json({
         environment,
+        canManageWaitlistAvailability: Boolean(req.user?.isPlatformOwner),
         availability,
         availabilityAudit: availabilityAuditRes.rows,
         counts: {

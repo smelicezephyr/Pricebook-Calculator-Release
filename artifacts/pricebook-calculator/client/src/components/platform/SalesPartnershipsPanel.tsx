@@ -78,6 +78,7 @@ interface AvailabilityAuditRow {
 
 interface InquiriesResponse {
   environment?: "development" | "production";
+  canManageWaitlistAvailability?: boolean;
   availability?: WaitlistAvailability;
   availabilityAudit?: AvailabilityAuditRow[];
   counts?: {
@@ -112,6 +113,7 @@ export default function SalesPartnershipsPanel() {
 
   // Waitlist availability control state
   const [availabilityReason, setAvailabilityReason] = useState("");
+  const [confirmWaitlistChange, setConfirmWaitlistChange] = useState(false);
   const [togglingWaitlist, setTogglingWaitlist] = useState(false);
   const [availabilityMessage, setAvailabilityMessage] = useState<string | null>(null);
 
@@ -161,22 +163,38 @@ export default function SalesPartnershipsPanel() {
     }
   };
 
+  const targetEnv = q.data?.environment ?? availability?.environment ?? "development";
+  const canManageWaitlist = Boolean(q.data?.canManageWaitlistAvailability);
+
   const handleToggleWaitlist = async (nextOpen: boolean) => {
     const trimmed = availabilityReason.trim();
     if (trimmed.length < 5) {
       setAvailabilityMessage("Enter a brief audit reason (at least 5 characters) before changing waitlist availability.");
       return;
     }
+    if (!confirmWaitlistChange) {
+      setAvailabilityMessage("Confirm the target environment and waitlist change before submitting.");
+      return;
+    }
     setTogglingWaitlist(true);
     setAvailabilityMessage(null);
     try {
-      await paSend("PATCH", "/waitlist/availability", {
-        publicWaitlistOpen: nextOpen,
-        reason: trimmed,
-      });
+      const res = await paSend<{ unchanged?: boolean; platformAuditLogId?: number | null }>(
+        "PATCH",
+        "/waitlist/availability",
+        {
+          publicWaitlistOpen: nextOpen,
+          expectedEnvironment: targetEnv,
+          reason: trimmed,
+          confirmChange: true,
+        },
+      );
       setAvailabilityReason("");
+      setConfirmWaitlistChange(false);
       setAvailabilityMessage(
-        `Public waitlist set to ${nextOpen ? "Open" : "Closed"} and audited. Other commercial launch flags remain unchanged.`,
+        res.unchanged
+          ? `Public waitlist in ${targetEnv} was already ${nextOpen ? "Open" : "Closed"} (no duplicate audit recorded).`
+          : `Public waitlist set to ${nextOpen ? "Open" : "Closed"} in ${targetEnv} and audited${res.platformAuditLogId ? ` (Platform Audit #${res.platformAuditLogId})` : ""}. Other commercial launch flags remain unchanged.`,
       );
       await qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
     } catch (e) {
@@ -243,36 +261,77 @@ export default function SalesPartnershipsPanel() {
           </div>
         </div>
 
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-          <Input
-            value={availabilityReason}
-            onChange={(e) => setAvailabilityReason(e.target.value)}
-            placeholder="Audit reason for opening or closing the public waitlist (min 5 chars)..."
-            className="h-9 flex-1 text-xs"
-            maxLength={500}
-            aria-label="Audit reason for waitlist availability change"
-            data-testid="input-waitlist-reason"
-          />
-          <Button
-            type="button"
-            size="sm"
-            variant={availability?.publicWaitlistOpen ? "outline" : "default"}
-            disabled={togglingWaitlist || !availability?.configLoaded}
-            onClick={() => handleToggleWaitlist(!availability?.publicWaitlistOpen)}
-            className="gap-1.5 shrink-0"
-            data-testid="button-toggle-waitlist-availability"
-          >
-            {availability?.publicWaitlistOpen ? (
-              <>
-                <Lock size={14} aria-hidden="true" /> Close Public Waitlist
-              </>
-            ) : (
-              <>
-                <Unlock size={14} aria-hidden="true" /> Open Public Waitlist
-              </>
-            )}
-          </Button>
-        </div>
+        {canManageWaitlist ? (
+          <div className="space-y-2.5 rounded-lg border border-border/80 bg-muted/20 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-foreground">
+                Canonical Platform Owner Action (requires fresh sign-in within 10 minutes)
+              </span>
+              <span
+                className={`rounded-md px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide ${
+                  targetEnv === "production" ? "bg-blue-700 text-white" : "bg-slate-800 text-white"
+                }`}
+                data-testid="waitlist-target-env-pill"
+              >
+                Target Environment: {targetEnv}
+              </span>
+            </div>
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+              <Input
+                value={availabilityReason}
+                onChange={(e) => setAvailabilityReason(e.target.value)}
+                placeholder={`Audit reason for ${availability?.publicWaitlistOpen ? "closing" : "opening"} ${targetEnv} public waitlist (min 5 chars)...`}
+                className="h-9 flex-1 text-xs"
+                maxLength={500}
+                aria-label="Audit reason for waitlist availability change"
+                data-testid="input-waitlist-reason"
+              />
+              <Button
+                type="button"
+                size="sm"
+                variant={availability?.publicWaitlistOpen ? "outline" : "default"}
+                disabled={
+                  togglingWaitlist ||
+                  !availability?.configLoaded ||
+                  availabilityReason.trim().length < 5 ||
+                  !confirmWaitlistChange
+                }
+                onClick={() => handleToggleWaitlist(!availability?.publicWaitlistOpen)}
+                className="gap-1.5 shrink-0"
+                data-testid="button-toggle-waitlist-availability"
+              >
+                {availability?.publicWaitlistOpen ? (
+                  <>
+                    <Lock size={14} aria-hidden="true" /> Close Public Waitlist ({targetEnv})
+                  </>
+                ) : (
+                  <>
+                    <Unlock size={14} aria-hidden="true" /> Open Public Waitlist ({targetEnv})
+                  </>
+                )}
+              </Button>
+            </div>
+            <label className="flex items-start gap-2 text-xs text-foreground cursor-pointer">
+              <input
+                type="checkbox"
+                checked={confirmWaitlistChange}
+                onChange={(e) => setConfirmWaitlistChange(e.target.checked)}
+                className="mt-0.5"
+                data-testid="checkbox-confirm-waitlist-change"
+              />
+              <span>
+                I confirm{" "}
+                <strong>{availability?.publicWaitlistOpen ? "closing" : "opening"}</strong> the global public waitlist
+                in <strong className="uppercase">{targetEnv}</strong>. Public registration, customer checkout, live
+                billing, and production enforcement remain unchanged.
+              </span>
+            </label>
+          </div>
+        ) : (
+          <p className="rounded-lg border border-border/70 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+            Read-only view. Only the canonical Platform Owner can open or close global public waitlist availability.
+          </p>
+        )}
         <p className="text-[11px] text-muted-foreground">
           Independent of public registration, customer checkout, live billing, and production enforcement (all remain separately controlled).
         </p>
