@@ -64,6 +64,32 @@ export async function paSend<T>(
   return parse<T>(res);
 }
 
+export async function paDownloadCsv(path: string, body: unknown): Promise<{ blob: Blob; filename: string }> {
+  const send = async (token: string) =>
+    fetch(`${PREFIX}${path}`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json", "X-Platform-CSRF": token },
+      body: JSON.stringify(body ?? {}),
+    });
+  let res = await send(csrfToken ?? (await fetchCsrf()));
+  if (res.status === 403) {
+    const peek = await res.clone().json().catch(() => null);
+    if (typeof peek?.code === "string" && peek.code.toLowerCase().includes("csrf")) {
+      res = await send(await fetchCsrf());
+    }
+  }
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => null);
+    throw new PlatformApiError(errBody?.message || `Export failed (${res.status})`, res.status, errBody?.code);
+  }
+  const cd = res.headers.get("content-disposition") ?? "";
+  const match = cd.match(/filename="([^"]+)"/i);
+  const filename = match?.[1] ?? "inquiries-export.csv";
+  const blob = await res.blob();
+  return { blob, filename };
+}
+
 export function qs(params: Record<string, string | number | undefined | null>) {
   const u = new URLSearchParams();
   Object.entries(params).forEach(([k, v]) => {

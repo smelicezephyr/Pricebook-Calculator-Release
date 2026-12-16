@@ -1,17 +1,45 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { RefreshCw, Search, Building2, Users, CheckCircle2, ShieldCheck, Lock, Unlock } from "lucide-react";
+import {
+  RefreshCw,
+  Search,
+  Building2,
+  Users,
+  CheckCircle2,
+  ShieldCheck,
+  Lock,
+  Unlock,
+  Download,
+  Clock,
+  MessageSquarePlus,
+  Sparkles,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { paGet, paSend, fmtDate, errorText } from "@/lib/platformAdmin";
+import { paGet, paSend, paDownloadCsv, fmtDate, errorText } from "@/lib/platformAdmin";
+
+type FoundingStage =
+  | "seat_requested"
+  | "under_review"
+  | "qualified"
+  | "approved"
+  | "invited"
+  | "enrollment_started"
+  | "subscription_activated"
+  | "active_customer"
+  | "declined"
+  | "withdrawn";
 
 interface SalesInquiryRow {
   id: number;
   environment?: "development" | "production";
   inquiry_type: "enterprise" | "consultant_partner" | "founding_customer";
   status: "new" | "contacted" | "qualified" | "proposal_sent" | "won" | "lost";
+  acquisition_stage?: FoundingStage | null;
+  acquisition_stage_label?: string | null;
+  allowed_next_stages?: FoundingStage[];
   first_name: string;
   last_name: string;
   business_email: string;
@@ -76,6 +104,17 @@ interface AvailabilityAuditRow {
   created_at: string;
 }
 
+interface PipelineMetrics {
+  totalUniqueFoundingProspects: number;
+  seatRequested: number;
+  underReview: number;
+  qualified: number;
+  approved: number;
+  declined: number;
+  withdrawn: number;
+  promotionalAllocationsCount: number;
+}
+
 interface InquiriesResponse {
   environment?: "development" | "production";
   canManageWaitlistAvailability?: boolean;
@@ -87,11 +126,12 @@ interface InquiriesResponse {
     enterprise: number;
     consultantPartner: number;
   };
+  pipelineMetrics?: PipelineMetrics;
   inquiries: SalesInquiryRow[];
   audit: SalesInquiryAuditRow[];
 }
 
-const STATUS_LABELS: Record<SalesInquiryRow["status"], string> = {
+const LEGACY_STATUS_LABELS: Record<SalesInquiryRow["status"], string> = {
   new: "New",
   contacted: "Contacted",
   qualified: "Qualified",
@@ -100,12 +140,76 @@ const STATUS_LABELS: Record<SalesInquiryRow["status"], string> = {
   lost: "Lost",
 };
 
+const FOUNDING_STAGE_LABELS: Record<FoundingStage, string> = {
+  seat_requested: "Seat Requested",
+  under_review: "Under Review",
+  qualified: "Qualified",
+  approved: "Approved",
+  invited: "Invited",
+  enrollment_started: "Enrollment Started",
+  subscription_activated: "Subscription Activated",
+  active_customer: "Active Customer",
+  declined: "Declined",
+  withdrawn: "Withdrawn",
+};
+
+const LOCKED_COMMERCIAL_STAGES: readonly { stage: FoundingStage; reason: string }[] = [
+  { stage: "invited", reason: "Locked while public registration and customer checkout remain disabled." },
+  { stage: "enrollment_started", reason: "Locked while commercial enrollment remains disabled." },
+  { stage: "subscription_activated", reason: "Derived strictly from verified Stripe billing activation (never manual)." },
+  { stage: "active_customer", reason: "Derived strictly from verified active workspace & billing state (never manual)." },
+];
+
+function displayPlanName(planId: string | null | undefined): string {
+  if (planId === "starter") return "Starter";
+  if (planId === "growth") return "Growth";
+  if (planId === "pro") return "Multi-Location / Pro";
+  return "Not Provided";
+}
+
+function displayInterval(interval: string | null | undefined): string {
+  if (interval === "annual") return "Annual";
+  if (interval === "monthly") return "Monthly";
+  return "Not Provided";
+}
+
+function displayStageOrStatus(raw: string | null | undefined): string {
+  if (!raw) return "—";
+  if (raw === "note_added") return "Internal Note";
+  if (raw === "pending_review") return "Seat Requested";
+  if (raw in FOUNDING_STAGE_LABELS) return FOUNDING_STAGE_LABELS[raw as FoundingStage];
+  if (raw in LEGACY_STATUS_LABELS) return LEGACY_STATUS_LABELS[raw as SalesInquiryRow["status"]];
+  return raw.replace(/_/g, " ");
+}
+
+function requiresReason(fromStage: FoundingStage, toStage: FoundingStage): boolean {
+  if (toStage === "approved" || toStage === "declined" || toStage === "withdrawn") return true;
+  if (fromStage === "approved") return true;
+  if ((fromStage === "declined" || fromStage === "withdrawn") && toStage === "under_review") return true;
+  return false;
+}
+
 export default function SalesPartnershipsPanel() {
   const qc = useQueryClient();
   const [typeFilter, setTypeFilter] = useState<string>("all");
-  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [stageFilter, setStageFilter] = useState<string>("all");
+  const [planFilter, setPlanFilter] = useState<string>("all");
+  const [intervalFilter, setIntervalFilter] = useState<string>("all");
+  const [marketingFilter, setMarketingFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<number | null>(null);
+
+  // Founding Customer stage transition state
+  const [transitionReason, setTransitionReason] = useState("");
+  const [transitioning, setTransitioning] = useState(false);
+  const [transitionMessage, setTransitionMessage] = useState<string | null>(null);
+
+  // Append-only internal note state
+  const [newNoteText, setNewNoteText] = useState("");
+  const [addingNote, setAddingNote] = useState(false);
+  const [noteMessage, setNoteMessage] = useState<string | null>(null);
+
+  // Enterprise / Consultant Partner status state
   const [draftStatus, setDraftStatus] = useState<SalesInquiryRow["status"]>("new");
   const [draftNotes, setDraftNotes] = useState("");
   const [saving, setSaving] = useState(false);
@@ -117,17 +221,27 @@ export default function SalesPartnershipsPanel() {
   const [togglingWaitlist, setTogglingWaitlist] = useState(false);
   const [availabilityMessage, setAvailabilityMessage] = useState<string | null>(null);
 
+  // Safe CSV Export confirmation state
+  const [showExportPanel, setShowExportPanel] = useState(false);
+  const [exportProfile, setExportProfile] = useState<"operational" | "marketing">("operational");
+  const [exporting, setExporting] = useState(false);
+  const [exportMessage, setExportMessage] = useState<string | null>(null);
+
   const queryParams = new URLSearchParams();
   if (typeFilter !== "all") queryParams.set("type", typeFilter);
-  if (statusFilter !== "all") queryParams.set("status", statusFilter);
+  if (stageFilter !== "all") queryParams.set("stage", stageFilter);
+  if (planFilter !== "all") queryParams.set("plan", planFilter);
+  if (intervalFilter !== "all") queryParams.set("interval", intervalFilter);
+  if (marketingFilter !== "all") queryParams.set("marketingConsent", marketingFilter);
   if (search.trim()) queryParams.set("q", search.trim());
 
   const q = useQuery<InquiriesResponse>({
-    queryKey: ["platform-admin", "inquiries", typeFilter, statusFilter, search],
+    queryKey: ["platform-admin", "inquiries", typeFilter, stageFilter, planFilter, intervalFilter, marketingFilter, search],
     queryFn: () => paGet(`/inquiries${queryParams.toString() ? `?${queryParams.toString()}` : ""}`),
   });
 
   const inquiries = q.data?.inquiries ?? [];
+  const allAudit = q.data?.audit ?? [];
   const availability = q.data?.availability;
   const availabilityAudit = q.data?.availabilityAudit ?? [];
   const counts = q.data?.counts ?? {
@@ -136,16 +250,87 @@ export default function SalesPartnershipsPanel() {
     enterprise: inquiries.filter((i) => i.inquiry_type === "enterprise").length,
     consultantPartner: inquiries.filter((i) => i.inquiry_type === "consultant_partner").length,
   };
+  const metrics = q.data?.pipelineMetrics ?? {
+    totalUniqueFoundingProspects: counts.foundingCustomer,
+    seatRequested: 0,
+    underReview: 0,
+    qualified: 0,
+    approved: 0,
+    declined: 0,
+    withdrawn: 0,
+    promotionalAllocationsCount: 0,
+  };
   const selected = inquiries.find((i) => i.id === selectedId) ?? null;
+  const selectedAudit = selected ? allAudit.filter((a) => a.inquiry_id === selected.id) : [];
+
+  const targetEnv = q.data?.environment ?? availability?.environment ?? "development";
+  const canManageWaitlist = Boolean(q.data?.canManageWaitlistAvailability);
 
   const openRow = (row: SalesInquiryRow) => {
     setSelectedId(row.id);
     setDraftStatus(row.status);
     setDraftNotes(row.internal_notes ?? "");
+    setTransitionReason("");
+    setTransitionMessage(null);
+    setNewNoteText("");
+    setNoteMessage(null);
     setSaveMessage(null);
   };
 
-  const handleSave = async () => {
+  const handleFoundingTransition = async (nextStage: FoundingStage) => {
+    if (!selected) return;
+    const currentStage = (selected.acquisition_stage ?? "seat_requested") as FoundingStage;
+    const trimmedReason = transitionReason.trim();
+    if (requiresReason(currentStage, nextStage) && trimmedReason.length < 5) {
+      setTransitionMessage(
+        `Enter an administrative reason (at least 5 characters) before moving this prospect to ${FOUNDING_STAGE_LABELS[nextStage]}.`,
+      );
+      return;
+    }
+    setTransitioning(true);
+    setTransitionMessage(null);
+    try {
+      const res = await paSend<{ unchanged?: boolean }>("PATCH", `/inquiries/${selected.id}`, {
+        acquisitionStage: nextStage,
+        reason: trimmedReason || undefined,
+        expectedUpdatedAt: selected.updated_at,
+      });
+      setTransitionReason("");
+      setTransitionMessage(
+        res.unchanged
+          ? `Prospect is already in ${FOUNDING_STAGE_LABELS[nextStage]}.`
+          : `Moved to ${FOUNDING_STAGE_LABELS[nextStage]} and audited. Approval never reserves promotional capacity or creates an account.`,
+      );
+      await qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
+    } catch (e) {
+      setTransitionMessage(errorText(e));
+    } finally {
+      setTransitioning(false);
+    }
+  };
+
+  const handleAddNote = async () => {
+    if (!selected) return;
+    const trimmed = newNoteText.trim();
+    if (trimmed.length < 2) {
+      setNoteMessage("Enter a note of at least 2 characters.");
+      return;
+    }
+    setAddingNote(true);
+    setNoteMessage(null);
+    try {
+      await paSend("POST", `/inquiries/${selected.id}/notes`, { note: trimmed });
+      setNewNoteText("");
+      setNoteMessage("Internal note appended to prospect timeline with author attribution.");
+      await qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
+    } catch (e) {
+      setNoteMessage(errorText(e));
+    } finally {
+      setAddingNote(false);
+    }
+  };
+
+  const handleSaveEnterpriseOrPartner = async () => {
     if (!selected) return;
     setSaving(true);
     setSaveMessage(null);
@@ -153,6 +338,7 @@ export default function SalesPartnershipsPanel() {
       await paSend("PATCH", `/inquiries/${selected.id}`, {
         status: draftStatus,
         internalNotes: draftNotes,
+        expectedUpdatedAt: selected.updated_at,
       });
       setSaveMessage("Inquiry updated and status change audited. Marking Won never auto-provisions access.");
       await qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
@@ -162,9 +348,6 @@ export default function SalesPartnershipsPanel() {
       setSaving(false);
     }
   };
-
-  const targetEnv = q.data?.environment ?? availability?.environment ?? "development";
-  const canManageWaitlist = Boolean(q.data?.canManageWaitlistAvailability);
 
   const handleToggleWaitlist = async (nextOpen: boolean) => {
     const trimmed = availabilityReason.trim();
@@ -204,19 +387,110 @@ export default function SalesPartnershipsPanel() {
     }
   };
 
+  const handleExportCsv = async () => {
+    setExporting(true);
+    setExportMessage(null);
+    try {
+      const { blob, filename } = await paDownloadCsv("/inquiries/export", {
+        exportProfile,
+        type: typeFilter,
+        stage: stageFilter,
+        plan: planFilter,
+        interval: intervalFilter,
+        marketingConsent: marketingFilter,
+        q: search.trim() || undefined,
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setExportMessage(`Exported ${filename} (${targetEnv}, ${exportProfile} profile) and recorded audit log.`);
+      setShowExportPanel(false);
+    } catch (e) {
+      setExportMessage(errorText(e));
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const selectedStage = selected?.inquiry_type === "founding_customer"
+    ? ((selected.acquisition_stage ?? "seat_requested") as FoundingStage)
+    : null;
+
   return (
     <div className="space-y-4" data-testid="sales-partnerships-panel">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold">Sales &amp; Waitlist</h2>
           <p className="text-xs text-muted-foreground">
-            Environment-scoped Founding Customer waitlist requests, Enterprise inquiries, and Consultant Partner applications. Marking a lead Won never automatically provisions a subscription or grants workspace access.
+            Environment-scoped Founding Customer acquisition pipeline, Enterprise inquiries, and Consultant Partner applications. Qualifying or approving a prospect never creates an account, workspace, or promotional allocation.
           </p>
         </div>
-        <Button size="sm" variant="outline" onClick={() => q.refetch()} className="gap-1.5">
-          <RefreshCw size={14} /> Refresh
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              setShowExportPanel((v) => !v);
+              setExportMessage(null);
+            }}
+            className="gap-1.5"
+            data-testid="button-open-export-csv"
+          >
+            <Download size={14} /> Export CSV
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => q.refetch()} className="gap-1.5">
+            <RefreshCw size={14} /> Refresh
+          </Button>
+        </div>
       </div>
+
+      {/* Safe Environment-Scoped CSV Export Confirmation Panel */}
+      {showExportPanel && (
+        <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-4 space-y-3" data-testid="csv-export-panel">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-foreground">Safe Environment-Scoped CSV Export</h3>
+              <p className="text-xs text-muted-foreground">
+                Scoped strictly to <strong className="uppercase">{targetEnv}</strong> with active filters applied ({inquiries.length} matching unique prospect{inquiries.length === 1 ? "" : "s"}). Formula-injection protected; hashes and credentials excluded; export event audited without storing PII.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <Select value={exportProfile} onValueChange={(v) => setExportProfile(v as "operational" | "marketing")}>
+              <SelectTrigger className="w-[290px] h-9 bg-background text-xs" data-testid="select-export-profile">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="operational">Operational Review Export (excludes hashes &amp; notes)</SelectItem>
+                <SelectItem value="marketing">Marketing-Safe Export (marketing opt-in only, no notes)</SelectItem>
+              </SelectContent>
+            </Select>
+            <Button
+              type="button"
+              size="sm"
+              disabled={exporting}
+              onClick={handleExportCsv}
+              className="gap-1.5"
+              data-testid="button-confirm-export-csv"
+            >
+              <Download size={14} /> {exporting ? "Exporting..." : `Confirm & Download (${targetEnv})`}
+            </Button>
+            <Button type="button" size="sm" variant="ghost" onClick={() => setShowExportPanel(false)}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
+      {exportMessage && (
+        <p className="text-xs font-medium text-foreground" role="status" data-testid="csv-export-message">
+          {exportMessage}
+        </p>
+      )}
 
       {/* Independent Public Waitlist Availability & Environment Summary */}
       <div className="rounded-xl border border-border bg-card p-4 space-y-3" data-testid="waitlist-availability-card">
@@ -229,7 +503,7 @@ export default function SalesPartnershipsPanel() {
             className="inline-flex items-center rounded-full border border-border bg-muted px-2.5 py-0.5 text-[11px] font-medium uppercase tracking-wide"
             data-testid="waitlist-environment-badge"
           >
-            Environment: {q.data?.environment ?? availability?.environment ?? "development"}
+            Environment: {targetEnv}
           </span>
         </div>
 
@@ -256,7 +530,7 @@ export default function SalesPartnershipsPanel() {
           <div className="rounded-lg border border-border/70 bg-muted/30 p-3">
             <p className="text-[11px] text-muted-foreground">Environment Request Counts</p>
             <p className="mt-0.5 text-xs font-medium tabular-nums" data-testid="waitlist-env-counts">
-              {counts.total} total · {counts.foundingCustomer} waitlist · {counts.enterprise} enterprise · {counts.consultantPartner} partner
+              {counts.total} unique · {counts.foundingCustomer} waitlist · {counts.enterprise} enterprise · {counts.consultantPartner} partner
             </p>
           </div>
         </div>
@@ -360,6 +634,37 @@ export default function SalesPartnershipsPanel() {
         )}
       </div>
 
+      {/* Environment-Scoped Founding Customer Pipeline Metrics */}
+      <div className="rounded-xl border border-border bg-card p-4 space-y-2.5" data-testid="pipeline-metrics-card">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Sparkles size={15} className="text-blue-700" aria-hidden="true" />
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Founding Customer Pipeline ({targetEnv} — Unique Prospects)
+            </h3>
+          </div>
+          <span className="text-[11px] text-muted-foreground">
+            Promotional Allocations Reserved: <strong className="text-foreground">{metrics.promotionalAllocationsCount}</strong> (separate from prospects)
+          </span>
+        </div>
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
+          {[
+            { label: "Unique Prospects", value: metrics.totalUniqueFoundingProspects },
+            { label: "Seat Requested", value: metrics.seatRequested },
+            { label: "Under Review", value: metrics.underReview },
+            { label: "Qualified", value: metrics.qualified },
+            { label: "Approved", value: metrics.approved },
+            { label: "Declined", value: metrics.declined },
+            { label: "Withdrawn", value: metrics.withdrawn },
+          ].map((m) => (
+            <div key={m.label} className="rounded-lg border border-border/70 bg-muted/25 px-3 py-2">
+              <p className="text-[11px] text-muted-foreground truncate">{m.label}</p>
+              <p className="text-base font-semibold tabular-nums">{m.value}</p>
+            </div>
+          ))}
+        </div>
+      </div>
+
       {/* Quick inquiry-type shortcuts */}
       <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Quick inquiry type filter">
         {[
@@ -382,48 +687,71 @@ export default function SalesPartnershipsPanel() {
         ))}
       </div>
 
-      {/* Filters */}
-      <div className="flex flex-wrap items-center gap-3">
-        <div className="relative flex-1 min-w-[200px]">
+      {/* Combined Filters */}
+      <div className="flex flex-wrap items-center gap-2.5">
+        <div className="relative flex-1 min-w-[220px]">
           <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
           <Input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search company, contact name, or email..."
-            className="pl-8 h-9"
+            className="pl-8 h-9 text-xs"
             aria-label="Search inquiries"
           />
         </div>
-        <Select value={typeFilter} onValueChange={setTypeFilter}>
-          <SelectTrigger className="w-[180px] h-9">
-            <SelectValue placeholder="All inquiry types" />
+        <Select value={stageFilter} onValueChange={setStageFilter}>
+          <SelectTrigger className="w-[165px] h-9 text-xs" data-testid="filter-stage">
+            <SelectValue placeholder="All stages" />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="all">All types</SelectItem>
-            <SelectItem value="founding_customer">Founding Customer</SelectItem>
-            <SelectItem value="enterprise">Enterprise / PE</SelectItem>
-            <SelectItem value="consultant_partner">Consultant Partner</SelectItem>
+            <SelectItem value="all">All stages</SelectItem>
+            <SelectItem value="seat_requested">Seat Requested</SelectItem>
+            <SelectItem value="under_review">Under Review</SelectItem>
+            <SelectItem value="qualified">Qualified</SelectItem>
+            <SelectItem value="approved">Approved</SelectItem>
+            <SelectItem value="declined">Declined</SelectItem>
+            <SelectItem value="withdrawn">Withdrawn</SelectItem>
           </SelectContent>
         </Select>
-        <Select value={statusFilter} onValueChange={setStatusFilter}>
-          <SelectTrigger className="w-[160px] h-9">
-            <SelectValue placeholder="All statuses" />
+        <Select value={planFilter} onValueChange={setPlanFilter}>
+          <SelectTrigger className="w-[165px] h-9 text-xs" data-testid="filter-plan">
+            <SelectValue placeholder="All plans" />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="all">All statuses</SelectItem>
-            {Object.entries(STATUS_LABELS).map(([k, label]) => (
-              <SelectItem key={k} value={k}>{label}</SelectItem>
-            ))}
+            <SelectItem value="all">All plans</SelectItem>
+            <SelectItem value="starter">Starter</SelectItem>
+            <SelectItem value="growth">Growth</SelectItem>
+            <SelectItem value="pro">Multi-Location / Pro</SelectItem>
+          </SelectContent>
+        </Select>
+        <Select value={intervalFilter} onValueChange={setIntervalFilter}>
+          <SelectTrigger className="w-[140px] h-9 text-xs" data-testid="filter-interval">
+            <SelectValue placeholder="All intervals" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All intervals</SelectItem>
+            <SelectItem value="annual">Annual</SelectItem>
+            <SelectItem value="monthly">Monthly</SelectItem>
+          </SelectContent>
+        </Select>
+        <Select value={marketingFilter} onValueChange={setMarketingFilter}>
+          <SelectTrigger className="w-[180px] h-9 text-xs" data-testid="filter-marketing-consent">
+            <SelectValue placeholder="All consent states" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All marketing consent</SelectItem>
+            <SelectItem value="true">Marketing opted in</SelectItem>
+            <SelectItem value="false">Marketing not opted in</SelectItem>
           </SelectContent>
         </Select>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        {/* Lead List */}
-        <div className="lg:col-span-2 rounded-xl border border-border bg-card overflow-hidden">
+      {/* Main Split: List (5 cols) + Spacious Organized Prospect Profile (7 cols) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        <div className="lg:col-span-5 rounded-xl border border-border bg-card overflow-hidden">
           {inquiries.length === 0 ? (
             <div className="p-8 text-center text-sm text-muted-foreground">
-              No waitlist, Enterprise, or Consultant Partner inquiries match the current filters in this environment.
+              No inquiries match the selected filters in {targetEnv}.
             </div>
           ) : (
             <div className="divide-y divide-border">
@@ -432,18 +760,19 @@ export default function SalesPartnershipsPanel() {
                   key={row.id}
                   type="button"
                   onClick={() => openRow(row)}
+                  data-testid={`inquiry-row-${row.id}`}
                   className={`w-full text-left p-4 hover:bg-muted/40 transition-colors ${selectedId === row.id ? "bg-muted/60" : ""}`}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         {row.inquiry_type === "enterprise" ? (
                           <Building2 size={14} className="text-blue-700 shrink-0" />
                         ) : (
                           <Users size={14} className="text-indigo-700 shrink-0" />
                         )}
                         <span className="font-semibold text-sm truncate">{row.company_name}</span>
-                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-700">
                           {row.inquiry_type === "founding_customer"
                             ? "Founding Waitlist"
                             : row.inquiry_type === "enterprise"
@@ -452,16 +781,21 @@ export default function SalesPartnershipsPanel() {
                         </span>
                       </div>
                       <p className="text-xs text-muted-foreground mt-0.5 truncate">
-                        {row.first_name} {row.last_name} · {row.business_email}
+                        #{row.id} · {row.first_name} {row.last_name} · {row.business_email}
                       </p>
                       <p className="text-[11px] text-muted-foreground mt-0.5">
-                        Consent: {row.contact_consent ? "Operational confirmed" : "Pending"}
-                        {row.marketing_consent ? " · Marketing opt-in" : ""}
+                        {row.inquiry_type === "founding_customer"
+                          ? `${displayPlanName(row.interested_plan_id)} (${displayInterval(row.preferred_interval)}) · ${row.marketing_consent ? "Marketing opt-in" : "Operational only"}`
+                          : row.contact_consent
+                            ? "Operational consent confirmed"
+                            : "Consent pending"}
                       </p>
                     </div>
                     <div className="text-right shrink-0">
                       <span className="inline-block rounded-full border border-border px-2 py-0.5 text-[11px] font-medium">
-                        {STATUS_LABELS[row.status]}
+                        {row.inquiry_type === "founding_customer"
+                          ? (row.acquisition_stage_label ?? displayStageOrStatus(row.qualification_status))
+                          : LEGACY_STATUS_LABELS[row.status]}
                       </span>
                       <p className="text-[11px] text-muted-foreground mt-1">{fmtDate(row.created_at)}</p>
                     </div>
@@ -472,93 +806,262 @@ export default function SalesPartnershipsPanel() {
           )}
         </div>
 
-        {/* Detail & Audited Status Editor */}
-        <div className="rounded-xl border border-border bg-card p-4 space-y-3">
+        {/* Spacious Prospect Profile & Audited Controls */}
+        <div className="lg:col-span-7 rounded-xl border border-border bg-card p-5 space-y-5" data-testid="prospect-detail-panel">
           {!selected ? (
-            <p className="text-sm text-muted-foreground py-8 text-center">
-              Select an inquiry to inspect details, consent status, update lead status, or add internal notes.
+            <p className="text-sm text-muted-foreground py-12 text-center">
+              Select a prospect on the left to inspect identity, product preferences, consent timestamps, acquisition stage actions, internal notes, and chronological activity history.
             </p>
           ) : (
             <>
-              <div>
-                <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  {selected.inquiry_type === "founding_customer"
-                    ? "Founding Waitlist Request"
-                    : selected.inquiry_type === "enterprise"
-                      ? "Enterprise Inquiry"
-                      : "Consultant Partner Inquiry"}{" "}
-                  #{selected.id}
-                </p>
-                <h3 className="text-base font-semibold mt-0.5">{selected.company_name}</h3>
-                <p className="text-xs text-muted-foreground">
-                  {selected.first_name} {selected.last_name} ({selected.business_email})
-                </p>
+              {/* 1. Identity & Company */}
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-4">
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    {selected.inquiry_type === "founding_customer"
+                      ? "Founding Customer Waitlist Prospect"
+                      : selected.inquiry_type === "enterprise"
+                        ? "Enterprise / PE Inquiry"
+                        : "Consultant Partner Application"}{" "}
+                    · Reference #{selected.id}
+                  </p>
+                  <h3 className="text-lg font-semibold mt-0.5">{selected.company_name}</h3>
+                  <p className="text-xs text-muted-foreground">
+                    {selected.first_name} {selected.last_name} · {selected.business_email}
+                  </p>
+                </div>
+                <span className="rounded-full border border-border bg-muted px-2.5 py-0.5 text-[11px] font-semibold uppercase">
+                  {selected.environment ?? targetEnv}
+                </span>
               </div>
-              <div className="rounded-lg bg-muted/40 p-3 text-xs space-y-1">
-                {selected.inquiry_type === "founding_customer" ? (
-                  <>
-                    <p><strong>Interested Plan:</strong> {selected.interested_plan_id ?? "—"} ({selected.preferred_interval ?? "—"})</p>
-                    <p><strong>ServiceTitan Tenants:</strong> {selected.tenant_count_label ?? "—"}{selected.additional_pro_tenants ? ` (+${selected.additional_pro_tenants} extra Pro)` : ""}</p>
-                    <p><strong>Qualification:</strong> {selected.qualification_status ?? "pending_review"}</p>
-                  </>
-                ) : selected.inquiry_type === "enterprise" ? (
-                  <>
-                    <p><strong>Tenants:</strong> {selected.tenant_count_label ?? "—"}</p>
-                    {selected.job_title && <p><strong>Job Title:</strong> {selected.job_title}</p>}
-                    {selected.annual_revenue_range && <p><strong>Annual Revenue:</strong> {selected.annual_revenue_range}</p>}
-                  </>
-                ) : (
-                  <>
-                    <p><strong>Current Client Tenants:</strong> {selected.current_client_tenants ?? 0}</p>
-                    {selected.anticipated_client_tenants !== null && (
-                      <p><strong>Anticipated Client Tenants:</strong> {selected.anticipated_client_tenants}</p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div className="rounded-lg border border-border/70 bg-muted/20 p-3 space-y-1">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Identity &amp; Company</p>
+                  <p><strong>Contact:</strong> {selected.first_name} {selected.last_name}</p>
+                  <p><strong>Email:</strong> {selected.business_email}</p>
+                  <p><strong>Job Title:</strong> {selected.job_title?.trim() || "Not Provided"}</p>
+                  <p><strong>Annual Revenue:</strong> {selected.annual_revenue_range?.trim() || "Not Provided"}</p>
+                </div>
+
+                <div className="rounded-lg border border-border/70 bg-muted/20 p-3 space-y-1">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Product Preferences</p>
+                  {selected.inquiry_type === "founding_customer" ? (
+                    <>
+                      <p><strong>Interested Plan:</strong> {displayPlanName(selected.interested_plan_id)}</p>
+                      <p><strong>Billing Interval:</strong> {displayInterval(selected.preferred_interval)}</p>
+                      <p><strong>ServiceTitan Tenants:</strong> {selected.tenant_count_label || "Not Provided"}</p>
+                      {selected.interested_plan_id === "pro" && (
+                        <p><strong>Additional Pro Tenants:</strong> {selected.additional_pro_tenants ?? 0}</p>
+                      )}
+                    </>
+                  ) : selected.inquiry_type === "enterprise" ? (
+                    <p><strong>ServiceTitan Tenants:</strong> {selected.tenant_count_label || "Not Provided"}</p>
+                  ) : (
+                    <>
+                      <p><strong>Current Client Tenants:</strong> {selected.current_client_tenants ?? 0}</p>
+                      <p><strong>Anticipated Client Tenants:</strong> {selected.anticipated_client_tenants ?? "Not Provided"}</p>
+                      {selected.estimated_monthly_cents !== null && (
+                        <p><strong>Informational Estimate:</strong> ${(selected.estimated_monthly_cents / 100).toLocaleString()}/mo</p>
+                      )}
+                      {selected.company_website && <p><strong>Website:</strong> {selected.company_website}</p>}
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* Customer-Submitted Business Requirements (distinct from Internal Notes) */}
+              <div className="rounded-lg border border-border/70 bg-muted/15 p-3 text-xs space-y-1">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  Customer-Submitted Requirements
+                </p>
+                <p className="text-foreground whitespace-pre-wrap">{selected.requirements || "None submitted."}</p>
+              </div>
+
+              {/* Consent & Privacy (strictly read-only, actual shared timestamp) */}
+              <div className="rounded-lg border border-border/70 bg-muted/15 p-3 text-xs space-y-1">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  Consent &amp; Privacy Record (Read-Only)
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  <p><strong>Operational Consent:</strong> {selected.contact_consent ? "Confirmed" : "Not confirmed"}</p>
+                  <p><strong>Optional Marketing Consent:</strong> {selected.marketing_consent ? "Opted in" : "Not opted in"}</p>
+                  <p><strong>Shared Consent Recorded At:</strong> {selected.consent_recorded_at ? fmtDate(selected.consent_recorded_at) : "Not Recorded"}</p>
+                  <p><strong>Disclosure Version:</strong> {selected.disclosure_version ?? "Not Recorded"}</p>
+                  <p><strong>Original Submission:</strong> {fmtDate(selected.created_at)}</p>
+                  <p>
+                    <strong>Duplicate Submissions:</strong> {selected.duplicate_submission_count ?? 0}
+                    {selected.last_duplicate_at ? ` (latest: ${fmtDate(selected.last_duplicate_at)})` : ""}
+                  </p>
+                </div>
+              </div>
+
+              {/* Qualification & Acquisition Pipeline OR Independent Enterprise/Partner Workflow */}
+              {selected.inquiry_type === "founding_customer" && selectedStage ? (
+                <div className="rounded-lg border border-border p-3.5 space-y-3" data-testid="founding-pipeline-controls">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                        Acquisition Pipeline Stage
+                      </p>
+                      <p className="text-sm font-semibold text-foreground" data-testid="current-acquisition-stage">
+                        {FOUNDING_STAGE_LABELS[selectedStage]}
+                      </p>
+                    </div>
+                    <span className="text-[11px] text-muted-foreground">
+                      Pre-launch qualification only — approval does not guarantee promotional allocation.
+                    </span>
+                  </div>
+
+                  <div className="space-y-2">
+                    <Input
+                      value={transitionReason}
+                      onChange={(e) => setTransitionReason(e.target.value)}
+                      placeholder="Administrative reason (required for Approved, Declined, Withdrawn, reversal, or reopen — min 5 chars)..."
+                      className="h-9 text-xs"
+                      maxLength={500}
+                      data-testid="input-stage-reason"
+                    />
+                    <div className="flex flex-wrap gap-2">
+                      {(selected.allowed_next_stages ?? []).map((nextStage) => (
+                        <Button
+                          key={nextStage}
+                          type="button"
+                          size="sm"
+                          variant={nextStage === "declined" || nextStage === "withdrawn" ? "outline" : "default"}
+                          disabled={transitioning}
+                          onClick={() => handleFoundingTransition(nextStage)}
+                          data-testid={`button-stage-${nextStage}`}
+                          className="h-8 text-xs"
+                        >
+                          Move to {FOUNDING_STAGE_LABELS[nextStage]}
+                        </Button>
+                      ))}
+                    </div>
+                    {transitionMessage && (
+                      <p className="text-xs font-medium text-foreground" role="status" data-testid="stage-transition-message">
+                        {transitionMessage}
+                      </p>
                     )}
-                    {selected.estimated_monthly_cents !== null && (
-                      <p><strong>Estimated Monthly Total:</strong> ${(selected.estimated_monthly_cents / 100).toLocaleString()}/mo (informational)</p>
-                    )}
-                    {selected.company_website && <p><strong>Website:</strong> {selected.company_website}</p>}
-                  </>
-                )}
-                <p className="pt-1 border-t border-border/60">
-                  <strong>Consent:</strong> {selected.contact_consent ? "Operational contact confirmed" : "Not confirmed"}
-                  {selected.marketing_consent ? " · Marketing opted in" : " · Marketing not opted in"}
-                  {selected.disclosure_version ? ` (${selected.disclosure_version})` : ""}
+                  </div>
+
+                  {/* Visibly Locked Commercial Stages */}
+                  <div className="border-t border-border/60 pt-2.5 space-y-1.5">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground flex items-center gap-1.5">
+                      <Lock size={12} aria-hidden="true" /> Locked Commercial Stages (Unavailable Pre-Launch)
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {LOCKED_COMMERCIAL_STAGES.map((item) => (
+                        <div key={item.stage} className="rounded-md border border-dashed border-border bg-muted/20 px-2.5 py-1.5 text-[11px]">
+                          <p className="font-medium text-muted-foreground">{FOUNDING_STAGE_LABELS[item.stage]}</p>
+                          <p className="text-[10px] text-muted-foreground/90">{item.reason}</p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-lg border border-border p-3.5 space-y-3">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                    Independent Commercial Status ({selected.inquiry_type === "enterprise" ? "Enterprise / PE" : "Consultant Partner"})
+                  </p>
+                  <Select value={draftStatus} onValueChange={(v) => setDraftStatus(v as SalesInquiryRow["status"])}>
+                    <SelectTrigger className="h-9 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {Object.entries(LEGACY_STATUS_LABELS).map(([k, label]) => (
+                        <SelectItem key={k} value={k}>{label}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <Textarea
+                    value={draftNotes}
+                    onChange={(e) => setDraftNotes(e.target.value)}
+                    rows={2}
+                    className="text-xs"
+                    placeholder="Scoping notes..."
+                  />
+                  <Button type="button" onClick={handleSaveEnterpriseOrPartner} disabled={saving} size="sm" className="gap-1.5">
+                    <CheckCircle2 size={14} /> {saving ? "Saving..." : "Save Audited Update"}
+                  </Button>
+                  {saveMessage && <p className="text-xs text-muted-foreground">{saveMessage}</p>}
+                </div>
+              )}
+
+              {/* Append-Only Internal Notes */}
+              <div className="rounded-lg border border-border p-3.5 space-y-2.5">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground flex items-center gap-1.5">
+                  <MessageSquarePlus size={13} aria-hidden="true" /> Append-Only Internal Notes (Never Shared Publicly)
                 </p>
-                <p><strong>Submitted:</strong> {fmtDate(selected.created_at)}</p>
-                {(selected.duplicate_submission_count ?? 0) > 0 && (
-                  <p><strong>Repeat Submissions:</strong> {selected.duplicate_submission_count}</p>
+                {selected.internal_notes && (
+                  <pre className="rounded-md bg-muted/30 p-2.5 text-[11px] whitespace-pre-wrap font-sans text-foreground">
+                    {selected.internal_notes}
+                  </pre>
                 )}
-                <p className="pt-1 border-t border-border/60"><strong>Requirements:</strong> {selected.requirements}</p>
+                <div className="flex flex-col gap-2">
+                  <Textarea
+                    value={newNoteText}
+                    onChange={(e) => setNewNoteText(e.target.value)}
+                    rows={2}
+                    className="text-xs"
+                    placeholder="Add an author-attributed internal note (appends to chronological history)..."
+                    data-testid="input-internal-note"
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={addingNote || newNoteText.trim().length < 2}
+                      onClick={handleAddNote}
+                      data-testid="button-append-note"
+                      className="h-8 text-xs gap-1.5"
+                    >
+                      <MessageSquarePlus size={13} /> {addingNote ? "Appending..." : "Append Internal Note"}
+                    </Button>
+                    {noteMessage && <p className="text-xs text-muted-foreground">{noteMessage}</p>}
+                  </div>
+                </div>
               </div>
 
-              <div className="space-y-2">
-                <label className="text-xs font-medium block">Lead Status</label>
-                <Select value={draftStatus} onValueChange={(v) => setDraftStatus(v as SalesInquiryRow["status"])}>
-                  <SelectTrigger className="h-9">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {Object.entries(STATUS_LABELS).map(([k, label]) => (
-                      <SelectItem key={k} value={k}>{label}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+              {/* Chronological Prospect Activity Timeline (strictly persisted evidence) */}
+              <div className="rounded-lg border border-border/80 bg-muted/10 p-3.5 space-y-2" data-testid="prospect-timeline">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground flex items-center gap-1.5">
+                  <Clock size={13} aria-hidden="true" /> Chronological Activity History
+                </p>
+                <div className="space-y-2 text-xs">
+                  <div className="border-l-2 border-blue-600 pl-2.5">
+                    <p className="font-medium">Initial Submission Captured</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      {fmtDate(selected.created_at)} · Consent recorded ({selected.disclosure_version ?? "v1"})
+                    </p>
+                  </div>
+                  {(selected.duplicate_submission_count ?? 0) > 0 && (
+                    <div className="border-l-2 border-amber-500 pl-2.5">
+                      <p className="font-medium">
+                        Duplicate Submission Summary ({selected.duplicate_submission_count} repeat{selected.duplicate_submission_count === 1 ? "" : "s"})
+                      </p>
+                      <p className="text-[11px] text-muted-foreground">
+                        Latest repeat: {selected.last_duplicate_at ? fmtDate(selected.last_duplicate_at) : "Recorded"} · Original consent preserved
+                      </p>
+                    </div>
+                  )}
+                  {selectedAudit.map((entry) => (
+                    <div key={entry.id} className="border-l-2 border-slate-400 pl-2.5">
+                      <p className="font-medium">
+                        {entry.new_status === "note_added"
+                          ? `Internal Note by ${entry.actor_name ?? "Platform Admin"}`
+                          : `${displayStageOrStatus(entry.previous_status)} → ${displayStageOrStatus(entry.new_status)} (${entry.actor_name ?? "Platform Admin"})`}
+                      </p>
+                      <p className="text-[11px] text-muted-foreground">
+                        {fmtDate(entry.created_at)}
+                        {entry.note ? ` — ${entry.note}` : ""}
+                      </p>
+                    </div>
+                  ))}
+                </div>
               </div>
-
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium block">Internal Notes</label>
-                <Textarea
-                  value={draftNotes}
-                  onChange={(e) => setDraftNotes(e.target.value)}
-                  rows={3}
-                  placeholder="Qualification notes, scoping summary, or follow-up dates..."
-                />
-              </div>
-
-              <Button type="button" onClick={handleSave} disabled={saving} className="w-full gap-1.5" size="sm">
-                <CheckCircle2 size={14} /> {saving ? "Saving..." : "Save Audited Update"}
-              </Button>
-              {saveMessage && <p className="text-xs text-muted-foreground">{saveMessage}</p>}
             </>
           )}
         </div>

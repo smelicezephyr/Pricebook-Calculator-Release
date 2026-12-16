@@ -10,8 +10,10 @@ import {
   PUBLIC_INQUIRY_MAX_BODY_BYTES,
   PUBLIC_WAITLIST_DISCLOSURE_VERSION,
   RateLimitConfigError,
+  csvSafeCell,
   evaluateFoundingWaitlistAvailability,
   getRateLimitConfig,
+  normalizeFoundingStage,
   privacyHash,
   publicInquiryBodyMiddleware,
   registerSalesInquiries,
@@ -648,8 +650,13 @@ test("6G3B-20..21. Development and production environment isolation & environmen
 
     const crossEnvPatch = await fetch(`${base}/api/platform-admin/inquiries/${prodId}`, {
       method: "PATCH",
-      headers: { "content-type": "application/json", "x-test-role": "super_admin" },
-      body: JSON.stringify({ status: "contacted" }),
+      headers: {
+        "content-type": "application/json",
+        origin: base,
+        "x-platform-csrf": "test-csrf-token",
+        "x-test-role": "super_admin",
+      },
+      body: JSON.stringify({ acquisitionStage: "under_review" }),
     });
     assert.equal(crossEnvPatch.status, 404, "Admin PATCH in development must not access production inquiry ID");
   } finally {
@@ -1260,6 +1267,276 @@ test("Phase 6G.10A: Waitlist availability enforces canonical owner, CSRF, recent
     `);
     assert.equal(afterCloseCounts.bill_audits, beforeCounts.bill_audits + 2);
     assert.equal(afterCloseCounts.plat_audits, beforeCounts.plat_audits + 2);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("Phase 6G.11A: Structured prospect pipeline, concurrency, commercial locks, append-only notes, combined filters, CSV injection safety, and tenant-count defaults", async () => {
+  await resetWaitlistFixtures();
+  const srv = createTestServer({ trustProxy: true });
+  const base = await srv.listen();
+
+  const adminHeaders = (extra: Record<string, string> = {}) => ({
+    "content-type": "application/json",
+    origin: base,
+    "x-test-role": "owner",
+    "x-platform-csrf": "test-csrf-token",
+    ...extra,
+  });
+
+  try {
+    // Open waitlist cleanly via canonical owner
+    const openR = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+      method: "PATCH",
+      headers: adminHeaders(),
+      body: JSON.stringify({
+        publicWaitlistOpen: true,
+        expectedEnvironment: "development",
+        reason: "Phase 6G.11A isolated pipeline test open",
+        confirmChange: true,
+      }),
+    });
+    assert.equal(openR.status, 200);
+
+    // Seed 2 Founding Customer inquiries (one with formula-injection attempt in company name), 1 Enterprise, and 1 production-env inquiry
+    const sub1 = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.10" },
+      body: JSON.stringify(
+        validFoundingPayload({
+          businessEmail: "alpha6g11@example.invalid",
+          companyName: "  =CMD('calc') Alpha HVAC",
+          interestedPlanId: "growth",
+          preferredInterval: "annual",
+          tenantCountLabel: "1 location",
+          marketingConsent: false,
+        }),
+      ),
+    });
+    assert.equal(sub1.status, 202);
+
+    const sub2 = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.11" },
+      body: JSON.stringify(
+        validFoundingPayload({
+          businessEmail: "beta6g11@example.invalid",
+          companyName: "+HYPERLINK(\"http://evil\",\"Beta\")",
+          interestedPlanId: "pro",
+          preferredInterval: "monthly",
+          tenantCountLabel: "2–3 locations",
+          marketingConsent: true,
+        }),
+      ),
+    });
+    assert.equal(sub2.status, 202);
+
+    const subEnt = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.12" },
+      body: JSON.stringify({
+        inquiryType: "enterprise",
+        firstName: "Morgan",
+        lastName: "Enterprise",
+        businessEmail: "ent6g11@example.invalid",
+        companyName: "National Mechanical Group",
+        tenantCountLabel: "11–25 locations",
+        requirements: "Multi-brand enterprise rollout across 14 ServiceTitan tenants.",
+      }),
+    });
+    assert.equal(subEnt.status, 202);
+
+    // Insert a production-scoped inquiry directly to verify strict cross-environment isolation
+    const { rows: [prodRow] } = await pool.query<{ id: number }>(
+      `INSERT INTO sales_inquiries
+         (environment, inquiry_type, status, qualification_status, first_name, last_name, business_email, company_name, requirements, dedup_hash)
+       VALUES ('production', 'founding_customer', 'new', 'pending_review', 'Prod', 'Only', 'prod-only@example.invalid', 'Prod Isolated Co', 'Prod test', 'prod-dedup-6g11a')
+       RETURNING id`,
+    );
+
+    // 1. Existing pending_review / new records map to seat_requested
+    const listRes = await fetch(`${base}/api/platform-admin/inquiries`, { headers: { "x-test-role": "owner" } });
+    assert.equal(listRes.status, 200);
+    const listBody = await listRes.json();
+    assert.equal(listBody.pipelineMetrics.totalUniqueFoundingProspects, 2);
+    assert.equal(listBody.pipelineMetrics.seatRequested, 2);
+    assert.equal(listBody.pipelineMetrics.promotionalAllocationsCount, 0);
+    const alpha = listBody.inquiries.find((i: any) => i.business_email === "alpha6g11@example.invalid");
+    const beta = listBody.inquiries.find((i: any) => i.business_email === "beta6g11@example.invalid");
+    const ent = listBody.inquiries.find((i: any) => i.business_email === "ent6g11@example.invalid");
+    assert.equal(alpha.acquisition_stage, "seat_requested");
+    assert.equal(alpha.acquisition_stage_label, "Seat Requested");
+    assert.equal(normalizeFoundingStage("pending_review", "new"), "seat_requested");
+    assert.equal(listBody.inquiries.some((i: any) => i.id === prodRow.id), false, "Production row must never appear in dev listing");
+
+    // 2. Unauthorized, invalid CSRF, cross-env, invalid transition, commercially locked stages rejected
+    assert.equal(
+      (await fetch(`${base}/api/platform-admin/inquiries/${alpha.id}`, {
+        method: "PATCH",
+        headers: adminHeaders({ "x-platform-csrf": "wrong-token" }),
+        body: JSON.stringify({ acquisitionStage: "under_review" }),
+      })).status,
+      403,
+    );
+    assert.equal(
+      (await fetch(`${base}/api/platform-admin/inquiries/${prodRow.id}`, {
+        method: "PATCH",
+        headers: adminHeaders(),
+        body: JSON.stringify({ acquisitionStage: "under_review" }),
+      })).status,
+      404,
+    );
+    const skipRes = await fetch(`${base}/api/platform-admin/inquiries/${alpha.id}`, {
+      method: "PATCH",
+      headers: adminHeaders(),
+      body: JSON.stringify({ acquisitionStage: "approved", reason: "Trying to skip stages" }),
+    });
+    assert.equal(skipRes.status, 400);
+    assert.equal((await skipRes.json()).code, "invalid_stage_transition");
+
+    for (const locked of ["invited", "enrollment_started", "subscription_activated", "active_customer"]) {
+      const lockRes = await fetch(`${base}/api/platform-admin/inquiries/${alpha.id}`, {
+        method: "PATCH",
+        headers: adminHeaders(),
+        body: JSON.stringify({ acquisitionStage: locked, reason: "Direct bypass attempt" }),
+      });
+      assert.equal(lockRes.status, 403);
+      assert.equal((await lockRes.json()).code, "commercial_stage_locked");
+    }
+
+    // 3. Valid progression: seat_requested -> under_review -> qualified -> approved (with stale check & idempotency)
+    const staleTimestamp = "2020-01-01T00:00:00.000Z";
+    const staleRes = await fetch(`${base}/api/platform-admin/inquiries/${alpha.id}`, {
+      method: "PATCH",
+      headers: adminHeaders(),
+      body: JSON.stringify({ acquisitionStage: "under_review", expectedUpdatedAt: staleTimestamp }),
+    });
+    assert.equal(staleRes.status, 409);
+    assert.equal((await staleRes.json()).code, "stale_prospect_state");
+
+    const r1 = await fetch(`${base}/api/platform-admin/inquiries/${alpha.id}`, {
+      method: "PATCH",
+      headers: adminHeaders(),
+      body: JSON.stringify({ acquisitionStage: "under_review", expectedUpdatedAt: alpha.updated_at }),
+    });
+    assert.equal(r1.status, 200);
+    const d1 = await r1.json();
+    assert.equal(d1.unchanged, false);
+    assert.equal(d1.inquiry.acquisition_stage, "under_review");
+
+    // Duplicate identical transition creates zero duplicate audit rows
+    const { rows: [audBeforeDup] } = await pool.query(`SELECT count(*)::int AS cnt FROM sales_inquiry_audit WHERE inquiry_id = $1`, [alpha.id]);
+    const rDup = await fetch(`${base}/api/platform-admin/inquiries/${alpha.id}`, {
+      method: "PATCH",
+      headers: adminHeaders(),
+      body: JSON.stringify({ acquisitionStage: "under_review" }),
+    });
+    assert.equal(rDup.status, 200);
+    assert.equal((await rDup.json()).unchanged, true);
+    const { rows: [audAfterDup] } = await pool.query(`SELECT count(*)::int AS cnt FROM sales_inquiry_audit WHERE inquiry_id = $1`, [alpha.id]);
+    assert.equal(audAfterDup.cnt, audBeforeDup.cnt);
+
+    // under_review -> qualified -> approved (stale auth rejected on consequential approve; fresh auth succeeds)
+    assert.equal(
+      (await fetch(`${base}/api/platform-admin/inquiries/${alpha.id}`, {
+        method: "PATCH",
+        headers: adminHeaders(),
+        body: JSON.stringify({ acquisitionStage: "qualified" }),
+      })).status,
+      200,
+    );
+    const staleApprove = await fetch(`${base}/api/platform-admin/inquiries/${alpha.id}`, {
+      method: "PATCH",
+      headers: adminHeaders({ "x-test-fresh": "stale" }),
+      body: JSON.stringify({ acquisitionStage: "approved", reason: "Qualified contractor fit" }),
+    });
+    assert.equal(staleApprove.status, 403);
+    assert.equal((await staleApprove.json()).code, "reauthentication_required");
+
+    const okApprove = await fetch(`${base}/api/platform-admin/inquiries/${alpha.id}`, {
+      method: "PATCH",
+      headers: adminHeaders(),
+      body: JSON.stringify({ acquisitionStage: "approved", reason: "Qualified contractor fit for pre-launch wave" }),
+    });
+    assert.equal(okApprove.status, 200);
+    const approvedData = await okApprove.json();
+    assert.equal(approvedData.inquiry.acquisition_stage, "approved");
+    assert.equal(approvedData.inquiry.contact_consent, true);
+    assert.equal(approvedData.inquiry.marketing_consent, false);
+
+    // Verify ZERO promotional reservations/enrollments created by approval
+    const { rows: [enrCnt] } = await pool.query(`SELECT count(*)::int AS cnt FROM promotional_enrollments`);
+    assert.equal(enrCnt.cnt, 0);
+
+    // 4. Append-only internal notes preserve prior text and write chronological audit entries
+    const n1 = await fetch(`${base}/api/platform-admin/inquiries/${alpha.id}/notes`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ note: "First review note: confirmed 1 ServiceTitan location." }),
+    });
+    assert.equal(n1.status, 201);
+    const n2 = await fetch(`${base}/api/platform-admin/inquiries/${alpha.id}/notes`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ note: "Second review note: ready for future invite wave." }),
+    });
+    assert.equal(n2.status, 201);
+    const n2Body = await n2.json();
+    assert.ok(n2Body.inquiry.internal_notes.includes("First review note"));
+    assert.ok(n2Body.inquiry.internal_notes.includes("Second review note"));
+
+    // 5. Enterprise workflow remains independent
+    const entPatch = await fetch(`${base}/api/platform-admin/inquiries/${ent.id}`, {
+      method: "PATCH",
+      headers: adminHeaders(),
+      body: JSON.stringify({ status: "won", auditNote: "Enterprise scoping signed off" }),
+    });
+    assert.equal(entPatch.status, 200);
+    assert.equal((await entPatch.json()).inquiry.status, "won");
+
+    // 6. Combined filters return exact matching subset
+    const filtered = await fetch(
+      `${base}/api/platform-admin/inquiries?type=founding_customer&plan=pro&interval=monthly&marketingConsent=true`,
+      { headers: { "x-test-role": "owner" } },
+    );
+    assert.equal(filtered.status, 200);
+    const filteredBody = await filtered.json();
+    assert.equal(filteredBody.inquiries.length, 1);
+    assert.equal(filteredBody.inquiries[0].id, beta.id);
+
+    // 7. Safe CSV export: environment-scoped, formula-injection neutralized, audited without PII
+    assert.equal(csvSafeCell("  =SUM(A1:A2)"), "'  =SUM(A1:A2)");
+    assert.equal(csvSafeCell("\t+cmd"), "'\t+cmd");
+    const { rows: [expAudBefore] } = await pool.query(
+      `SELECT count(*)::int AS cnt FROM platform_audit_logs WHERE action = 'sales_inquiries_exported'`,
+    );
+    const expRes = await fetch(`${base}/api/platform-admin/inquiries/export`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ exportProfile: "operational", type: "founding_customer" }),
+    });
+    assert.equal(expRes.status, 200);
+    const csvText = await expRes.text();
+    assert.ok(csvText.includes("'=CMD('calc') Alpha HVAC"), "Formula injection must be neutralized");
+    assert.ok(csvText.includes("'+HYPERLINK"), "Formula injection with leading + must be neutralized");
+    assert.equal(csvText.includes("prod-only@example.invalid"), false, "Cross-environment production rows must never be exported");
+    assert.equal(csvText.includes("prod-dedup-6g11a"), false, "Internal dedup hashes must never be exported");
+
+    const { rows: [expAudRow] } = await pool.query(
+      `SELECT details::text AS details FROM platform_audit_logs WHERE action = 'sales_inquiries_exported' ORDER BY id DESC LIMIT 1`,
+    );
+    const { rows: [expAudAfter] } = await pool.query(
+      `SELECT count(*)::int AS cnt FROM platform_audit_logs WHERE action = 'sales_inquiries_exported'`,
+    );
+    assert.equal(expAudAfter.cnt, expAudBefore.cnt + 1);
+    assert.equal(expAudRow.details.includes("alpha6g11@example.invalid"), false, "Export audit payload must not contain PII");
+
+    // 8. Verify Pricing.tsx tenant-count default helper prevents enterprise default leaking into waitlist modal
+    const pricingSrc = readFileSync("client/src/pages/Pricing.tsx", "utf8");
+    assert.ok(pricingSrc.includes('defaultTenantCountForInquiryType'));
+    assert.ok(pricingSrc.includes('kind === "founding_customer" ? "1 location" : "5–10 locations"'));
+    assert.ok(pricingSrc.includes("setTenantCountLabel(defaultTenantCountForInquiryType(kind))"));
   } finally {
     await srv.close();
   }

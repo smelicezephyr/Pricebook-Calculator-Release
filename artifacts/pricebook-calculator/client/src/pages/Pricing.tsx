@@ -149,6 +149,10 @@ interface PublicPricingResponse {
   };
 }
 
+export function defaultTenantCountForInquiryType(kind: "founding_customer" | "enterprise" | "consultant_partner"): string {
+  return kind === "founding_customer" ? "1 location" : "5–10 locations";
+}
+
 export default function Pricing() {
   const initialInterval = (() => {
     if (typeof window === "undefined") return "annual" as const;
@@ -258,6 +262,7 @@ export default function Pricing() {
     setWaitlistConsent(false);
     setMarketingConsent(false);
     setWebsiteTrap("");
+    setTenantCountLabel(defaultTenantCountForInquiryType(kind));
     if (preselectedPlan) setWaitlistPlan(preselectedPlan);
     setActiveModal(kind);
   };

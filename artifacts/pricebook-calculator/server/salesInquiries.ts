@@ -4,6 +4,7 @@ import { isIP } from "node:net";
 import { z } from "zod";
 import { pool } from "./db";
 import { billingAudit } from "./billingState";
+import { getAuth } from "@clerk/express";
 import { platformCsrf, requirePlatformOwner, requireRecentSignIn, requireSuperAdmin } from "./platformSecurity";
 import { scheduleNotification } from "./notificationService";
 
@@ -16,6 +17,263 @@ export const INQUIRY_STATUSES = [
   "lost",
 ] as const;
 export type InquiryStatus = (typeof INQUIRY_STATUSES)[number];
+
+// ── Structured Founding Customer Acquisition Pipeline (Phase 6G.11A) ──
+export const PRELAUNCH_FOUNDING_STAGES = [
+  "seat_requested",
+  "under_review",
+  "qualified",
+  "approved",
+  "declined",
+  "withdrawn",
+] as const;
+export const COMMERCIALLY_LOCKED_STAGES = [
+  "invited",
+  "enrollment_started",
+  "subscription_activated",
+  "active_customer",
+] as const;
+export const FOUNDING_PIPELINE_STAGES = [
+  "seat_requested",
+  "under_review",
+  "qualified",
+  "approved",
+  "invited",
+  "enrollment_started",
+  "subscription_activated",
+  "active_customer",
+  "declined",
+  "withdrawn",
+] as const;
+export type FoundingPipelineStage = (typeof FOUNDING_PIPELINE_STAGES)[number];
+
+export const FOUNDING_STAGE_LABELS: Record<FoundingPipelineStage, string> = {
+  seat_requested: "Seat Requested",
+  under_review: "Under Review",
+  qualified: "Qualified",
+  approved: "Approved",
+  invited: "Invited",
+  enrollment_started: "Enrollment Started",
+  subscription_activated: "Subscription Activated",
+  active_customer: "Active Customer",
+  declined: "Declined",
+  withdrawn: "Withdrawn",
+};
+
+export const FOUNDING_TRANSITIONS: Record<FoundingPipelineStage, readonly FoundingPipelineStage[]> = {
+  seat_requested: ["under_review", "declined", "withdrawn"],
+  under_review: ["qualified", "declined", "withdrawn"],
+  qualified: ["approved", "under_review", "declined", "withdrawn"],
+  approved: ["qualified", "under_review", "declined", "withdrawn"],
+  invited: [],
+  enrollment_started: [],
+  subscription_activated: [],
+  active_customer: [],
+  declined: ["under_review"],
+  withdrawn: ["under_review"],
+};
+
+const COMMERCIALLY_LOCKED_SET = new Set<string>(COMMERCIALLY_LOCKED_STAGES);
+
+export function normalizeFoundingStage(qualificationStatus: string | null | undefined, legacyStatus?: string | null): FoundingPipelineStage {
+  const q = (qualificationStatus ?? "").trim().toLowerCase();
+  if (q === "seat_requested" || q === "pending_review" || q === "") {
+    if (legacyStatus === "contacted") return "under_review";
+    if (legacyStatus === "qualified") return "qualified";
+    if (legacyStatus === "proposal_sent") return "approved";
+    if (legacyStatus === "lost") return "declined";
+    return "seat_requested";
+  }
+  if ((FOUNDING_PIPELINE_STAGES as readonly string[]).includes(q)) {
+    return q as FoundingPipelineStage;
+  }
+  return "seat_requested";
+}
+
+export function mapStageToLegacyStatus(stage: FoundingPipelineStage): InquiryStatus {
+  switch (stage) {
+    case "seat_requested":
+      return "new";
+    case "under_review":
+      return "contacted";
+    case "qualified":
+      return "qualified";
+    case "approved":
+    case "invited":
+    case "enrollment_started":
+      return "proposal_sent";
+    case "subscription_activated":
+    case "active_customer":
+      return "won";
+    case "declined":
+    case "withdrawn":
+      return "lost";
+  }
+}
+
+export function isConsequentialFoundingTransition(fromStage: FoundingPipelineStage, toStage: FoundingPipelineStage): boolean {
+  if (toStage === "approved" || toStage === "declined" || toStage === "withdrawn") return true;
+  if (fromStage === "approved") return true; // approval reversal
+  if ((fromStage === "declined" || fromStage === "withdrawn") && toStage === "under_review") return true; // reopen
+  return false;
+}
+
+export function hasRecentClerkSignIn(req: Request): boolean {
+  try {
+    const claims = getAuth(req)?.sessionClaims as { fva?: unknown; auth_time?: unknown } | null | undefined;
+    const fvaFirst = Array.isArray(claims?.fva) ? claims.fva[0] : undefined;
+    const recentlyVerified =
+      typeof fvaFirst === "number" && Number.isFinite(fvaFirst) && fvaFirst >= 0 && fvaFirst <= 10;
+    const nowSec = Date.now() / 1000;
+    const recentAuthTime =
+      typeof claims?.auth_time === "number" && Number.isFinite(claims.auth_time) && nowSec - claims.auth_time <= 600;
+    return recentlyVerified || recentAuthTime;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Neutralizes spreadsheet formula injection (including leading whitespace bypasses
+ * such as " =SUM(A1)", "\t+cmd", "\r-1+1", "@HYPERLINK") and applies RFC-4180 CSV quoting.
+ */
+export function csvSafeCell(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  let str = String(value).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const trimmedLeading = str.replace(/^[\s\u00a0\u200b]+/, "");
+  if (
+    trimmedLeading.length > 0 &&
+    (trimmedLeading.startsWith("=") ||
+      trimmedLeading.startsWith("+") ||
+      trimmedLeading.startsWith("-") ||
+      trimmedLeading.startsWith("@") ||
+      str.startsWith("\t") ||
+      str.startsWith("\r") ||
+      str.startsWith("\n"))
+  ) {
+    str = `'${str}`;
+  }
+  if (/[",\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+export function buildInquiriesCsv(
+  rows: Array<Record<string, unknown>>,
+  profile: "operational" | "marketing",
+): string {
+  const headers =
+    profile === "marketing"
+      ? [
+          "Inquiry ID",
+          "Environment",
+          "Inquiry Type",
+          "Acquisition Stage",
+          "First Name",
+          "Last Name",
+          "Business Email",
+          "Company Name",
+          "Job Title",
+          "Interested Plan",
+          "Billing Interval",
+          "ServiceTitan Tenants",
+          "Operational Consent",
+          "Marketing Consent",
+          "Consent Recorded At",
+          "Disclosure Version",
+          "Submitted At",
+        ]
+      : [
+          "Inquiry ID",
+          "Environment",
+          "Inquiry Type",
+          "Acquisition Stage",
+          "First Name",
+          "Last Name",
+          "Business Email",
+          "Company Name",
+          "Job Title",
+          "Annual Revenue Range",
+          "Interested Plan",
+          "Billing Interval",
+          "ServiceTitan Tenants",
+          "Additional Pro Tenants",
+          "Requirements",
+          "Operational Consent",
+          "Marketing Consent",
+          "Consent Recorded At",
+          "Disclosure Version",
+          "Duplicate Count",
+          "Last Duplicate At",
+          "Submitted At",
+          "Updated At",
+        ];
+
+  const lines: string[] = [headers.map(csvSafeCell).join(",")];
+  for (const r of rows) {
+    const stage =
+      r.inquiry_type === "founding_customer"
+        ? FOUNDING_STAGE_LABELS[normalizeFoundingStage(r.qualification_status as string, r.status as string)]
+        : String(r.status ?? "new");
+    const planLabel =
+      r.interested_plan_id === "starter"
+        ? "Starter"
+        : r.interested_plan_id === "growth"
+          ? "Growth"
+          : r.interested_plan_id === "pro"
+            ? "Multi-Location / Pro"
+            : "";
+    const cols =
+      profile === "marketing"
+        ? [
+            r.id,
+            r.environment,
+            r.inquiry_type,
+            stage,
+            r.first_name,
+            r.last_name,
+            r.business_email,
+            r.company_name,
+            r.job_title ?? "",
+            planLabel,
+            r.preferred_interval ?? "",
+            r.tenant_count_label ?? "",
+            r.contact_consent ? "Yes" : "No",
+            r.marketing_consent ? "Yes" : "No",
+            r.consent_recorded_at ?? "",
+            r.disclosure_version ?? "",
+            r.created_at ?? "",
+          ]
+        : [
+            r.id,
+            r.environment,
+            r.inquiry_type,
+            stage,
+            r.first_name,
+            r.last_name,
+            r.business_email,
+            r.company_name,
+            r.job_title ?? "",
+            r.annual_revenue_range ?? "",
+            planLabel,
+            r.preferred_interval ?? "",
+            r.tenant_count_label ?? "",
+            r.additional_pro_tenants ?? 0,
+            r.requirements ?? "",
+            r.contact_consent ? "Yes" : "No",
+            r.marketing_consent ? "Yes" : "No",
+            r.consent_recorded_at ?? "",
+            r.disclosure_version ?? "",
+            r.duplicate_submission_count ?? 0,
+            r.last_duplicate_at ?? "",
+            r.created_at ?? "",
+            r.updated_at ?? "",
+          ];
+    lines.push(cols.map(csvSafeCell).join(","));
+  }
+  return lines.join("\r\n");
+}
 
 export type InquiryEnvironment = "development" | "production";
 
@@ -1089,84 +1347,214 @@ export function registerSalesInquiries(app: Express) {
     },
   );
 
-  // Platform Super Admin: Environment-scoped Sales & Waitlist listing with search, filters, counts & availability
+  function buildInquiryFilterClause(
+    environment: InquiryEnvironment,
+    input: {
+      type?: unknown;
+      status?: unknown;
+      stage?: unknown;
+      plan?: unknown;
+      interval?: unknown;
+      marketingConsent?: unknown;
+      q?: unknown;
+    },
+  ) {
+    const where: string[] = [`environment = $1`];
+    const params: unknown[] = [environment];
+
+    const typeFilter =
+      typeof input.type === "string" &&
+      ["enterprise", "consultant_partner", "founding_customer"].includes(input.type)
+        ? input.type
+        : null;
+    const statusFilter =
+      typeof input.status === "string" && (INQUIRY_STATUSES as readonly string[]).includes(input.status)
+        ? input.status
+        : null;
+    const stageFilter =
+      typeof input.stage === "string" && (FOUNDING_PIPELINE_STAGES as readonly string[]).includes(input.stage)
+        ? (input.stage as FoundingPipelineStage)
+        : null;
+    const planFilter =
+      typeof input.plan === "string" && ["starter", "growth", "pro"].includes(input.plan)
+        ? input.plan
+        : null;
+    const intervalFilter =
+      typeof input.interval === "string" && ["monthly", "annual"].includes(input.interval)
+        ? input.interval
+        : null;
+    const marketingFilter =
+      input.marketingConsent === "true" || input.marketingConsent === true
+        ? true
+        : input.marketingConsent === "false" || input.marketingConsent === false
+          ? false
+          : null;
+    const search = typeof input.q === "string" ? input.q.trim().slice(0, 100) : "";
+
+    if (typeFilter) {
+      params.push(typeFilter);
+      where.push(`inquiry_type = $${params.length}`);
+    }
+    if (statusFilter) {
+      params.push(statusFilter);
+      where.push(`status = $${params.length}`);
+    }
+    if (stageFilter) {
+      where.push(`inquiry_type = 'founding_customer'`);
+      if (stageFilter === "seat_requested") {
+        where.push(`(qualification_status IN ('pending_review', 'seat_requested') AND status = 'new')`);
+      } else if (stageFilter === "under_review") {
+        where.push(`(qualification_status = 'under_review' OR (qualification_status = 'pending_review' AND status = 'contacted'))`);
+      } else if (stageFilter === "qualified") {
+        where.push(`(qualification_status = 'qualified' OR (qualification_status = 'pending_review' AND status = 'qualified'))`);
+      } else if (stageFilter === "approved") {
+        where.push(`(qualification_status = 'approved' OR (qualification_status = 'pending_review' AND status = 'proposal_sent'))`);
+      } else if (stageFilter === "declined") {
+        where.push(`(qualification_status = 'declined' OR (qualification_status = 'pending_review' AND status = 'lost'))`);
+      } else {
+        params.push(stageFilter);
+        where.push(`qualification_status = $${params.length}`);
+      }
+    }
+    if (planFilter) {
+      params.push(planFilter);
+      where.push(`interested_plan_id = $${params.length}`);
+    }
+    if (intervalFilter) {
+      params.push(intervalFilter);
+      where.push(`preferred_interval = $${params.length}`);
+    }
+    if (marketingFilter !== null) {
+      params.push(marketingFilter);
+      where.push(`marketing_consent = $${params.length}`);
+    }
+    if (search) {
+      params.push(`%${search}%`);
+      where.push(
+        `(company_name ILIKE $${params.length} OR business_email ILIKE $${params.length} OR first_name ILIKE $${params.length} OR last_name ILIKE $${params.length})`,
+      );
+    }
+
+    return {
+      clause: `WHERE ${where.join(" AND ")}`,
+      params,
+      normalizedScope: {
+        type: typeFilter ?? "all",
+        status: statusFilter ?? "all",
+        stage: stageFilter ?? "all",
+        plan: planFilter ?? "all",
+        interval: intervalFilter ?? "all",
+        marketingConsent: marketingFilter === null ? "all" : marketingFilter ? "opted_in" : "not_opted_in",
+        hasSearch: search.length > 0,
+      },
+    };
+  }
+
+  // Platform Super Admin: Environment-scoped Sales & Waitlist listing with combined filters, pipeline metrics & availability
   app.get("/api/platform-admin/inquiries", requireSuperAdmin, async (req, res) => {
     try {
       res.setHeader("Cache-Control", "no-store");
       const environment = resolveInquiryEnvironment();
-      const typeFilter =
-        typeof req.query.type === "string" &&
-        ["enterprise", "consultant_partner", "founding_customer"].includes(req.query.type)
-          ? req.query.type
-          : null;
-      const statusFilter =
-        typeof req.query.status === "string" && (INQUIRY_STATUSES as readonly string[]).includes(req.query.status)
-          ? req.query.status
-          : null;
-      const search = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 100) : "";
+      const { clause, params } = buildInquiryFilterClause(environment, {
+        type: req.query.type,
+        status: req.query.status,
+        stage: req.query.stage,
+        plan: req.query.plan,
+        interval: req.query.interval,
+        marketingConsent: req.query.marketingConsent,
+        q: req.query.q,
+      });
 
-      const where: string[] = [`environment = $1`];
-      const params: unknown[] = [environment];
-      if (typeFilter) {
-        params.push(typeFilter);
-        where.push(`inquiry_type = $${params.length}`);
-      }
-      if (statusFilter) {
-        params.push(statusFilter);
-        where.push(`status = $${params.length}`);
-      }
-      if (search) {
-        params.push(`%${search}%`);
-        where.push(
-          `(company_name ILIKE $${params.length} OR business_email ILIKE $${params.length} OR first_name ILIKE $${params.length} OR last_name ILIKE $${params.length})`,
-        );
+      const [rowsRes, auditRes, countsRes, stageRowsRes, enrollmentsRes, availability, availabilityAuditRes] =
+        await Promise.all([
+          pool.query(
+            `SELECT id, environment, inquiry_type, status, first_name, last_name, business_email,
+                    company_name, job_title, company_website, tenant_count_label,
+                    current_client_tenants, anticipated_client_tenants, estimated_monthly_cents,
+                    annual_revenue_range, requirements, internal_notes,
+                    interested_plan_id, preferred_interval, additional_pro_tenants,
+                    contact_consent, marketing_consent, consent_recorded_at, disclosure_version,
+                    duplicate_submission_count, last_duplicate_at,
+                    qualification_status, campaign_id, campaign_version_id,
+                    linked_workspace_id, linked_subscription_id, created_at, updated_at
+               FROM sales_inquiries
+               ${clause}
+              ORDER BY created_at DESC
+              LIMIT 200`,
+            params,
+          ),
+          pool.query(
+            `SELECT id, inquiry_id, environment, actor_user_id, actor_name, previous_status, new_status, note, created_at
+               FROM sales_inquiry_audit
+              WHERE environment = $1
+              ORDER BY created_at ASC, id ASC
+              LIMIT 500`,
+            [environment],
+          ),
+          pool.query(
+            `SELECT COUNT(*)::int AS total,
+                    COUNT(*) FILTER (WHERE inquiry_type = 'founding_customer')::int AS founding_customer,
+                    COUNT(*) FILTER (WHERE inquiry_type = 'enterprise')::int AS enterprise,
+                    COUNT(*) FILTER (WHERE inquiry_type = 'consultant_partner')::int AS consultant_partner
+               FROM sales_inquiries
+              WHERE environment = $1`,
+            [environment],
+          ),
+          pool.query<{ qualification_status: string | null; status: string | null }>(
+            `SELECT qualification_status, status
+               FROM sales_inquiries
+              WHERE environment = $1 AND inquiry_type = 'founding_customer'`,
+            [environment],
+          ),
+          pool.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM promotional_enrollments`),
+          evaluateFoundingWaitlistAvailability(),
+          pool.query(
+            `SELECT a.id, a.actor_user_id, u.name AS actor_name, a.action, a.reason, a."before", a."after", a.created_at
+               FROM billing_audit_logs a
+               LEFT JOIN users u ON u.id = a.actor_user_id
+              WHERE a.action = 'waitlist.availability_updated'
+              ORDER BY a.id DESC
+              LIMIT 20`,
+          ),
+        ]);
+
+      const stageCounts = {
+        totalUniqueFoundingProspects: stageRowsRes.rows.length,
+        seatRequested: 0,
+        underReview: 0,
+        qualified: 0,
+        approved: 0,
+        declined: 0,
+        withdrawn: 0,
+        promotionalAllocationsCount: Number(enrollmentsRes.rows[0]?.cnt ?? 0),
+      };
+      for (const r of stageRowsRes.rows) {
+        const s = normalizeFoundingStage(r.qualification_status, r.status);
+        if (s === "seat_requested") stageCounts.seatRequested++;
+        else if (s === "under_review") stageCounts.underReview++;
+        else if (s === "qualified") stageCounts.qualified++;
+        else if (s === "approved") stageCounts.approved++;
+        else if (s === "declined") stageCounts.declined++;
+        else if (s === "withdrawn") stageCounts.withdrawn++;
       }
 
-      const clause = `WHERE ${where.join(" AND ")}`;
-      const [rowsRes, auditRes, countsRes, availability, availabilityAuditRes] = await Promise.all([
-        pool.query(
-          `SELECT id, environment, inquiry_type, status, first_name, last_name, business_email,
-                  company_name, job_title, company_website, tenant_count_label,
-                  current_client_tenants, anticipated_client_tenants, estimated_monthly_cents,
-                  annual_revenue_range, requirements, internal_notes,
-                  interested_plan_id, preferred_interval, additional_pro_tenants,
-                  contact_consent, marketing_consent, consent_recorded_at, disclosure_version,
-                  duplicate_submission_count, last_duplicate_at,
-                  qualification_status, campaign_id, campaign_version_id,
-                  linked_workspace_id, linked_subscription_id, created_at, updated_at
-             FROM sales_inquiries
-             ${clause}
-            ORDER BY created_at DESC
-            LIMIT 200`,
-          params,
-        ),
-        pool.query(
-          `SELECT id, inquiry_id, environment, actor_user_id, actor_name, previous_status, new_status, note, created_at
-             FROM sales_inquiry_audit
-            WHERE environment = $1
-            ORDER BY created_at DESC
-            LIMIT 100`,
-          [environment],
-        ),
-        pool.query(
-          `SELECT COUNT(*)::int AS total,
-                  COUNT(*) FILTER (WHERE inquiry_type = 'founding_customer')::int AS founding_customer,
-                  COUNT(*) FILTER (WHERE inquiry_type = 'enterprise')::int AS enterprise,
-                  COUNT(*) FILTER (WHERE inquiry_type = 'consultant_partner')::int AS consultant_partner
-             FROM sales_inquiries
-            WHERE environment = $1`,
-          [environment],
-        ),
-        evaluateFoundingWaitlistAvailability(),
-        pool.query(
-          `SELECT a.id, a.actor_user_id, u.name AS actor_name, a.action, a.reason, a."before", a."after", a.created_at
-             FROM billing_audit_logs a
-             LEFT JOIN users u ON u.id = a.actor_user_id
-            WHERE a.action = 'waitlist.availability_updated'
-            ORDER BY a.id DESC
-            LIMIT 20`,
-        ),
-      ]);
+      const enrichedInquiries = rowsRes.rows.map((row) => {
+        if (row.inquiry_type === "founding_customer") {
+          const stage = normalizeFoundingStage(row.qualification_status, row.status);
+          return {
+            ...row,
+            acquisition_stage: stage,
+            acquisition_stage_label: FOUNDING_STAGE_LABELS[stage],
+            allowed_next_stages: FOUNDING_TRANSITIONS[stage],
+          };
+        }
+        return {
+          ...row,
+          acquisition_stage: null,
+          acquisition_stage_label: null,
+          allowed_next_stages: [],
+        };
+      });
 
       const c = countsRes.rows[0] ?? { total: 0, founding_customer: 0, enterprise: 0, consultant_partner: 0 };
       return res.json({
@@ -1180,7 +1568,8 @@ export function registerSalesInquiries(app: Express) {
           enterprise: Number(c.enterprise ?? 0),
           consultantPartner: Number(c.consultant_partner ?? 0),
         },
-        inquiries: rowsRes.rows,
+        pipelineMetrics: stageCounts,
+        inquiries: enrichedInquiries,
         audit: auditRes.rows,
       });
     } catch {
@@ -1188,9 +1577,12 @@ export function registerSalesInquiries(app: Express) {
     }
   });
 
-  // Platform Super Admin: Environment-scoped inquiry status / notes update with mandatory audit trail.
-  // Transitioning to 'won' NEVER automatically provisions a subscription or grants workspace access.
-  app.patch("/api/platform-admin/inquiries/:id", requireSuperAdmin, async (req, res) => {
+  // Platform Super Admin: Environment-scoped, CSRF-protected, server-authoritative inquiry / pipeline transition.
+  // - Founding Customer prospects use the structured 10-stage acquisition pipeline with locked commercial stages.
+  // - Enterprise / Consultant Partner inquiries preserve independent commercial statuses.
+  // - Optimistic concurrency (expectedUpdatedAt) prevents stale updates from overwriting newer changes.
+  // - NEVER auto-provisions accounts, workspaces, Stripe objects, or promotional allocations.
+  app.patch("/api/platform-admin/inquiries/:id", requireSuperAdmin, platformCsrf, async (req, res) => {
     try {
       res.setHeader("Cache-Control", "no-store");
       const environment = resolveInquiryEnvironment();
@@ -1200,9 +1592,12 @@ export function registerSalesInquiries(app: Express) {
       }
       const schema = z
         .object({
+          acquisitionStage: z.enum(FOUNDING_PIPELINE_STAGES).optional(),
           status: z.enum(INQUIRY_STATUSES).optional(),
           internalNotes: z.string().max(4000).nullable().optional(),
-          auditNote: z.string().max(500).optional(),
+          reason: z.string().trim().max(500).optional(),
+          auditNote: z.string().trim().max(500).optional(),
+          expectedUpdatedAt: z.string().min(1).max(64).optional(),
         })
         .strict();
       const parsed = schema.safeParse(req.body);
@@ -1210,47 +1605,360 @@ export function registerSalesInquiries(app: Express) {
         return res.status(400).json({ message: parsed.error.errors[0]?.message ?? "Invalid inquiry update." });
       }
 
-      const { rows: [existing] } = await pool.query(
-        `SELECT id, environment, status, internal_notes
-           FROM sales_inquiries
-          WHERE id = $1 AND environment = $2`,
-        [id, environment],
-      );
-      if (!existing) {
-        return res.status(404).json({ message: "Inquiry not found." });
-      }
-
-      const nextStatus = parsed.data.status ?? existing.status;
-      const nextNotes = parsed.data.internalNotes !== undefined ? parsed.data.internalNotes : existing.internal_notes;
-
-      const { rows: [updated] } = await pool.query(
-        `UPDATE sales_inquiries
-            SET status = $2, internal_notes = $3, updated_at = now()
-          WHERE id = $1 AND environment = $4
-          RETURNING id, environment, inquiry_type, status, first_name, last_name, business_email,
-                    company_name, internal_notes, updated_at`,
-        [id, nextStatus, nextNotes, environment],
-      );
-
-      if (nextStatus !== existing.status || parsed.data.auditNote) {
-        await pool.query(
-          `INSERT INTO sales_inquiry_audit (inquiry_id, environment, actor_user_id, actor_name, previous_status, new_status, note)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [
-            id,
-            environment,
-            req.user?.id ?? null,
-            req.user?.name ?? req.user?.email ?? "Platform Admin",
-            existing.status,
-            nextStatus,
-            parsed.data.auditNote ?? (nextStatus === "won" ? "Marked Won (manual provisioning still required)" : null),
-          ],
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const { rows: [existing] } = await client.query(
+          `SELECT id, environment, inquiry_type, status, qualification_status, internal_notes, updated_at
+             FROM sales_inquiries
+            WHERE id = $1 AND environment = $2
+              FOR UPDATE`,
+          [id, environment],
         );
-      }
+        if (!existing) {
+          await client.query("ROLLBACK");
+          return res.status(404).json({ code: "inquiry_not_found", message: "Inquiry not found in this environment." });
+        }
 
-      return res.json({ inquiry: updated });
+        // Optimistic concurrency protection against stale concurrent admin updates
+        if (parsed.data.expectedUpdatedAt) {
+          const expectedMs = new Date(parsed.data.expectedUpdatedAt).getTime();
+          const actualMs = new Date(existing.updated_at).getTime();
+          if (!Number.isFinite(expectedMs) || Math.abs(actualMs - expectedMs) > 5) {
+            await client.query("ROLLBACK");
+            return res.status(409).json({
+              code: "stale_prospect_state",
+              message: "This prospect was updated by another administrator. Refresh to view the latest state before retrying.",
+            });
+          }
+        }
+
+        const effectiveReason = (parsed.data.reason ?? parsed.data.auditNote ?? "").trim();
+
+        // ── Founding Customer structured pipeline path ──
+        if (existing.inquiry_type === "founding_customer") {
+          const currentStage = normalizeFoundingStage(existing.qualification_status, existing.status);
+          const requestedStage = parsed.data.acquisitionStage;
+
+          if (parsed.data.status !== undefined && requestedStage === undefined) {
+            await client.query("ROLLBACK");
+            return res.status(400).json({
+              code: "use_acquisition_stage",
+              message: "Founding Customer prospects must transition through the structured acquisition pipeline.",
+            });
+          }
+
+          if (requestedStage && COMMERCIALLY_LOCKED_SET.has(requestedStage)) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({
+              code: "commercial_stage_locked",
+              message:
+                requestedStage === "subscription_activated" || requestedStage === "active_customer"
+                  ? "Subscription Activated and Active Customer stages are derived from verified commercial billing state and cannot be set manually."
+                  : "Commercial invitation and enrollment stages are locked while public registration and customer checkout remain disabled.",
+            });
+          }
+
+          const targetStage = requestedStage ?? currentStage;
+          const stageChanged = targetStage !== currentStage;
+
+          if (stageChanged) {
+            const allowed = FOUNDING_TRANSITIONS[currentStage] ?? [];
+            if (!allowed.includes(targetStage)) {
+              await client.query("ROLLBACK");
+              return res.status(400).json({
+                code: "invalid_stage_transition",
+                message: `Cannot transition Founding Customer prospect from '${FOUNDING_STAGE_LABELS[currentStage]}' to '${FOUNDING_STAGE_LABELS[targetStage]}'.`,
+              });
+            }
+
+            if (isConsequentialFoundingTransition(currentStage, targetStage)) {
+              if (effectiveReason.length < 5) {
+                await client.query("ROLLBACK");
+                return res.status(400).json({
+                  code: "reason_required",
+                  message: `Provide an administrative reason (at least 5 characters) for transitioning to '${FOUNDING_STAGE_LABELS[targetStage]}'.`,
+                });
+              }
+              if (!hasRecentClerkSignIn(req)) {
+                await client.query("ROLLBACK");
+                return res.status(403).json({
+                  code: "reauthentication_required",
+                  message: "Recent sign-in (within 10 minutes) is required for consequential prospect approval, reversal, decline, withdrawal, or reopen actions.",
+                });
+              }
+            }
+          }
+
+          const nextNotes =
+            parsed.data.internalNotes !== undefined ? parsed.data.internalNotes : existing.internal_notes;
+          const notesChanged = nextNotes !== existing.internal_notes;
+
+          // Idempotent repeat: identical stage & unchanged notes -> zero duplicate audits
+          if (!stageChanged && !notesChanged) {
+            await client.query("ROLLBACK");
+            return res.json({
+              inquiry: {
+                ...existing,
+                acquisition_stage: currentStage,
+                acquisition_stage_label: FOUNDING_STAGE_LABELS[currentStage],
+                allowed_next_stages: FOUNDING_TRANSITIONS[currentStage],
+              },
+              unchanged: true,
+            });
+          }
+
+          const syncedStatus = mapStageToLegacyStatus(targetStage);
+          const { rows: [updated] } = await client.query(
+            `UPDATE sales_inquiries
+                SET qualification_status = $2,
+                    status = $3,
+                    internal_notes = $4,
+                    updated_at = now()
+              WHERE id = $1 AND environment = $5
+              RETURNING id, environment, inquiry_type, status, qualification_status, first_name, last_name,
+                        business_email, company_name, internal_notes, contact_consent, marketing_consent,
+                        consent_recorded_at, disclosure_version, updated_at`,
+            [id, targetStage, syncedStatus, nextNotes, environment],
+          );
+
+          if (stageChanged) {
+            await client.query(
+              `INSERT INTO sales_inquiry_audit (inquiry_id, environment, actor_user_id, actor_name, previous_status, new_status, note)
+               VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+              [
+                id,
+                environment,
+                req.user?.id ?? null,
+                req.user?.name ?? req.user?.email ?? "Platform Admin",
+                currentStage,
+                targetStage,
+                effectiveReason ||
+                  `Stage moved from ${FOUNDING_STAGE_LABELS[currentStage]} to ${FOUNDING_STAGE_LABELS[targetStage]}`,
+              ],
+            );
+          }
+
+          await client.query("COMMIT");
+          return res.json({
+            inquiry: {
+              ...updated,
+              acquisition_stage: targetStage,
+              acquisition_stage_label: FOUNDING_STAGE_LABELS[targetStage],
+              allowed_next_stages: FOUNDING_TRANSITIONS[targetStage],
+            },
+            unchanged: false,
+          });
+        }
+
+        // ── Enterprise / Consultant Partner independent workflow path ──
+        if (parsed.data.acquisitionStage !== undefined) {
+          await client.query("ROLLBACK");
+          return res.status(400).json({
+            code: "founding_stage_not_applicable",
+            message: "Founding Customer acquisition stages apply only to Founding Customer waitlist prospects.",
+          });
+        }
+
+        const nextStatus = parsed.data.status ?? existing.status;
+        const nextNotes = parsed.data.internalNotes !== undefined ? parsed.data.internalNotes : existing.internal_notes;
+        const statusChanged = nextStatus !== existing.status;
+        const notesChanged = nextNotes !== existing.internal_notes;
+
+        if (!statusChanged && !notesChanged && !effectiveReason) {
+          await client.query("ROLLBACK");
+          return res.json({ inquiry: existing, unchanged: true });
+        }
+
+        const { rows: [updated] } = await client.query(
+          `UPDATE sales_inquiries
+              SET status = $2, internal_notes = $3, updated_at = now()
+            WHERE id = $1 AND environment = $4
+            RETURNING id, environment, inquiry_type, status, qualification_status, first_name, last_name,
+                      business_email, company_name, internal_notes, updated_at`,
+          [id, nextStatus, nextNotes, environment],
+        );
+
+        if (statusChanged || effectiveReason) {
+          await client.query(
+            `INSERT INTO sales_inquiry_audit (inquiry_id, environment, actor_user_id, actor_name, previous_status, new_status, note)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+            [
+              id,
+              environment,
+              req.user?.id ?? null,
+              req.user?.name ?? req.user?.email ?? "Platform Admin",
+              existing.status,
+              nextStatus,
+              effectiveReason || (nextStatus === "won" ? "Marked Won (manual provisioning still required)" : null),
+            ],
+          );
+        }
+
+        await client.query("COMMIT");
+        return res.json({ inquiry: updated, unchanged: false });
+      } catch (txErr) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw txErr;
+      } finally {
+        client.release();
+      }
     } catch {
       return res.status(500).json({ message: "Unable to update inquiry." });
+    }
+  });
+
+  // Platform Super Admin: Append-only, author-attributed internal note (preserves prior notes & chronological audit)
+  app.post("/api/platform-admin/inquiries/:id/notes", requireSuperAdmin, platformCsrf, async (req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      const environment = resolveInquiryEnvironment();
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ message: "Invalid inquiry ID." });
+      }
+      const schema = z
+        .object({
+          note: z.string().trim().min(2, "Enter a note of at least 2 characters.").max(2000),
+        })
+        .strict();
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ message: parsed.error.errors[0]?.message ?? "Invalid internal note." });
+      }
+
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const { rows: [existing] } = await client.query(
+          `SELECT id, inquiry_type, status, qualification_status, internal_notes
+             FROM sales_inquiries
+            WHERE id = $1 AND environment = $2
+              FOR UPDATE`,
+          [id, environment],
+        );
+        if (!existing) {
+          await client.query("ROLLBACK");
+          return res.status(404).json({ code: "inquiry_not_found", message: "Inquiry not found in this environment." });
+        }
+
+        const actorName = req.user?.name ?? req.user?.email ?? "Platform Admin";
+        const currentStage =
+          existing.inquiry_type === "founding_customer"
+            ? normalizeFoundingStage(existing.qualification_status, existing.status)
+            : existing.status;
+
+        const stamp = new Date().toISOString().replace("T", " ").slice(0, 16) + " UTC";
+        const entryLine = `[${stamp} — ${actorName}] ${parsed.data.note}`;
+        const combinedNotes = existing.internal_notes?.trim()
+          ? `${existing.internal_notes.trim()}\n${entryLine}`
+          : entryLine;
+
+        const { rows: [auditEntry] } = await client.query(
+          `INSERT INTO sales_inquiry_audit (inquiry_id, environment, actor_user_id, actor_name, previous_status, new_status, note)
+           VALUES ($1, $2, $3, $4, $5, 'note_added', $6)
+           RETURNING id, inquiry_id, environment, actor_user_id, actor_name, previous_status, new_status, note, created_at`,
+          [id, environment, req.user?.id ?? null, actorName, currentStage, parsed.data.note],
+        );
+
+        const { rows: [updated] } = await client.query(
+          `UPDATE sales_inquiries
+              SET internal_notes = $2, updated_at = now()
+            WHERE id = $1 AND environment = $3
+            RETURNING id, internal_notes, updated_at`,
+          [id, combinedNotes, environment],
+        );
+
+        await client.query("COMMIT");
+        return res.status(201).json({ note: auditEntry, inquiry: updated });
+      } catch (txErr) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw txErr;
+      } finally {
+        client.release();
+      }
+    } catch {
+      return res.status(500).json({ message: "Unable to save internal note." });
+    }
+  });
+
+  // Platform Super Admin: Safe, environment-scoped, formula-neutralized & audited CSV export
+  app.post("/api/platform-admin/inquiries/export", requireSuperAdmin, platformCsrf, async (req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      const environment = resolveInquiryEnvironment();
+      const schema = z
+        .object({
+          exportProfile: z.enum(["operational", "marketing"]).default("operational"),
+          type: z.enum(["all", "founding_customer", "enterprise", "consultant_partner"]).optional().default("all"),
+          status: z.string().optional(),
+          stage: z.string().optional(),
+          plan: z.string().optional(),
+          interval: z.string().optional(),
+          marketingConsent: z.union([z.string(), z.boolean()]).optional(),
+          q: z.string().max(100).optional(),
+        })
+        .strict();
+      const parsed = schema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        return res.status(400).json({ message: parsed.error.errors[0]?.message ?? "Invalid export request." });
+      }
+
+      const d = parsed.data;
+      const { clause, params, normalizedScope } = buildInquiryFilterClause(environment, {
+        type: d.type === "all" ? undefined : d.type,
+        status: d.status === "all" ? undefined : d.status,
+        stage: d.stage === "all" ? undefined : d.stage,
+        plan: d.plan === "all" ? undefined : d.plan,
+        interval: d.interval === "all" ? undefined : d.interval,
+        marketingConsent:
+          d.marketingConsent === "all"
+            ? undefined
+            : d.exportProfile === "marketing" && d.marketingConsent === undefined
+              ? true
+              : d.marketingConsent,
+        q: d.q,
+      });
+
+      const { rows } = await pool.query(
+        `SELECT id, environment, inquiry_type, status, qualification_status,
+                first_name, last_name, business_email, company_name, job_title,
+                annual_revenue_range, interested_plan_id, preferred_interval,
+                tenant_count_label, additional_pro_tenants, requirements,
+                contact_consent, marketing_consent, consent_recorded_at, disclosure_version,
+                duplicate_submission_count, last_duplicate_at, created_at, updated_at
+           FROM sales_inquiries
+           ${clause}
+          ORDER BY created_at DESC
+          LIMIT 2000`,
+        params,
+      );
+
+      const csv = buildInquiriesCsv(rows, d.exportProfile);
+
+      // Record export activity in permanent platform_audit_logs WITHOUT storing any exported PII
+      await pool.query(
+        `INSERT INTO platform_audit_logs
+           (actor_user_id, action, workspace_id, target_user_id, reason, details, outcome)
+         VALUES ($1, 'sales_inquiries_exported', NULL, NULL, $2, $3::json, 'success')`,
+        [
+          req.user?.id ?? null,
+          `Exported ${rows.length} ${environment} inquiry record(s) (${d.exportProfile} profile)`,
+          JSON.stringify({
+            environment,
+            exportProfile: d.exportProfile,
+            scope: normalizedScope,
+            exportedCount: rows.length,
+          }),
+        ],
+      );
+
+      const filename = `pricebook-calc-inquiries-${environment}-${d.exportProfile}-${new Date().toISOString().slice(0, 10)}.csv`;
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      return res.status(200).send(csv);
+    } catch {
+      return res.status(500).json({ message: "Unable to export inquiries." });
     }
   });
 }

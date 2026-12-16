@@ -249,6 +249,7 @@ test("P6-4 (P5-005 & P5-006). Enterprise & Consultant Partner inquiry capture, s
   app.use(express.json());
   app.use((req: any, _res, next) => {
     const role = req.headers["x-test-role"];
+    req.session = { platformCsrf: "test-csrf-token" };
     if (role === "super_admin") {
       req.isAuthenticated = () => true;
       req.user = { id: null, name: "Platform Owner", email: "owner@example.invalid", platformRole: "super_admin", appStatus: "active" };
@@ -381,7 +382,12 @@ test("P6-4 (P5-005 & P5-006). Enterprise & Consultant Partner inquiry capture, s
 
     const patchRes = await fetch(`${base}/api/platform-admin/inquiries/${entDb.id}`, {
       method: "PATCH",
-      headers: { "content-type": "application/json", "x-test-role": "super_admin" },
+      headers: {
+        "content-type": "application/json",
+        origin: base,
+        "x-platform-csrf": "test-csrf-token",
+        "x-test-role": "super_admin",
+      },
       body: JSON.stringify({ status: "won", internalNotes: "Approved for manual scoping." }),
     });
     assert.equal(patchRes.status, 200);

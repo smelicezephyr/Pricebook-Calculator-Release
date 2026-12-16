@@ -1528,11 +1528,11 @@ export default function PlatformAdmin() {
   );
 
   return (
-    <div className="flex min-h-[100dvh] w-full bg-background font-body overflow-x-clip" data-testid="platform-admin-shell">
+    <div className="flex h-[100dvh] w-full overflow-hidden bg-background font-body" data-testid="platform-admin-shell">
       {/* Collapsible Desktop Sidebar */}
       <aside
         className={clsx(
-          "hidden lg:flex lg:flex-col lg:shrink-0 bg-slate-950 text-white border-r border-slate-800 transition-[width] duration-200 sticky top-0 h-[100dvh]",
+          "hidden lg:flex lg:flex-col lg:shrink-0 h-full overflow-y-auto bg-slate-950 text-white border-r border-slate-800 transition-[width] duration-200",
           collapsed ? "w-[68px]" : "w-[252px]",
         )}
         data-testid="platform-admin-sidebar"
@@ -1621,8 +1621,8 @@ export default function PlatformAdmin() {
       </Sheet>
 
       {/* Main Content Area */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        <header className="sticky top-0 z-20 h-14 border-b border-border bg-card/95 backdrop-blur px-4 md:px-6 flex items-center justify-between gap-3">
+      <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
+        <header className="shrink-0 z-20 h-14 border-b border-border bg-card/95 backdrop-blur px-4 md:px-6 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <Button
               type="button"
@@ -1733,20 +1733,22 @@ export default function PlatformAdmin() {
           </div>
         </header>
 
-        <main className="flex-1 w-full max-w-7xl mx-auto px-4 md:px-6 lg:px-8 py-6 space-y-6">
-          {session && <SupportBanner session={session} />}
-          {support.error ? <ErrorPanel error={support.error} onRetry={() => support.refetch()} /> : null}
-          {section === "overview" && <OverviewSection onNavigate={setSection} />}
-          {section === "workspaces" && <WorkspacesSection onOpen={setWsId} />}
-          {section === "users" && <UsersSection onOpen={setUserId} />}
-          {section === "connections" && <ConnectionsSection confirm={setSpec} />}
-          {section === "onboarding" && <WorkspacesSection onOpen={setWsId} onboardingMode />}
-          {section === "audit" && <AuditSection />}
-          {section === "settings" && <SettingsSection confirm={setSpec} />}
-          {section === "billing" && <BillingAdminPanel />}
-          {section === "notifications" && <NotificationsAdminPanel />}
-          {section === "promotions" && <PromotionalCampaignsPanel />}
-          {section === "sales" && <SalesPartnershipsPanel />}
+        <main className="flex-1 min-h-0 overflow-y-auto" data-testid="platform-admin-scroll-area">
+          <div className="w-full max-w-7xl mx-auto px-4 md:px-6 lg:px-8 py-6 space-y-6">
+            {session && <SupportBanner session={session} />}
+            {support.error ? <ErrorPanel error={support.error} onRetry={() => support.refetch()} /> : null}
+            {section === "overview" && <OverviewSection onNavigate={setSection} />}
+            {section === "workspaces" && <WorkspacesSection onOpen={setWsId} />}
+            {section === "users" && <UsersSection onOpen={setUserId} />}
+            {section === "connections" && <ConnectionsSection confirm={setSpec} />}
+            {section === "onboarding" && <WorkspacesSection onOpen={setWsId} onboardingMode />}
+            {section === "audit" && <AuditSection />}
+            {section === "settings" && <SettingsSection confirm={setSpec} />}
+            {section === "billing" && <BillingAdminPanel />}
+            {section === "notifications" && <NotificationsAdminPanel />}
+            {section === "promotions" && <PromotionalCampaignsPanel />}
+            {section === "sales" && <SalesPartnershipsPanel />}
+          </div>
         </main>
       </div>
 
