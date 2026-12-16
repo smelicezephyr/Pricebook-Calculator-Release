@@ -1,5 +1,6 @@
+import { useEffect, useState } from "react";
 import { useClerk } from "@clerk/react";
-import { ArrowRight, ShieldCheck } from "lucide-react";
+import { ArrowRight, Clock, ShieldCheck } from "lucide-react";
 import horizontalLogo from "@assets/Logo_-_Horizontal_1772750848213.png";
 import { clearAuthSessionMarker, useAuth } from "@/contexts/AuthContext";
 import {
@@ -24,6 +25,27 @@ export default function Login({
 }) {
   const { sessionExpired } = useAuth();
   const { signOut } = useClerk();
+  // Fail-closed: default to false while loading or if /api/public/pricing is unavailable
+  const [foundingWaitlistOpen, setFoundingWaitlistOpen] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch(`${basePath}/api/public/pricing`, { credentials: "same-origin" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data) return;
+        const isOpen =
+          data?.launch?.publicWaitlistOpen === true &&
+          data?.waitlist?.foundingOpen === true;
+        setFoundingWaitlistOpen(isOpen);
+      })
+      .catch(() => {
+        if (active) setFoundingWaitlistOpen(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
   const errorCode = new URLSearchParams(window.location.search).get("error");
   const errorMessage = authErrorMessage || (authCheckFailed
     ? "We couldn't check your sign-in session. Check your connection and try again."
@@ -55,7 +77,7 @@ export default function Login({
                 <ShieldCheck className="h-4 w-4" aria-hidden="true" />
                 Secure sign-in
               </div>
-              <h1 className="text-3xl font-semibold leading-tight tracking-tight sm:text-4xl">
+              <h1 className="text-3xl font-semibold leading-[1.15] tracking-[-0.015em] sm:text-4xl text-balance">
                 Smarter pricing. Stronger margins.
               </h1>
               <p className="mt-3 text-sm leading-6 text-slate-300 sm:text-base">
@@ -67,30 +89,51 @@ export default function Login({
               className="rounded-2xl border border-blue-200/20 bg-slate-800/60 p-5 shadow-lg shadow-slate-950/20 sm:p-6"
               data-testid="card-founding-customer-promo"
             >
-              <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-sky-300">
-                FOUNDING CUSTOMER PROGRAM
-              </p>
-              <p className="mt-2.5 text-lg font-semibold leading-snug text-white sm:text-xl">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-sky-300">
+                  FOUNDING CUSTOMER PROGRAM
+                </p>
+                {!foundingWaitlistOpen && (
+                  <span
+                    className="inline-flex items-center gap-1 rounded-full border border-blue-300/30 bg-blue-950/70 px-2.5 py-0.5 text-[11px] font-medium text-blue-100"
+                    data-testid="badge-login-enrollment-coming-soon"
+                  >
+                    <Clock className="h-3 w-3 text-sky-300" aria-hidden="true" />
+                    Enrollment Coming Soon
+                  </span>
+                )}
+              </div>
+              <p className="mt-2.5 text-lg font-semibold leading-snug text-white sm:text-xl text-balance">
                 Be among the first {FOUNDING_MAX_QUALIFYING_ORGS}.
               </p>
-              <p className="mt-1 text-xl font-bold leading-snug text-sky-200 sm:text-2xl">
+              <p className="mt-1 text-xl font-semibold tracking-[-0.01em] leading-snug text-sky-200 sm:text-2xl text-balance">
                 Save {FOUNDING_DISCOUNT_PERCENT}% for your first {FOUNDING_DURATION_MONTHS} months.
               </p>
-              <p className="mt-2.5 text-sm leading-6 text-slate-200">
-                Request early access and join our founding customer waitlist. No payment required today.
-              </p>
+              {foundingWaitlistOpen ? (
+                <p className="mt-2.5 text-sm leading-6 text-slate-200">
+                  Request early access and join our founding customer waitlist. No payment required today.
+                </p>
+              ) : (
+                <p className="mt-2.5 text-sm leading-6 text-slate-200">
+                  Founding Customer enrollment is coming soon. Review plans and pricing today&mdash;no payment is required to submit an eligible waitlist request once enrollment opens.
+                </p>
+              )}
 
               <a
                 href={`${basePath}/pricing`}
                 className="mt-5 flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-white px-5 py-3 text-sm font-semibold text-slate-950 shadow-sm transition hover:bg-blue-50 active:bg-blue-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
                 data-testid="link-login-pricing"
               >
-                <span>Explore Plans &amp; Request a Seat</span>
+                <span>
+                  {foundingWaitlistOpen ? "Explore Plans & Request a Seat" : "Explore Plans & Pricing"}
+                </span>
                 <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />
               </a>
 
               <p className="mt-2.5 text-center text-xs text-slate-300">
-                Limited founding customer availability
+                {foundingWaitlistOpen
+                  ? "Limited founding customer availability"
+                  : `Limited to the first ${FOUNDING_MAX_QUALIFYING_ORGS} qualifying organizations`}
               </p>
             </div>
           </div>
@@ -103,8 +146,8 @@ export default function Login({
         <section className="flex items-center justify-center p-6 sm:p-10 lg:p-12">
           <div className="w-full max-w-sm">
             <div className="mb-8">
-              <p className="text-sm font-semibold uppercase tracking-[0.16em] text-blue-700">Existing customers</p>
-              <h2 className="mt-3 text-2xl font-semibold tracking-tight text-slate-950 sm:text-3xl">
+              <p className="text-xs font-semibold uppercase tracking-[0.14em] text-blue-700">Existing customers</p>
+              <h2 className="mt-2.5 text-2xl font-semibold tracking-[-0.01em] leading-tight text-slate-950 sm:text-3xl text-balance">
                 Sign in to your workspace
               </h2>
               <p className="mt-3 text-sm leading-6 text-slate-600">
@@ -155,15 +198,31 @@ export default function Login({
               data-testid="status-registration-closed"
               className="mt-8 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm leading-6 text-slate-600"
             >
-              New workspace registration is currently closed. Prospective customers are invited to{" "}
-              <a
-                href={`${basePath}/pricing`}
-                className="font-semibold text-blue-700 underline underline-offset-2 hover:text-blue-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 rounded-sm"
-                data-testid="link-registration-waitlist"
-              >
-                join our Founding Customer waitlist
-              </a>
-              .
+              {foundingWaitlistOpen ? (
+                <>
+                  New workspace registration is currently closed. Prospective customers are invited to{" "}
+                  <a
+                    href={`${basePath}/pricing`}
+                    className="font-semibold text-blue-700 underline underline-offset-2 hover:text-blue-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 rounded-sm"
+                    data-testid="link-registration-waitlist"
+                  >
+                    join our Founding Customer waitlist
+                  </a>
+                  .
+                </>
+              ) : (
+                <>
+                  New workspace registration is currently closed. Founding Customer enrollment is coming soon &mdash;{" "}
+                  <a
+                    href={`${basePath}/pricing`}
+                    className="font-semibold text-blue-700 underline underline-offset-2 hover:text-blue-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 rounded-sm"
+                    data-testid="link-registration-waitlist"
+                  >
+                    explore plans and pricing
+                  </a>{" "}
+                  to learn more.
+                </>
+              )}
             </div>
           </div>
         </section>

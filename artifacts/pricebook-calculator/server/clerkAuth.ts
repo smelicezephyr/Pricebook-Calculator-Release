@@ -87,7 +87,16 @@ export async function recordClerkLoginSession(req: any, user: Express.User, sess
   }
 }
 
+export const PUBLIC_UNAUTHENTICATED_API_PATHS = new Set([
+  "/version",
+  "/config/smtp-status",
+  "/public/pricing",
+  "/public/pricing/intent",
+  "/public/inquiries",
+]);
+
 export const bridgeClerkUser: RequestHandler = async (req, res, next) => {
+  if (PUBLIC_UNAUTHENTICATED_API_PATHS.has(req.path)) return next();
   const { userId: clerkUserId, sessionId } = getAuth(req);
   if (!clerkUserId) return next();
 

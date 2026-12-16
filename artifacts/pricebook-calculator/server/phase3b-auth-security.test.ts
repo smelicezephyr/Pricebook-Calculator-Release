@@ -255,3 +255,37 @@ test("P3B-3. Closed registration, inactive account denial, role separation, hist
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test("Phase 6G.4B.2: bridgeClerkUser keeps public unauthenticated endpoints accessible while keeping /auth/me and protected routes fail-closed", async () => {
+  const { bridgeClerkUser, PUBLIC_UNAUTHENTICATED_API_PATHS } = await import("./clerkAuth");
+
+  assert.equal(PUBLIC_UNAUTHENTICATED_API_PATHS.has("/version"), true);
+  assert.equal(PUBLIC_UNAUTHENTICATED_API_PATHS.has("/public/pricing"), true);
+  assert.equal(PUBLIC_UNAUTHENTICATED_API_PATHS.has("/public/pricing/intent"), true);
+  assert.equal(PUBLIC_UNAUTHENTICATED_API_PATHS.has("/public/inquiries"), true);
+  assert.equal(PUBLIC_UNAUTHENTICATED_API_PATHS.has("/config/smtp-status"), true);
+  assert.equal(PUBLIC_UNAUTHENTICATED_API_PATHS.has("/auth/me"), false, "/auth/me must remain bridged to surface 409 account_link_required");
+  assert.equal(PUBLIC_UNAUTHENTICATED_API_PATHS.has("/platform-admin/overview"), false, "Protected routes must never bypass bridgeClerkUser");
+
+  for (const pubPath of ["/version", "/public/pricing"]) {
+    let nextCalled = false;
+    let statusCalled = false;
+    const req: any = {
+      path: pubPath,
+      // Intentionally omit valid Clerk auth object — if bridgeClerkUser called getAuth(req) it would throw
+    };
+    const res: any = {
+      status: () => {
+        statusCalled = true;
+        return { json: () => {} };
+      },
+    };
+    await bridgeClerkUser(req, res, (err?: unknown) => {
+      assert.equal(err, undefined, `Public path ${pubPath} must not error in bridgeClerkUser`);
+      nextCalled = true;
+    });
+    assert.equal(nextCalled, true, `Public path ${pubPath} must call next()`);
+    assert.equal(statusCalled, false, `Public path ${pubPath} must not return 409/403`);
+    assert.equal(req.user, undefined, `Public path ${pubPath} must not attach an unverified req.user`);
+  }
+});
