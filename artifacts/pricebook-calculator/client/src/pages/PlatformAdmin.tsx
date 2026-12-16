@@ -20,7 +20,6 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useToast } from "@/hooks/use-toast";
-import { ProductionMaintenancePanel } from "@/components/ProductionMaintenancePanel";
 import { clearAuthSessionMarker, useAuth } from "@/contexts/AuthContext";
 import { paGet, paSend, qs, errorText, fmtDate, PlatformApiError, type ListEnvelope } from "@/lib/platformAdmin";
 import clsx from "clsx";
@@ -1304,7 +1303,6 @@ function SettingsSection({ confirm }: { confirm: (s: ConfirmSpec) => void }) {
           })}>Save changes</Button>
         </Panel>
       )}
-      <ProductionMaintenancePanel />
     </div>
   );
 }
