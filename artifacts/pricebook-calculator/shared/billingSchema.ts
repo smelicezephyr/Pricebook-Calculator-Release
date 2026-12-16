@@ -51,11 +51,15 @@ export const billingWorkspaceSubscriptions = pgTable("billing_workspace_subscrip
   updatedAt: timestamp("updated_at",{withTimezone:true}).notNull().defaultNow(),
 });
 export const billingAuditLogs = pgTable("billing_audit_logs", {
-  id: serial("id").primaryKey(), actorUserId: integer("actor_user_id").references(()=>users.id),
+  id: serial("id").primaryKey(), actorUserId: integer("actor_user_id").references(()=>users.id,{onDelete:"set null"}),
   workspaceId: integer("workspace_id").references(()=>workspaces.id,{onDelete:"set null"}),
   action: text("action").notNull(), reason: text("reason").notNull(),
   before: jsonb("before"), after: jsonb("after"),
   createdAt: timestamp("created_at",{withTimezone:true}).notNull().defaultNow(),
+  archivedActorUserId: integer("archived_actor_user_id"),
+  archivedActorHash: text("archived_actor_hash"),
+  archivedWorkspaceId: integer("archived_workspace_id"),
+  archivedWorkspaceName: text("archived_workspace_name"),
 });
 export const billingLaunchState = pgTable("billing_launch_state", {
   id: integer("id").primaryKey(),

@@ -122,14 +122,20 @@ export const workspaceInvitations = pgTable("workspace_invitations", {
 
 export const platformAuditLogs = pgTable("platform_audit_logs", {
   id: serial("id").primaryKey(),
-  actorUserId: integer("actor_user_id").references(() => users.id),
+  actorUserId: integer("actor_user_id").references(() => users.id, { onDelete: "set null" }),
   action: text("action").notNull(),
-  workspaceId: integer("workspace_id").references(() => workspaces.id),
-  targetUserId: integer("target_user_id").references(() => users.id),
+  workspaceId: integer("workspace_id").references(() => workspaces.id, { onDelete: "set null" }),
+  targetUserId: integer("target_user_id").references(() => users.id, { onDelete: "set null" }),
   reason: text("reason"),
   outcome: text("outcome").notNull().default("success"),
   details: json("details"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  archivedActorUserId: integer("archived_actor_user_id"),
+  archivedActorHash: text("archived_actor_hash"),
+  archivedTargetUserId: integer("archived_target_user_id"),
+  archivedTargetHash: text("archived_target_hash"),
+  archivedWorkspaceId: integer("archived_workspace_id"),
+  archivedWorkspaceName: text("archived_workspace_name"),
 });
 
 export const platformBootstrapGrants = pgTable("platform_bootstrap_grants", {
