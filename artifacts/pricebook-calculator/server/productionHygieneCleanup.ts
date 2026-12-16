@@ -2,7 +2,7 @@ import type { Express } from "express";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { pool } from "./db";
-import { platformCsrf, requireSuperAdmin } from "./platformSecurity";
+import { platformCsrf, requireRecentSignIn, requireSuperAdmin } from "./platformSecurity";
 import {
   MIGRATION_0012_EXPECTED_SHA256,
   MIGRATION_0012_ID,
@@ -849,6 +849,7 @@ export function registerProductionHygieneMaintenanceRoute(app: Express): void {
     "/api/platform-admin/maintenance/production-hygiene-cleanup",
     requireSuperAdmin,
     platformCsrf,
+    requireRecentSignIn,
     async (req, res) => {
       const windowCheck = isOneShotCleanupWindowActive(process.env);
       if (!windowCheck.active) {

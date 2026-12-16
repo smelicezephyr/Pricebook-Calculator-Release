@@ -2,8 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import http from "node:http";
+import express from "express";
 import { pool } from "./db";
 import { initializeBillingFoundation } from "./billingState";
+import { csrfToken } from "./platformSecurity";
+import { paSend, PlatformApiError } from "../client/src/lib/platformAdmin";
 import {
   MIGRATION_0012_EXPECTED_SHA256,
   MIGRATION_0012_SQL,
@@ -12,6 +16,8 @@ import {
 import {
   AMENDED_CLEANUP_USER_IDS,
   AMENDED_CLEANUP_WORKSPACE_IDS,
+  CLEANUP_CONFIRM_PHRASE,
+  MIGRATION_0012_CONFIRM_PHRASE,
   PROTECTED_OWNER_USER_ID,
   PROTECTED_OWNER_WORKSPACE_ID,
   applyMigration0012,
@@ -19,6 +25,7 @@ import {
   isOneShotCleanupWindowActive,
   preflightMigration0012,
   previewProductionHygieneCleanup,
+  registerProductionHygieneMaintenanceRoute,
   verifyPostCleanupState,
 } from "./productionHygieneCleanup";
 
@@ -286,4 +293,253 @@ test("Phase 6G.7E.2: Bundled migration 0012 checksum, atomic apply, partial/repe
   await assert.rejects(() => pool.query(`UPDATE platform_audit_logs SET archived_actor_user_id = 999 WHERE id = 365`), /audit_immutability_violation/);
   await assert.rejects(() => pool.query(`DELETE FROM billing_audit_logs`), /audit_immutability_violation/);
   assert.equal(PROTECTED_OWNER_WORKSPACE_ID, 13);
+});
+
+test("Phase 6G.7E.4: Real HTTP middleware auth/CSRF/freshness enforcement and client paSend request-path verification", async () => {
+  const SESSION_CSRF = csrfToken();
+  type MockAuthState = {
+    authenticated: boolean;
+    user?: {
+      id: number;
+      email: string;
+      appStatus: string;
+      platformRole: string;
+      isPlatformOwner: boolean;
+    };
+    sessionClaims?: Record<string, unknown> | null;
+  };
+  let mockState: MockAuthState = { authenticated: false };
+  let postHitCount = 0;
+
+  const app = express();
+  app.use(express.json());
+  app.use((req: any, _res, next) => {
+    req.session = { platformCsrf: SESSION_CSRF };
+    req.isAuthenticated = () => mockState.authenticated;
+    req.user = mockState.authenticated ? mockState.user : undefined;
+    // @clerk/express getAuth(req) checks Symbol.for("@clerk/express.auth") on req.auth
+    req.auth = Object.assign(
+      () => ({
+        tokenType: "session_token",
+        userId: mockState.authenticated ? "user_3LQJvqWj6QVN70w" : null,
+        sessionId: mockState.authenticated ? "sess_test" : null,
+        sessionClaims: mockState.sessionClaims ?? null,
+      }),
+      { [Symbol.for("@clerk/express.auth")]: true },
+    );
+    if (req.method === "POST" && req.path === "/api/platform-admin/maintenance/production-hygiene-cleanup") {
+      postHitCount++;
+    }
+    next();
+  });
+  app.get("/api/platform-admin/csrf", (req: any, res) => {
+    res.json({ token: req.session.platformCsrf });
+  });
+  registerProductionHygieneMaintenanceRoute(app);
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === "object");
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const validOrigin = baseUrl;
+
+  const origEnable = process.env.ENABLE_ONE_SHOT_PROD_HYGIENE_CLEANUP;
+  const origExpires = process.env.PROD_HYGIENE_CLEANUP_EXPIRES_AT;
+  const origDeploy = process.env.REPLIT_DEPLOYMENT;
+
+  const callPost = async (body: unknown, headers: Record<string, string> = {}) => {
+    const res = await fetch(`${baseUrl}/api/platform-admin/maintenance/production-hygiene-cleanup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, json: await res.json().catch(() => ({})) };
+  };
+
+  try {
+    process.env.REPLIT_DEPLOYMENT = "1";
+    process.env.ENABLE_ONE_SHOT_PROD_HYGIENE_CLEANUP = "true";
+    process.env.PROD_HYGIENE_CLEANUP_EXPIRES_AT = new Date(Date.now() + 20 * 60_000).toISOString();
+
+    const canonicalOwner = {
+      id: PROTECTED_OWNER_USER_ID,
+      email: "melice@gmail.com",
+      appStatus: "active",
+      platformRole: "super_admin",
+      isPlatformOwner: true,
+    };
+    const freshClaims = () => ({ auth_time: Math.floor(Date.now() / 1000) - 30, fva: [1, -1] });
+
+    // 1. Unauthenticated rejected (401)
+    mockState = { authenticated: false };
+    assert.equal((await callPost({ mode: "preview" }, { Origin: validOrigin, "X-Platform-CSRF": SESSION_CSRF })).status, 401);
+
+    // 2. Non-Super Admin rejected (403)
+    mockState = {
+      authenticated: true,
+      user: { ...canonicalOwner, platformRole: "none", isPlatformOwner: false },
+      sessionClaims: freshClaims(),
+    };
+    assert.equal((await callPost({ mode: "preview" }, { Origin: validOrigin, "X-Platform-CSRF": SESSION_CSRF })).status, 403);
+
+    // 3. Missing CSRF token rejected (403 csrf_invalid)
+    mockState = { authenticated: true, user: canonicalOwner, sessionClaims: freshClaims() };
+    let r = await callPost({ mode: "preview" }, { Origin: validOrigin });
+    assert.equal(r.status, 403);
+    assert.equal(r.json.code, "csrf_invalid");
+
+    // 4. Hardcoded/wrong CSRF token rejected (403 csrf_invalid)
+    r = await callPost({ mode: "preview" }, { Origin: validOrigin, "X-Platform-CSRF": "1" });
+    assert.equal(r.status, 403);
+    assert.equal(r.json.code, "csrf_invalid");
+
+    // 5. Invalid request Origin rejected (403 csrf_invalid)
+    r = await callPost({ mode: "preview" }, { Origin: "https://evil.example.com", "X-Platform-CSRF": SESSION_CSRF });
+    assert.equal(r.status, 403);
+    assert.equal(r.json.code, "csrf_invalid");
+
+    // 6. Stale authenticated owner rejected with reauthentication_required
+    mockState = {
+      authenticated: true,
+      user: canonicalOwner,
+      sessionClaims: { auth_time: Math.floor(Date.now() / 1000) - 900, fva: [15, -1] },
+    };
+    r = await callPost({ mode: "preview" }, { Origin: validOrigin, "X-Platform-CSRF": SESSION_CSRF });
+    assert.equal(r.status, 403);
+    assert.equal(r.json.code, "reauthentication_required");
+
+    // 7. Missing recent auth claims rejected (fail closed)
+    mockState = { authenticated: true, user: canonicalOwner, sessionClaims: null };
+    r = await callPost({ mode: "preview" }, { Origin: validOrigin, "X-Platform-CSRF": SESSION_CSRF });
+    assert.equal(r.status, 403);
+    assert.equal(r.json.code, "reauthentication_required");
+
+    // 8. Malformed recent auth claims rejected (fail closed)
+    mockState = { authenticated: true, user: canonicalOwner, sessionClaims: { auth_time: "not-a-number", fva: ["bad"] } };
+    r = await callPost({ mode: "preview" }, { Origin: validOrigin, "X-Platform-CSRF": SESSION_CSRF });
+    assert.equal(r.status, 403);
+    assert.equal(r.json.code, "reauthentication_required");
+
+    // 9. Future-dated auth_time rejected (fail closed)
+    mockState = {
+      authenticated: true,
+      user: canonicalOwner,
+      sessionClaims: { auth_time: Math.floor(Date.now() / 1000) + 120, fva: [-1, -1] },
+    };
+    r = await callPost({ mode: "preview" }, { Origin: validOrigin, "X-Platform-CSRF": SESSION_CSRF });
+    assert.equal(r.status, 403);
+    assert.equal(r.json.code, "reauthentication_required");
+
+    // 10. Noncanonical Super Admin rejected with canonical_owner_required
+    mockState = {
+      authenticated: true,
+      user: { id: 99, email: "other-admin@example.com", appStatus: "active", platformRole: "super_admin", isPlatformOwner: false },
+      sessionClaims: freshClaims(),
+    };
+    r = await callPost({ mode: "preview" }, { Origin: validOrigin, "X-Platform-CSRF": SESSION_CSRF });
+    assert.equal(r.status, 403);
+    assert.equal(r.json.code, "canonical_owner_required");
+
+    // 11. Fresh authenticated canonical owner + valid CSRF + valid Origin accepted (200)
+    mockState = { authenticated: true, user: canonicalOwner, sessionClaims: freshClaims() };
+    r = await callPost({ mode: "preview" }, { Origin: validOrigin, "X-Platform-CSRF": SESSION_CSRF });
+    assert.equal(r.status, 200);
+    assert.ok(r.json.preview?.fingerprint);
+
+    // 12. Migration & cleanup confirmation phrases and fingerprint independently required (400)
+    r = await callPost(
+      {
+        mode: "apply_migration_0012",
+        expectedDatabaseName: "neondb",
+        expectedOwnerClerkIdPrefix: "user_3LQJvq",
+        confirmPhrase: "WRONG PHRASE",
+        reason: "Testing phrase rejection",
+      },
+      { Origin: validOrigin, "X-Platform-CSRF": SESSION_CSRF },
+    );
+    assert.equal(r.status, 400);
+    assert.ok(MIGRATION_0012_CONFIRM_PHRASE.length > 0 && CLEANUP_CONFIRM_PHRASE.length > 0);
+
+    r = await callPost(
+      {
+        mode: "execute",
+        expectedDatabaseName: "neondb",
+        expectedOwnerClerkIdPrefix: "user_3LQJvq",
+        expectedFingerprint: "short",
+        confirmPhrase: CLEANUP_CONFIRM_PHRASE,
+        reason: "Testing fingerprint validation",
+      },
+      { Origin: validOrigin, "X-Platform-CSRF": SESSION_CSRF },
+    );
+    assert.equal(r.status, 400);
+
+    // 13. Expired maintenance window rejected independently (404)
+    process.env.PROD_HYGIENE_CLEANUP_EXPIRES_AT = new Date(Date.now() - 60_000).toISOString();
+    r = await callPost({ mode: "preview" }, { Origin: validOrigin, "X-Platform-CSRF": SESSION_CSRF });
+    assert.equal(r.status, 404);
+    assert.equal(r.json.code, "authorization_expired");
+
+    // 14. Disabled maintenance window inaccessible (404 POST & visible:false GET)
+    delete process.env.ENABLE_ONE_SHOT_PROD_HYGIENE_CLEANUP;
+    r = await callPost({ mode: "preview" }, { Origin: validOrigin, "X-Platform-CSRF": SESSION_CSRF });
+    assert.equal(r.status, 404);
+    const statusRes = await fetch(`${baseUrl}/api/platform-admin/maintenance/production-hygiene-cleanup/status`);
+    assert.equal((await statusRes.json()).visible, false);
+
+    // 15. Client paSend request-path verification: fetches session CSRF, sends valid token, and NEVER auto-retries destructive calls
+    process.env.ENABLE_ONE_SHOT_PROD_HYGIENE_CLEANUP = "true";
+    process.env.PROD_HYGIENE_CLEANUP_EXPIRES_AT = new Date(Date.now() + 20 * 60_000).toISOString();
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" && input.startsWith("/") ? `${baseUrl}${input}` : input;
+        const headers = new Headers(init?.headers ?? {});
+        if (!headers.has("Origin")) headers.set("Origin", validOrigin);
+        return origFetch(url, { ...init, headers });
+      }) as typeof fetch;
+
+      const paPreview = await paSend<{ preview: { fingerprint: string } }>(
+        "POST",
+        "/maintenance/production-hygiene-cleanup",
+        { mode: "preview" },
+      );
+      assert.ok(paPreview.preview.fingerprint.length === 32);
+
+      // Verify destructive mode with retryOnCsrf:false does NOT retry on reauthentication_required
+      mockState = {
+        authenticated: true,
+        user: canonicalOwner,
+        sessionClaims: { auth_time: Math.floor(Date.now() / 1000) - 900 },
+      };
+      const beforeHits = postHitCount;
+      await assert.rejects(
+        () =>
+          paSend(
+            "POST",
+            "/maintenance/production-hygiene-cleanup",
+            {
+              mode: "apply_migration_0012",
+              expectedDatabaseName: "neondb",
+              expectedOwnerClerkIdPrefix: "user_3LQJvq",
+              confirmPhrase: MIGRATION_0012_CONFIRM_PHRASE,
+              reason: "Testing single-attempt destructive auth rejection",
+            },
+            { retryOnCsrf: false },
+          ),
+        (err: unknown) => err instanceof PlatformApiError && err.code === "reauthentication_required" && err.status === 403,
+      );
+      assert.equal(postHitCount - beforeHits, 1, "Destructive request must NOT automatically retry after auth failure");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  } finally {
+    if (origEnable === undefined) delete process.env.ENABLE_ONE_SHOT_PROD_HYGIENE_CLEANUP;
+    else process.env.ENABLE_ONE_SHOT_PROD_HYGIENE_CLEANUP = origEnable;
+    if (origExpires === undefined) delete process.env.PROD_HYGIENE_CLEANUP_EXPIRES_AT;
+    else process.env.PROD_HYGIENE_CLEANUP_EXPIRES_AT = origExpires;
+    if (origDeploy === undefined) delete process.env.REPLIT_DEPLOYMENT;
+    else process.env.REPLIT_DEPLOYMENT = origDeploy;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });

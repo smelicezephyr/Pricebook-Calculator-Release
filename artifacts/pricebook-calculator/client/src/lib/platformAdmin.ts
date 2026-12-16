@@ -40,7 +40,13 @@ export async function paGet<T>(path: string): Promise<T> {
   return parse<T>(res);
 }
 
-export async function paSend<T>(method: "POST" | "PATCH", path: string, body: unknown): Promise<T> {
+export async function paSend<T>(
+  method: "POST" | "PATCH",
+  path: string,
+  body: unknown,
+  options?: { retryOnCsrf?: boolean },
+): Promise<T> {
+  const retryOnCsrf = options?.retryOnCsrf ?? true;
   const send = async (token: string) =>
     fetch(`${PREFIX}${path}`, {
       method,
@@ -49,7 +55,7 @@ export async function paSend<T>(method: "POST" | "PATCH", path: string, body: un
       body: JSON.stringify(body ?? {}),
     });
   let res = await send(csrfToken ?? (await fetchCsrf()));
-  if (res.status === 403) {
+  if (retryOnCsrf && res.status === 403) {
     const peek = await res.clone().json().catch(() => null);
     if (typeof peek?.code === "string" && peek.code.toLowerCase().includes("csrf")) {
       res = await send(await fetchCsrf());

@@ -93,11 +93,16 @@ export const platformCsrf: RequestHandler = (req, res, next) => {
 export function csrfToken() { return randomBytes(32).toString("hex"); }
 
 export const requireRecentSignIn: RequestHandler = (req, res, next) => {
-  const claims = getAuth(req).sessionClaims as { fva?: number[]; auth_time?: number } | null;
-  const age = claims?.fva?.[0];
-  const recentlyVerified = typeof age === "number" && age >= 0 && age <= 10;
-  const recentlyAuthenticated = typeof claims?.auth_time === "number" &&
-    Math.abs(Date.now() / 1000 - claims.auth_time) <= 600;
+  const claims = getAuth(req)?.sessionClaims as { fva?: unknown; auth_time?: unknown } | null | undefined;
+  const fvaFirst = Array.isArray(claims?.fva) ? claims.fva[0] : undefined;
+  const recentlyVerified =
+    typeof fvaFirst === "number" && Number.isFinite(fvaFirst) && fvaFirst >= 0 && fvaFirst <= 10;
+  const nowSec = Date.now() / 1000;
+  const authAgeSec =
+    typeof claims?.auth_time === "number" && Number.isFinite(claims.auth_time)
+      ? nowSec - claims.auth_time
+      : Number.NaN;
+  const recentlyAuthenticated = Number.isFinite(authAgeSec) && authAgeSec >= 0 && authAgeSec <= 600;
   if (!recentlyVerified && !recentlyAuthenticated) {
     return res.status(403).json({ code: "reauthentication_required",
       message: "This sensitive action requires a fresh sign-in. Sign out and sign in again, then retry within 10 minutes." });

@@ -4,44 +4,76 @@ import { ShieldAlert, CheckCircle2, Database, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { errorText, paGet, paSend, PlatformApiError } from "@/lib/platformAdmin";
 
-const basePath = import.meta.env.BASE_URL.replace(/\/$/, "");
-const ENDPOINT = `${basePath}/api/platform-admin/maintenance/production-hygiene-cleanup`;
+const MAINTENANCE_PATH = "/maintenance/production-hygiene-cleanup";
 const MIG_PHRASE = "APPLY MIGRATION 0012 TO PRODUCTION NEONDB";
 const CLEANUP_PHRASE = "EXECUTE PHASE 6G7C PRODUCTION SANDBOX CLEANUP";
 
-async function postMaintenance(body: Record<string, unknown>) {
-  const res = await fetch(ENDPOINT, {
-    method: "POST",
-    credentials: "include",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Platform-CSRF": "1",
-    },
-    body: JSON.stringify(body),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.message ?? `Request failed (${res.status})`);
-  return data;
+const DESTRUCTIVE_MODES = new Set(["apply_migration_0012", "execute"]);
+
+export async function sendMaintenanceRequest<T = any>(body: { mode: string; [key: string]: unknown }): Promise<T> {
+  const isDestructive = DESTRUCTIVE_MODES.has(body.mode);
+  // Destructive modes never automatically retry on CSRF/auth failure; non-destructive modes may refresh stale CSRF once.
+  return paSend<T>("POST", MAINTENANCE_PATH, body, { retryOnCsrf: !isDestructive });
+}
+
+function formatMaintenanceError(err: unknown): { message: string; needsReauth: boolean } {
+  if (err instanceof PlatformApiError) {
+    if (err.code === "reauthentication_required") {
+      return {
+        needsReauth: true,
+        message: "Recent sign-in required (within 10 minutes). Sign out, sign back in as melice@gmail.com, then click Refresh to resume safely from the current database state.",
+      };
+    }
+    if (err.code === "csrf_invalid") {
+      return {
+        needsReauth: false,
+        message: "Session security verification failed (CSRF). Reload this page before retrying.",
+      };
+    }
+    if (err.code === "authorization_expired" || err.code === "maintenance_disabled" || err.status === 404) {
+      return {
+        needsReauth: false,
+        message: "Maintenance authorization window is inactive or expired. Re-enable with a fresh expiration window if further action is needed.",
+      };
+    }
+    if (err.status === 401) {
+      return {
+        needsReauth: true,
+        message: "Your authenticated session expired. Sign in again as melice@gmail.com and refresh this page to resume safely.",
+      };
+    }
+    if (err.code === "inventory_fingerprint_mismatch") {
+      return {
+        needsReauth: false,
+        message: "Cleanup preview is stale because inventory changed. Run Step 3 (Preview Cleanup) again before executing.",
+      };
+    }
+  }
+  return { needsReauth: false, message: errorText(err) };
 }
 
 /**
- * Temporary Phase 6G.7E.2 Owner-Only Production Maintenance Console.
+ * Temporary Phase 6G.7E.2 / 6G.7E.4 Owner-Only Production Maintenance Console.
  * Completely hidden during normal operation (`status.visible !== true` renders null).
+ * Uses `paGet`/`paSend` for session-bound CSRF tokens and safe resumption after reauthentication.
  */
 export function ProductionMaintenancePanel() {
   const statusQ = useQuery({
-    queryKey: ["platform-admin", "/maintenance/production-hygiene-cleanup/status"],
+    queryKey: ["platform-admin", `${MAINTENANCE_PATH}/status`],
     queryFn: async () => {
-      const res = await fetch(`${ENDPOINT}/status`, { credentials: "include" });
-      if (!res.ok) return { visible: false };
-      return res.json();
+      try {
+        return await paGet<any>(`${MAINTENANCE_PATH}/status`);
+      } catch {
+        return { visible: false };
+      }
     },
     refetchOnWindowFocus: false,
   });
 
   const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
+  const [errState, setErrState] = useState<{ message: string; needsReauth: boolean } | null>(null);
   const [preflight, setPreflight] = useState<any>(null);
   const [migrationResult, setMigrationResult] = useState<any>(null);
   const [preview, setPreview] = useState<any>(null);
@@ -56,14 +88,19 @@ export function ProductionMaintenancePanel() {
   if (!statusQ.data?.visible) return null;
 
   const activePreflight = preflight ?? statusQ.data.preflight;
+  const migrationAlreadyApplied = activePreflight?.migrationState === "applied";
+  const cleanupAlreadyCompleted =
+    Boolean(cleanupResult?.executed) ||
+    Boolean(verification?.passed) ||
+    (preview && preview.foundTargetUsers?.length === 0 && preview.foundTargetWorkspaces?.length === 0);
 
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
-    setErr(null);
+    setErrState(null);
     try {
       await fn();
-    } catch (e: any) {
-      setErr(e?.message ?? "Operation failed.");
+    } catch (e: unknown) {
+      setErrState(formatMaintenanceError(e));
     } finally {
       setBusy(false);
     }
@@ -80,16 +117,26 @@ export function ProductionMaintenancePanel() {
               Environment: <strong>{statusQ.data.environment}</strong> · Database: <strong>{activePreflight?.databaseName}</strong> · Window expires:{" "}
               <strong>{statusQ.data.expiresAt}</strong>
             </p>
+            <p className="text-[11px] text-slate-500 mt-1">
+              Requires fresh Clerk sign-in within 10 minutes. If reauthentication is needed mid-workflow, sign out and sign back in, then click Refresh to resume from the live database state.
+            </p>
           </div>
         </div>
-        <Button size="sm" variant="outline" disabled={busy} onClick={() => statusQ.refetch()}>
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => { setErrState(null); statusQ.refetch(); }}>
           <RefreshCw className="h-3.5 w-3.5 mr-1.5" /> Refresh
         </Button>
       </div>
 
-      {err && (
-        <div className="rounded-lg border border-red-300 bg-red-50 px-3.5 py-2.5 text-xs text-red-800" role="alert">
-          {err}
+      {errState && (
+        <div
+          className={`rounded-lg border px-3.5 py-2.5 text-xs ${
+            errState.needsReauth
+              ? "border-amber-400 bg-amber-100/80 text-amber-950"
+              : "border-red-300 bg-red-50 text-red-800"
+          }`}
+          role="alert"
+        >
+          {errState.message}
         </div>
       )}
 
@@ -103,7 +150,7 @@ export function ProductionMaintenancePanel() {
             size="sm"
             variant="outline"
             disabled={busy}
-            onClick={() => run(async () => { const r = await postMaintenance({ mode: "preflight_migration_0012" }); setPreflight(r.preflight); })}
+            onClick={() => run(async () => { const r = await sendMaintenanceRequest({ mode: "preflight_migration_0012" }); setPreflight(r.preflight); })}
           >
             Run Preflight
           </Button>
@@ -123,29 +170,37 @@ export function ProductionMaintenancePanel() {
       {/* Step 2 — Apply Migration 0012 */}
       <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
         <h4 className="text-sm font-semibold text-slate-900">Step 2 — Apply Migration 0012 (Audit Attribution &amp; Immutability Triggers)</h4>
-        <div className="space-y-2">
-          <Label className="text-xs">Type exact confirmation: <code>{MIG_PHRASE}</code></Label>
-          <Input value={migConfirm} onChange={(e) => setMigConfirm(e.target.value)} placeholder={MIG_PHRASE} />
-          <Label className="text-xs">Administrative reason</Label>
-          <Input value={migReason} onChange={(e) => setMigReason(e.target.value)} />
-        </div>
-        <Button
-          size="sm"
-          disabled={busy || migConfirm !== MIG_PHRASE || migReason.trim().length < 10}
-          onClick={() => run(async () => {
-            const r = await postMaintenance({
-              mode: "apply_migration_0012",
-              expectedDatabaseName: "neondb",
-              expectedOwnerClerkIdPrefix: "user_3LQJvq",
-              confirmPhrase: migConfirm,
-              reason: migReason.trim(),
-            });
-            setMigrationResult(r);
-            statusQ.refetch();
-          })}
-        >
-          Apply Migration 0012
-        </Button>
+        {migrationAlreadyApplied ? (
+          <p className="text-xs text-emerald-700 font-medium">
+            <CheckCircle2 className="inline h-3.5 w-3.5 mr-1" /> Migration 0012 is already applied and verified in the database — proceed directly to Step 3.
+          </p>
+        ) : (
+          <>
+            <div className="space-y-2">
+              <Label className="text-xs">Type exact confirmation: <code>{MIG_PHRASE}</code></Label>
+              <Input value={migConfirm} onChange={(e) => setMigConfirm(e.target.value)} placeholder={MIG_PHRASE} />
+              <Label className="text-xs">Administrative reason</Label>
+              <Input value={migReason} onChange={(e) => setMigReason(e.target.value)} />
+            </div>
+            <Button
+              size="sm"
+              disabled={busy || migConfirm !== MIG_PHRASE || migReason.trim().length < 10}
+              onClick={() => run(async () => {
+                const r = await sendMaintenanceRequest({
+                  mode: "apply_migration_0012",
+                  expectedDatabaseName: "neondb",
+                  expectedOwnerClerkIdPrefix: "user_3LQJvq",
+                  confirmPhrase: migConfirm,
+                  reason: migReason.trim(),
+                });
+                setMigrationResult(r);
+                statusQ.refetch();
+              })}
+            >
+              Apply Migration 0012
+            </Button>
+          </>
+        )}
         {migrationResult && (
           <p className="text-xs text-emerald-700 font-medium">
             <CheckCircle2 className="inline h-3.5 w-3.5 mr-1" /> {migrationResult.message} (Audit ID: {migrationResult.auditLogId ?? "n/a"})
@@ -161,7 +216,7 @@ export function ProductionMaintenancePanel() {
             size="sm"
             variant="outline"
             disabled={busy}
-            onClick={() => run(async () => { const r = await postMaintenance({ mode: "preview" }); setPreview(r.preview); })}
+            onClick={() => run(async () => { const r = await sendMaintenanceRequest({ mode: "preview" }); setPreview(r.preview); })}
           >
             Preview Cleanup
           </Button>
@@ -179,30 +234,38 @@ export function ProductionMaintenancePanel() {
       {/* Step 4 — Execute Production Cleanup */}
       <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
         <h4 className="text-sm font-semibold text-slate-900">Step 4 — Execute Production Cleanup</h4>
-        <div className="space-y-2">
-          <Label className="text-xs">Type exact confirmation: <code>{CLEANUP_PHRASE}</code></Label>
-          <Input value={cleanupConfirm} onChange={(e) => setCleanupConfirm(e.target.value)} placeholder={CLEANUP_PHRASE} />
-          <Label className="text-xs">Administrative reason</Label>
-          <Input value={cleanupReason} onChange={(e) => setCleanupReason(e.target.value)} />
-        </div>
-        <Button
-          size="sm"
-          variant="destructive"
-          disabled={busy || !preview?.fingerprint || cleanupConfirm !== CLEANUP_PHRASE || cleanupReason.trim().length < 10}
-          onClick={() => run(async () => {
-            const r = await postMaintenance({
-              mode: "execute",
-              expectedDatabaseName: "neondb",
-              expectedOwnerClerkIdPrefix: "user_3LQJvq",
-              expectedFingerprint: preview.fingerprint,
-              confirmPhrase: cleanupConfirm,
-              reason: cleanupReason.trim(),
-            });
-            setCleanupResult(r);
-          })}
-        >
-          Execute Production Cleanup
-        </Button>
+        {cleanupAlreadyCompleted ? (
+          <p className="text-xs text-emerald-700 font-medium">
+            <CheckCircle2 className="inline h-3.5 w-3.5 mr-1" /> Production sandbox cleanup is already complete — proceed to Step 5 verification.
+          </p>
+        ) : (
+          <>
+            <div className="space-y-2">
+              <Label className="text-xs">Type exact confirmation: <code>{CLEANUP_PHRASE}</code></Label>
+              <Input value={cleanupConfirm} onChange={(e) => setCleanupConfirm(e.target.value)} placeholder={CLEANUP_PHRASE} />
+              <Label className="text-xs">Administrative reason</Label>
+              <Input value={cleanupReason} onChange={(e) => setCleanupReason(e.target.value)} />
+            </div>
+            <Button
+              size="sm"
+              variant="destructive"
+              disabled={busy || !preview?.fingerprint || cleanupConfirm !== CLEANUP_PHRASE || cleanupReason.trim().length < 10}
+              onClick={() => run(async () => {
+                const r = await sendMaintenanceRequest({
+                  mode: "execute",
+                  expectedDatabaseName: "neondb",
+                  expectedOwnerClerkIdPrefix: "user_3LQJvq",
+                  expectedFingerprint: preview.fingerprint,
+                  confirmPhrase: cleanupConfirm,
+                  reason: cleanupReason.trim(),
+                });
+                setCleanupResult(r);
+              })}
+            >
+              Execute Production Cleanup
+            </Button>
+          </>
+        )}
         {cleanupResult && (
           <p className="text-xs text-emerald-700 font-medium">
             <CheckCircle2 className="inline h-3.5 w-3.5 mr-1" /> {cleanupResult.message} (Audit ID: {cleanupResult.auditLogId ?? "n/a"})
@@ -218,7 +281,7 @@ export function ProductionMaintenancePanel() {
             size="sm"
             variant="outline"
             disabled={busy}
-            onClick={() => run(async () => { const r = await postMaintenance({ mode: "verify_post_cleanup" }); setVerification(r.verification); })}
+            onClick={() => run(async () => { const r = await sendMaintenanceRequest({ mode: "verify_post_cleanup" }); setVerification(r.verification); })}
           >
             Verify Production State
           </Button>
