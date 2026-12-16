@@ -87,16 +87,24 @@ export async function recordClerkLoginSession(req: any, user: Express.User, sess
   }
 }
 
-export const PUBLIC_UNAUTHENTICATED_API_PATHS = new Set([
-  "/version",
-  "/config/smtp-status",
-  "/public/pricing",
-  "/public/pricing/intent",
-  "/public/inquiries",
+export const PUBLIC_UNAUTHENTICATED_API_ROUTES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["/version", new Set(["GET", "HEAD"])],
+  ["/config/smtp-status", new Set(["GET", "HEAD"])],
+  ["/public/pricing", new Set(["GET", "HEAD"])],
+  ["/public/pricing/intent", new Set(["POST"])],
+  ["/public/inquiries", new Set(["POST"])],
 ]);
 
+export const PUBLIC_UNAUTHENTICATED_API_PATHS = new Set(PUBLIC_UNAUTHENTICATED_API_ROUTES.keys());
+
+export function isPublicUnauthenticatedApiRequest(method: string | undefined, path: string): boolean {
+  const allowedMethods = PUBLIC_UNAUTHENTICATED_API_ROUTES.get(path);
+  if (!allowedMethods) return false;
+  return allowedMethods.has((method || "GET").toUpperCase());
+}
+
 export const bridgeClerkUser: RequestHandler = async (req, res, next) => {
-  if (PUBLIC_UNAUTHENTICATED_API_PATHS.has(req.path)) return next();
+  if (isPublicUnauthenticatedApiRequest(req.method, req.path)) return next();
   const { userId: clerkUserId, sessionId } = getAuth(req);
   if (!clerkUserId) return next();
 
