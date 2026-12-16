@@ -36,6 +36,39 @@ export interface OwnerIdentityDiagnosticDeps {
   fetchClerkUserFn?: (userId: string) => Promise<DiagnosticClerkUserLike>;
 }
 
+export interface OwnerIdentityReceiptPayload {
+  operationId: string;
+  environment: "production";
+  expectedClerkId: string;
+  expectedGoogleSubSha256: string;
+  expectedClerkIdentityMatch: true;
+  verifiedGoogleProvider: true;
+  googleSubjectMatch: true;
+  verifiedEmailMatch: true;
+  verifiedAt: string;
+  receiptExpiresAt: string;
+  authContextHash: string;
+}
+
+export interface OwnerIdentityVerificationResponse {
+  operationId: string;
+  environment: "production";
+  expectedClerkId: string;
+  expectedGoogleSubSha256: string;
+  expectedClerkIdentityMatch: true;
+  verifiedGoogleProvider: true;
+  googleSubjectMatch: true;
+  verifiedEmailMatch: true;
+  verifiedAt: string;
+  authContextHash: string;
+  replayProtectionScope: "process_local_best_effort";
+  receipt: {
+    algorithm: "HMAC-SHA256";
+    expiresAt: string;
+    signature: string;
+  };
+}
+
 interface ParsedDiagnosticConfig {
   expiresAtMs: number;
   authHashHex: string;
@@ -43,7 +76,8 @@ interface ParsedDiagnosticConfig {
   expectedEmail: string;
   expectedGoogleSubSha256Hex: string;
   publishableKey: string;
-  receiptSigningKey: string;
+  expectedIssuer?: string;
+  allowedOrigin?: string;
 }
 
 function sha256Hex(value: string): string {
@@ -57,8 +91,170 @@ function safeEqualUtf8(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
+/**
+ * Decodes the Clerk Frontend API host embedded in a live publishable key
+ * (`pk_live_<base64(host$)>`) so JWT `iss` is verified against the exact
+ * configured production Clerk application instance, not merely any HTTPS URL.
+ */
+export function decodeLiveClerkPublishableKeyHost(publishableKey: string): string | null {
+  if (!publishableKey.startsWith("pk_live_")) return null;
+  const encoded = publishableKey.slice("pk_live_".length);
+  if (!encoded) return null;
+  try {
+    const decoded = Buffer.from(encoded, "base64").toString("utf8").replace(/\$+$/, "").trim().toLowerCase();
+    if (!decoded || decoded.includes("/") || decoded.includes(" ") || !decoded.includes(".")) {
+      return null;
+    }
+    if (decoded.endsWith(".clerk.accounts.dev")) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+function isProductionClerkInstanceValid(
+  publishableKey: string,
+  issuer: string | null | undefined,
+  explicitExpectedIssuer?: string,
+): boolean {
+  const pkHost = decodeLiveClerkPublishableKeyHost(publishableKey);
+  if (!pkHost) return false;
+  if (!issuer || typeof issuer !== "string") return false;
+  try {
+    const parsed = new URL(issuer);
+    if (parsed.protocol !== "https:") return false;
+    const issHost = parsed.hostname.toLowerCase();
+    if (issHost.endsWith(".clerk.accounts.dev")) return false;
+    if (issHost !== pkHost) return false;
+    if (explicitExpectedIssuer) {
+      const exp = new URL(explicitExpectedIssuer);
+      if (exp.protocol !== "https:" || exp.origin.toLowerCase() !== parsed.origin.toLowerCase()) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isTrustedSameOriginPost(req: Request, explicitAllowedOrigin?: string): boolean {
+  const originHeader = (req.get("origin") || "").trim();
+  if (!originHeader) return false;
+
+  const secFetchSite = (req.get("sec-fetch-site") || "").trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== "same-origin") return false;
+
+  const hostHeader = (req.get("x-forwarded-host")?.split(",")[0] || req.get("host") || "").trim().toLowerCase();
+  if (!hostHeader) return false;
+
+  try {
+    const parsedOrigin = new URL(originHeader);
+    if (parsedOrigin.host.toLowerCase() !== hostHeader) return false;
+    if (explicitAllowedOrigin) {
+      const parsedAllowed = new URL(explicitAllowedOrigin);
+      if (parsedOrigin.origin.toLowerCase() !== parsedAllowed.origin.toLowerCase()) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function computeAuthContextHash(authHashHex: string): string {
+  return sha256Hex(`owner-diag-ctx:${authHashHex.toLowerCase()}`);
+}
+
+function signReceiptPayload(payload: OwnerIdentityReceiptPayload, authHashHex: string): string {
+  return createHmac("sha256", authHashHex.toLowerCase())
+    .update(JSON.stringify(payload))
+    .digest("hex");
+}
+
+/**
+ * Independent offline verifier for a production owner identity diagnostic receipt.
+ * Uses only the single-purpose recovery authorization hash (`OWNER_IDENTITY_DIAGNOSTIC_AUTH_HASH`)
+ * — never requires exposing `SESSION_SECRET` or any production application secret.
+ */
+export function verifyOwnerIdentityReceipt(
+  response: Partial<OwnerIdentityVerificationResponse> | null | undefined,
+  expected: {
+    authHashHex: string;
+    expectedClerkId: string;
+    expectedGoogleSubSha256: string;
+    nowMs?: number;
+  },
+): { valid: boolean; reason?: string } {
+  if (!response || typeof response !== "object" || !response.receipt) {
+    return { valid: false, reason: "missing_receipt" };
+  }
+  if (response.environment !== "production") {
+    return { valid: false, reason: "invalid_environment" };
+  }
+  if (
+    response.expectedClerkIdentityMatch !== true ||
+    response.verifiedGoogleProvider !== true ||
+    response.googleSubjectMatch !== true ||
+    response.verifiedEmailMatch !== true
+  ) {
+    return { valid: false, reason: "incomplete_verification_flags" };
+  }
+  if (
+    typeof response.operationId !== "string" ||
+    !response.operationId.startsWith("oid-") ||
+    typeof response.verifiedAt !== "string" ||
+    typeof response.receipt.expiresAt !== "string" ||
+    typeof response.receipt.signature !== "string" ||
+    response.receipt.algorithm !== "HMAC-SHA256"
+  ) {
+    return { valid: false, reason: "malformed_receipt" };
+  }
+  if (!safeEqualUtf8(String(response.expectedClerkId || ""), expected.expectedClerkId)) {
+    return { valid: false, reason: "clerk_identity_mismatch" };
+  }
+  if (
+    !safeEqualUtf8(
+      String(response.expectedGoogleSubSha256 || "").toLowerCase(),
+      expected.expectedGoogleSubSha256.toLowerCase(),
+    )
+  ) {
+    return { valid: false, reason: "google_subject_fingerprint_mismatch" };
+  }
+  const expectedAuthCtx = computeAuthContextHash(expected.authHashHex);
+  if (!safeEqualUtf8(String(response.authContextHash || "").toLowerCase(), expectedAuthCtx)) {
+    return { valid: false, reason: "auth_context_mismatch" };
+  }
+
+  const expiresAtMs = Date.parse(response.receipt.expiresAt);
+  const nowMs = expected.nowMs ?? Date.now();
+  if (!Number.isFinite(expiresAtMs) || nowMs > expiresAtMs) {
+    return { valid: false, reason: "receipt_expired" };
+  }
+
+  const canonicalPayload: OwnerIdentityReceiptPayload = {
+    operationId: response.operationId,
+    environment: "production",
+    expectedClerkId: expected.expectedClerkId,
+    expectedGoogleSubSha256: expected.expectedGoogleSubSha256.toLowerCase(),
+    expectedClerkIdentityMatch: true,
+    verifiedGoogleProvider: true,
+    googleSubjectMatch: true,
+    verifiedEmailMatch: true,
+    verifiedAt: response.verifiedAt,
+    receiptExpiresAt: response.receipt.expiresAt,
+    authContextHash: expectedAuthCtx,
+  };
+
+  const expectedSig = signReceiptPayload(canonicalPayload, expected.authHashHex);
+  if (!safeEqualUtf8(response.receipt.signature.toLowerCase(), expectedSig)) {
+    return { valid: false, reason: "invalid_signature" };
+  }
+  return { valid: true };
+}
+
 function parseDiagnosticConfig(env: NodeJS.ProcessEnv): ParsedDiagnosticConfig | null {
-  // Strictly disabled by default and production-only
   if (env.NODE_ENV !== "production") return null;
   if (env.OWNER_IDENTITY_DIAGNOSTIC_ENABLED !== "true") return null;
 
@@ -72,6 +268,8 @@ function parseDiagnosticConfig(env: NodeJS.ProcessEnv): ParsedDiagnosticConfig |
     .trim()
     .toLowerCase();
   const publishableKey = (env.CLERK_PUBLISHABLE_KEY || "").trim();
+  const expectedIssuer = (env.OWNER_IDENTITY_DIAGNOSTIC_EXPECTED_ISSUER || "").trim() || undefined;
+  const allowedOrigin = (env.OWNER_IDENTITY_DIAGNOSTIC_ALLOWED_ORIGIN || "").trim() || undefined;
 
   const expiresAtMs = Date.parse(expiresAtRaw);
   if (!expiresAtRaw || !Number.isFinite(expiresAtMs)) return null;
@@ -80,9 +278,6 @@ function parseDiagnosticConfig(env: NodeJS.ProcessEnv): ParsedDiagnosticConfig |
   if (!expectedEmail || !expectedEmail.includes("@")) return null;
   if (!SHA256_HEX_RE.test(expectedGoogleSubSha256Hex)) return null;
 
-  const receiptSigningKey = (env.SESSION_SECRET || authHashHex).trim();
-  if (!receiptSigningKey) return null;
-
   return {
     expiresAtMs,
     authHashHex,
@@ -90,25 +285,9 @@ function parseDiagnosticConfig(env: NodeJS.ProcessEnv): ParsedDiagnosticConfig |
     expectedEmail,
     expectedGoogleSubSha256Hex,
     publishableKey,
-    receiptSigningKey,
+    expectedIssuer,
+    allowedOrigin,
   };
-}
-
-function isProductionClerkIssuerValid(
-  publishableKey: string,
-  issuer: string | null | undefined,
-): boolean {
-  if (!publishableKey.startsWith("pk_live_")) return false;
-  if (!issuer || typeof issuer !== "string") return false;
-  try {
-    const parsed = new URL(issuer);
-    if (parsed.protocol !== "https:") return false;
-    // Reject Clerk development/test issuers
-    if (parsed.hostname.endsWith(".clerk.accounts.dev")) return false;
-    return parsed.hostname.length > 0;
-  } catch {
-    return false;
-  }
 }
 
 function renderDiagnosticFormHtml(): string {
@@ -121,7 +300,7 @@ function renderDiagnosticFormHtml(): string {
   <title>Production Owner Identity Verification</title>
   <style>
     body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#f8fafc;margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
-    .card{width:100%;max-width:520px;background:#1e293b;border:1px solid #334155;border-radius:16px;padding:28px;box-shadow:0 20px 40px rgba(0,0,0,.35)}
+    .card{width:100%;max-width:540px;background:#1e293b;border:1px solid #334155;border-radius:16px;padding:28px;box-shadow:0 20px 40px rgba(0,0,0,.35)}
     h1{font-size:20px;margin:0 0 8px;font-weight:600}
     p{font-size:14px;line-height:1.5;color:#cbd5e1;margin:0 0 18px}
     label{display:block;font-size:12px;font-weight:600;color:#93c5fd;margin-bottom:6px;text-transform:uppercase;letter-spacing:.06em}
@@ -179,11 +358,15 @@ function renderDiagnosticFormHtml(): string {
 
 /**
  * Registers the temporary, disabled-by-default, production-only Platform Owner
- * identity verification diagnostic. Must be mounted AFTER clerkMiddleware and
- * BEFORE bridgeClerkUser so Clerk authentication is always enforced while
- * avoiding account_link_required on this single read-only verification route.
- * Never creates an application session, never modifies database records, and
- * never exposes raw Google subjects, tokens, or secrets.
+ * identity verification diagnostic.
+ *
+ * Replay-protection note (honest scope): because this diagnostic performs zero
+ * persistent database writes, its in-memory nonce / single-use auth-hash lock
+ * is process-local (best-effort within a single Node.js process). It prevents
+ * concurrent races and accidental replays within an instance, while global
+ * safety rests on: (1) strictly read-only behavior, (2) short bounded expiry
+ * + immediate env removal, and (3) atomic DB-level single-use preconditions
+ * during the separately authorized reconciliation phase.
  */
 export function registerOwnerIdentityDiagnostic(
   app: Express,
@@ -197,17 +380,25 @@ export function registerOwnerIdentityDiagnostic(
     ((userId: string) => clerkClient.users.getUser(userId) as Promise<DiagnosticClerkUserLike>);
 
   const usedNonces = new Set<string>();
+  const inFlightAuthHashes = new Set<string>();
   const consumedAuthHashes = new Set<string>();
 
-  function setStrictNoStore(res: Response) {
+  function setSecurityHeaders(res: Response, includeHtmlCsp = false) {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
     res.setHeader("Pragma", "no-cache");
     res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    if (includeHtmlCsp) {
+      res.setHeader(
+        "Content-Security-Policy",
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'",
+      );
+    }
   }
 
-  // Minimal same-origin HTML helper form (only active when diagnostic is enabled & unexpired in production)
   app.get(OWNER_IDENTITY_DIAGNOSTIC_PATH, (req, res) => {
-    setStrictNoStore(res);
+    setSecurityHeaders(res, true);
     const cfg = parseDiagnosticConfig(getEnv());
     if (!cfg) {
       return res.status(404).json({ code: "diagnostic_disabled", message: "Not available." });
@@ -226,17 +417,24 @@ export function registerOwnerIdentityDiagnostic(
   });
 
   app.post(OWNER_IDENTITY_DIAGNOSTIC_PATH, async (req, res) => {
-    setStrictNoStore(res);
+    setSecurityHeaders(res, false);
     const cfg = parseDiagnosticConfig(getEnv());
     if (!cfg) {
       return res.status(404).json({ code: "diagnostic_disabled", message: "Not available." });
     }
 
-    // Never permit recovery credentials or parameters in URL query strings
     if (Object.keys(req.query || {}).length > 0) {
       return res.status(400).json({
         code: "query_parameters_forbidden",
         message: "Recovery parameters must never be supplied in URLs or query strings.",
+      });
+    }
+
+    // Strict same-origin / trusted-origin CSRF check
+    if (!isTrustedSameOriginPost(req, cfg.allowedOrigin)) {
+      return res.status(403).json({
+        code: "untrusted_origin",
+        message: "Same-origin production request required.",
       });
     }
 
@@ -264,7 +462,7 @@ export function registerOwnerIdentityDiagnostic(
       });
     }
 
-    // 2. Enforce single-use replay protection (nonce + consumed authorization hash)
+    // 2. Process-local nonce + concurrent in-flight + single-use replay protection
     const nonce = typeof req.body?.nonce === "string" ? req.body.nonce.trim() : "";
     if (!nonce || nonce.length < 8 || nonce.length > 128) {
       return res.status(400).json({
@@ -272,14 +470,18 @@ export function registerOwnerIdentityDiagnostic(
         message: "A unique request nonce is required.",
       });
     }
-    if (consumedAuthHashes.has(cfg.authHashHex) || usedNonces.has(nonce)) {
+    if (
+      consumedAuthHashes.has(cfg.authHashHex) ||
+      inFlightAuthHashes.has(cfg.authHashHex) ||
+      usedNonces.has(nonce)
+    ) {
       return res.status(409).json({
         code: "diagnostic_replayed",
-        message: "This recovery verification has already been used.",
+        message: "This recovery verification has already been used or is currently in progress.",
       });
     }
 
-    // 3. Require a legitimately authenticated production Clerk session
+    // 3. Require legitimately authenticated production Clerk session
     const auth = getAuthFn(req);
     if (!auth?.userId) {
       return res.status(401).json({
@@ -288,8 +490,8 @@ export function registerOwnerIdentityDiagnostic(
       });
     }
 
-    // 4. Verify production Clerk instance (pk_live_) and trusted HTTPS non-dev issuer
-    if (!isProductionClerkIssuerValid(cfg.publishableKey, auth.sessionClaims?.iss)) {
+    // 4. Verify exact production Clerk application instance (pk_live_ decoded host === JWT iss host)
+    if (!isProductionClerkInstanceValid(cfg.publishableKey, auth.sessionClaims?.iss, cfg.expectedIssuer)) {
       return res.status(403).json({
         code: "invalid_clerk_environment",
         message: "Production Clerk environment and issuer verification failed.",
@@ -297,8 +499,7 @@ export function registerOwnerIdentityDiagnostic(
     }
 
     // 5. Verify exact expected production Clerk User ID
-    const expectedClerkIdentityMatch = safeEqualUtf8(auth.userId, cfg.expectedClerkId);
-    if (!expectedClerkIdentityMatch) {
+    if (!safeEqualUtf8(auth.userId, cfg.expectedClerkId)) {
       return res.status(403).json({
         code: "clerk_identity_mismatch",
         expectedClerkIdentityMatch: false,
@@ -306,113 +507,123 @@ export function registerOwnerIdentityDiagnostic(
       });
     }
 
-    // 6. Independently retrieve authoritative Clerk user profile server-side
-    let clerkUser: DiagnosticClerkUserLike;
+    // Acquire synchronous process-local in-flight lock before async Clerk API call to serialize concurrent requests
+    inFlightAuthHashes.add(cfg.authHashHex);
     try {
-      clerkUser = await fetchClerkUserFn(auth.userId);
-    } catch {
-      return res.status(502).json({
-        code: "clerk_profile_unavailable",
-        message: "Unable to retrieve authoritative Clerk user profile.",
-      });
-    }
+      let clerkUser: DiagnosticClerkUserLike;
+      try {
+        clerkUser = await fetchClerkUserFn(auth.userId);
+      } catch {
+        return res.status(502).json({
+          code: "clerk_profile_unavailable",
+          message: "Unable to retrieve authoritative Clerk user profile.",
+        });
+      }
 
-    const primaryEmail = clerkUser.primaryEmailAddress;
-    const verifiedEmailMatch = Boolean(
-      primaryEmail &&
-        primaryEmail.verification?.status === "verified" &&
-        typeof primaryEmail.emailAddress === "string" &&
-        safeEqualUtf8(primaryEmail.emailAddress.trim().toLowerCase(), cfg.expectedEmail),
-    );
-    if (!verifiedEmailMatch) {
-      return res.status(403).json({
-        code: "verified_email_mismatch",
-        expectedClerkIdentityMatch: true,
-        verifiedEmailMatch: false,
-        message: "Verified primary email does not match expected owner identity.",
-      });
-    }
+      const primaryEmail = clerkUser.primaryEmailAddress;
+      const verifiedEmailMatch = Boolean(
+        primaryEmail &&
+          primaryEmail.verification?.status === "verified" &&
+          typeof primaryEmail.emailAddress === "string" &&
+          safeEqualUtf8(primaryEmail.emailAddress.trim().toLowerCase(), cfg.expectedEmail),
+      );
+      if (!verifiedEmailMatch) {
+        return res.status(403).json({
+          code: "verified_email_mismatch",
+          expectedClerkIdentityMatch: true,
+          verifiedEmailMatch: false,
+          message: "Verified primary email does not match expected owner identity.",
+        });
+      }
 
-    let verifiedGoogleSub: string | null = null;
-    try {
-      verifiedGoogleSub = extractVerifiedGoogleProviderId(clerkUser.externalAccounts);
-    } catch (err) {
-      if (err instanceof AmbiguousExternalIdentityError) {
-        return res.status(409).json({
-          code: "ambiguous_google_identity",
+      let verifiedGoogleSub: string | null = null;
+      try {
+        verifiedGoogleSub = extractVerifiedGoogleProviderId(clerkUser.externalAccounts);
+      } catch (err) {
+        if (err instanceof AmbiguousExternalIdentityError) {
+          return res.status(409).json({
+            code: "ambiguous_google_identity",
+            expectedClerkIdentityMatch: true,
+            verifiedEmailMatch: true,
+            verifiedGoogleProvider: false,
+            message: err.message,
+          });
+        }
+        throw err;
+      }
+
+      if (!verifiedGoogleSub) {
+        return res.status(403).json({
+          code: "verified_google_required",
           expectedClerkIdentityMatch: true,
           verifiedEmailMatch: true,
           verifiedGoogleProvider: false,
-          message: err.message,
+          googleSubjectMatch: false,
+          message: "A verified Google external account is required.",
         });
       }
-      throw err;
-    }
 
-    if (!verifiedGoogleSub) {
-      return res.status(403).json({
-        code: "verified_google_required",
-        expectedClerkIdentityMatch: true,
-        verifiedEmailMatch: true,
-        verifiedGoogleProvider: false,
-        googleSubjectMatch: false,
-        message: "A verified Google external account is required.",
-      });
-    }
+      const actualGoogleSubHash = sha256Hex(verifiedGoogleSub);
+      if (!safeEqualUtf8(actualGoogleSubHash, cfg.expectedGoogleSubSha256Hex)) {
+        return res.status(403).json({
+          code: "google_subject_mismatch",
+          expectedClerkIdentityMatch: true,
+          verifiedEmailMatch: true,
+          verifiedGoogleProvider: true,
+          googleSubjectMatch: false,
+          message: "Verified Google subject does not match the canonical owner identity.",
+        });
+      }
 
-    // 7. Compare SHA-256 of verified Google subject against expected canonical owner hash (never return raw subject)
-    const actualGoogleSubHash = sha256Hex(verifiedGoogleSub);
-    const googleSubjectMatch = safeEqualUtf8(actualGoogleSubHash, cfg.expectedGoogleSubSha256Hex);
-    if (!googleSubjectMatch) {
-      return res.status(403).json({
-        code: "google_subject_mismatch",
+      if (usedNonces.size >= MAX_TRACKED_NONCES) {
+        usedNonces.clear();
+      }
+      usedNonces.add(nonce);
+      consumedAuthHashes.add(cfg.authHashHex);
+
+      const operationId = `oid-${randomUUID()}`;
+      const verifiedAt = new Date(nowMs).toISOString();
+      const receiptExpiresAt = new Date(Math.min(cfg.expiresAtMs, nowMs + 15 * 60 * 1000)).toISOString();
+      const authContextHash = computeAuthContextHash(cfg.authHashHex);
+
+      const receiptPayload: OwnerIdentityReceiptPayload = {
+        operationId,
+        environment: "production",
+        expectedClerkId: cfg.expectedClerkId,
+        expectedGoogleSubSha256: cfg.expectedGoogleSubSha256Hex,
         expectedClerkIdentityMatch: true,
-        verifiedEmailMatch: true,
         verifiedGoogleProvider: true,
-        googleSubjectMatch: false,
-        message: "Verified Google subject does not match the canonical owner identity.",
-      });
+        googleSubjectMatch: true,
+        verifiedEmailMatch: true,
+        verifiedAt,
+        receiptExpiresAt,
+        authContextHash,
+      };
+
+      const signature = signReceiptPayload(receiptPayload, cfg.authHashHex);
+
+      const responseBody: OwnerIdentityVerificationResponse = {
+        operationId,
+        environment: "production",
+        expectedClerkId: cfg.expectedClerkId,
+        expectedGoogleSubSha256: cfg.expectedGoogleSubSha256Hex,
+        expectedClerkIdentityMatch: true,
+        verifiedGoogleProvider: true,
+        googleSubjectMatch: true,
+        verifiedEmailMatch: true,
+        verifiedAt,
+        authContextHash,
+        replayProtectionScope: "process_local_best_effort",
+        receipt: {
+          algorithm: "HMAC-SHA256",
+          expiresAt: receiptExpiresAt,
+          signature,
+        },
+      };
+
+      return res.status(200).json(responseBody);
+    } finally {
+      inFlightAuthHashes.delete(cfg.authHashHex);
     }
-
-    // Record replay protection on successful verification (bounded memory)
-    if (usedNonces.size >= MAX_TRACKED_NONCES) {
-      usedNonces.clear();
-    }
-    usedNonces.add(nonce);
-    consumedAuthHashes.add(cfg.authHashHex);
-
-    const operationId = `oid-${randomUUID()}`;
-    const verifiedAt = new Date(nowMs).toISOString();
-    const receiptExpiresAt = new Date(Math.min(cfg.expiresAtMs, nowMs + 15 * 60 * 1000)).toISOString();
-
-    const receiptPayload = {
-      operationId,
-      environment: "production" as const,
-      expectedClerkIdentityMatch: true,
-      verifiedGoogleProvider: true,
-      googleSubjectMatch: true,
-      verifiedEmailMatch: true,
-      verifiedAt,
-      receiptExpiresAt,
-    };
-
-    const signature = createHmac("sha256", cfg.receiptSigningKey)
-      .update(JSON.stringify(receiptPayload))
-      .digest("hex");
-
-    return res.status(200).json({
-      operationId,
-      environment: "production",
-      expectedClerkIdentityMatch: true,
-      verifiedGoogleProvider: true,
-      googleSubjectMatch: true,
-      verifiedEmailMatch: true,
-      verifiedAt,
-      receipt: {
-        algorithm: "HMAC-SHA256",
-        expiresAt: receiptExpiresAt,
-        signature,
-      },
-    });
   });
 }
