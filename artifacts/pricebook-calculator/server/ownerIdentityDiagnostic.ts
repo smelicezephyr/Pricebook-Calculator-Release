@@ -6,6 +6,7 @@ import {
   extractVerifiedGoogleProviderId,
   type ClerkExternalAccountLike,
 } from "./clerkAuth";
+import { CLERK_PROXY_PATH, getClerkProxyHost } from "./middlewares/clerkProxyMiddleware";
 
 export const OWNER_IDENTITY_DIAGNOSTIC_PATH = "/api/internal/owner-identity-diagnostic";
 
@@ -113,30 +114,73 @@ export function decodeLiveClerkPublishableKeyHost(publishableKey: string): strin
   }
 }
 
-function isProductionClerkInstanceValid(
+function normalizeIssuerUrl(rawUrl: string): { normalized: string; hostname: string; pathname: string } | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return null;
+    if (parsed.search || parsed.hash) return null;
+    const hostname = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    return {
+      normalized: `${parsed.origin.toLowerCase()}${pathname}`,
+      hostname,
+      pathname,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function validateProductionClerkInstance(
   publishableKey: string,
   issuer: string | null | undefined,
-  explicitExpectedIssuer?: string,
-): boolean {
+  options: {
+    explicitExpectedIssuer?: string;
+    requestHost?: string;
+  } = {},
+): { valid: boolean; reason?: string } {
   const pkHost = decodeLiveClerkPublishableKeyHost(publishableKey);
-  if (!pkHost) return false;
-  if (!issuer || typeof issuer !== "string") return false;
-  try {
-    const parsed = new URL(issuer);
-    if (parsed.protocol !== "https:") return false;
-    const issHost = parsed.hostname.toLowerCase();
-    if (issHost.endsWith(".clerk.accounts.dev")) return false;
-    if (issHost !== pkHost) return false;
-    if (explicitExpectedIssuer) {
-      const exp = new URL(explicitExpectedIssuer);
-      if (exp.protocol !== "https:" || exp.origin.toLowerCase() !== parsed.origin.toLowerCase()) {
-        return false;
-      }
-    }
-    return true;
-  } catch {
-    return false;
+  if (!pkHost) return { valid: false, reason: "invalid_publishable_key" };
+  if (!issuer || typeof issuer !== "string") return { valid: false, reason: "missing_session_issuer" };
+
+  const parsedIss = normalizeIssuerUrl(issuer);
+  if (!parsedIss) return { valid: false, reason: "malformed_issuer_url" };
+  if (parsedIss.hostname.endsWith(".clerk.accounts.dev")) {
+    return { valid: false, reason: "dev_clerk_issuer_rejected" };
   }
+
+  // Allowed production issuers for this exact live Clerk application instance:
+  // 1. Direct Clerk Frontend API issuer: https://<pkHost> (e.g. https://clerk.pricebook-calc.com)
+  // 2. Replit-managed Clerk Frontend API Proxy issuer: https://<requestHost>/api/__clerk
+  //    ONLY when pkHost corresponds to this exact domain (clerk.<requestHost> or <requestHost>).
+  const directIssuer = `https://${pkHost}`;
+  const cleanRequestHost = (options.requestHost || "").trim().toLowerCase().replace(/:\d+$/, "");
+  const pkMatchesRequestHost =
+    Boolean(cleanRequestHost) &&
+    (pkHost === `clerk.${cleanRequestHost}` || pkHost === cleanRequestHost);
+  const managedProxyIssuer = pkMatchesRequestHost
+    ? `https://${cleanRequestHost}${CLERK_PROXY_PATH}`
+    : null;
+
+  const matchesInstance =
+    parsedIss.normalized === directIssuer ||
+    (managedProxyIssuer !== null && parsedIss.normalized === managedProxyIssuer);
+
+  if (!matchesInstance) {
+    return { valid: false, reason: "issuer_instance_mismatch" };
+  }
+
+  if (options.explicitExpectedIssuer) {
+    const parsedExpected = normalizeIssuerUrl(options.explicitExpectedIssuer);
+    if (!parsedExpected) {
+      return { valid: false, reason: "malformed_expected_issuer" };
+    }
+    if (parsedIss.normalized !== parsedExpected.normalized) {
+      return { valid: false, reason: "expected_issuer_mismatch" };
+    }
+  }
+
+  return { valid: true };
 }
 
 function isTrustedSameOriginPost(req: Request, explicitAllowedOrigin?: string): boolean {
@@ -491,8 +535,16 @@ export function registerOwnerIdentityDiagnostic(
       });
     }
 
-    // 4. Verify exact production Clerk application instance (pk_live_ decoded host === JWT iss host)
-    if (!isProductionClerkInstanceValid(cfg.publishableKey, auth.sessionClaims?.iss, cfg.expectedIssuer)) {
+    // 4. Verify exact production Clerk application instance (direct pk_live_ host OR exact Replit-managed proxy issuer)
+    const requestHost = getClerkProxyHost(req);
+    const clerkInstanceCheck = validateProductionClerkInstance(cfg.publishableKey, auth.sessionClaims?.iss, {
+      explicitExpectedIssuer: cfg.expectedIssuer,
+      requestHost,
+    });
+    if (!clerkInstanceCheck.valid) {
+      console.warn(
+        `[OwnerIdentityDiagnostic] REJECTED code=invalid_clerk_environment reason=${clerkInstanceCheck.reason ?? "unknown"} hasPkLive=${cfg.publishableKey.startsWith("pk_live_")} hasIssuer=${Boolean(auth.sessionClaims?.iss)}`,
+      );
       return res.status(403).json({
         code: "invalid_clerk_environment",
         message: "Production Clerk environment and issuer verification failed.",

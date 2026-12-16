@@ -5,6 +5,7 @@ import express from "express";
 import {
   OWNER_IDENTITY_DIAGNOSTIC_PATH,
   registerOwnerIdentityDiagnostic,
+  validateProductionClerkInstance,
   verifyOwnerIdentityReceipt,
   type DiagnosticAuthLike,
   type DiagnosticClerkUserLike,
@@ -295,6 +296,96 @@ test("Phase 6G.4B.5A: hardened production owner identity diagnostic enforces exa
       // Protected endpoint still 401
       const prot = await fetch(`${base}/api/platform-admin/overview`);
       assert.equal(prot.status, 401);
+    },
+  );
+
+  // 5b. Replit-managed Clerk Frontend API Proxy issuer (https://pricebook-calc.com/api/__clerk)
+  //     with pk_live_ host clerk.pricebook-calc.com and exact expected-issuer pinning
+  const proxyPk = `pk_live_${Buffer.from("clerk.pricebook-calc.com$").toString("base64")}`;
+  assert.deepEqual(
+    validateProductionClerkInstance(proxyPk, "https://pricebook-calc.com/api/__clerk", {
+      requestHost: "pricebook-calc.com",
+      explicitExpectedIssuer: "https://pricebook-calc.com/api/__clerk",
+    }),
+    { valid: true },
+  );
+  // Rejects wrong proxy path, wrong host, wrong pk_live_ app instance, mismatched expected issuer, and dev issuer
+  assert.equal(
+    validateProductionClerkInstance(proxyPk, "https://pricebook-calc.com/wrong-path", {
+      requestHost: "pricebook-calc.com",
+    }).reason,
+    "issuer_instance_mismatch",
+  );
+  assert.equal(
+    validateProductionClerkInstance(proxyPk, "https://evil.example.com/api/__clerk", {
+      requestHost: "pricebook-calc.com",
+    }).reason,
+    "issuer_instance_mismatch",
+  );
+  const otherAppPk = `pk_live_${Buffer.from("clerk.other-app.com$").toString("base64")}`;
+  assert.equal(
+    validateProductionClerkInstance(otherAppPk, "https://pricebook-calc.com/api/__clerk", {
+      requestHost: "pricebook-calc.com",
+    }).reason,
+    "issuer_instance_mismatch",
+  );
+  assert.equal(
+    validateProductionClerkInstance(proxyPk, "https://pricebook-calc.com/api/__clerk", {
+      requestHost: "pricebook-calc.com",
+      explicitExpectedIssuer: "https://clerk.pricebook-calc.com",
+    }).reason,
+    "expected_issuer_mismatch",
+  );
+  assert.equal(
+    validateProductionClerkInstance(proxyPk, "https://foo.clerk.accounts.dev", {
+      requestHost: "pricebook-calc.com",
+    }).reason,
+    "dev_clerk_issuer_rejected",
+  );
+
+  // Full end-to-end HTTP test with Replit-managed Clerk proxy issuer
+  await withServer(
+    {
+      env: {
+        ...validProdEnv,
+        CLERK_PUBLISHABLE_KEY: proxyPk,
+        OWNER_IDENTITY_DIAGNOSTIC_EXPECTED_ISSUER: "https://pricebook-calc.com/api/__clerk",
+        OWNER_IDENTITY_DIAGNOSTIC_ALLOWED_ORIGIN: "https://pricebook-calc.com",
+      },
+      now: () => baseNow,
+      auth: {
+        userId: expectedClerkId,
+        sessionId: "sess_prod_proxy_1",
+        sessionClaims: { iss: "https://pricebook-calc.com/api/__clerk" },
+      },
+      clerkUser: validClerkUser,
+    },
+    async (base) => {
+      const ok = await fetch(`${base}${OWNER_IDENTITY_DIAGNOSTIC_PATH}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://pricebook-calc.com",
+          "X-Forwarded-Host": "pricebook-calc.com",
+          "Sec-Fetch-Site": "same-origin",
+          "X-Owner-Recovery-Auth": recoveryCode,
+        },
+        body: JSON.stringify({ nonce: "nonce-managed-proxy-ok-1" }),
+      });
+      assert.equal(ok.status, 200);
+      const body = await ok.json();
+      assert.equal(body.googleSubjectMatch, true);
+      assert.equal(body.expectedClerkIdentityMatch, true);
+      assert.match(body.receipt.corroborationTag, /^[a-f0-9]{16}$/);
+      assert.deepEqual(
+        verifyOwnerIdentityReceipt(body, {
+          authHashHex,
+          expectedClerkId,
+          expectedGoogleSubSha256,
+          nowMs: baseNow + 60_000,
+        }),
+        { valid: true },
+      );
     },
   );
 
