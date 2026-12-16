@@ -241,6 +241,7 @@ test("Phase 6G.4B.5A: hardened production owner identity diagnostic enforces exa
       assert.equal(rawText.includes(recoveryCode), false, "Must never leak recovery code");
       const receiptResp = JSON.parse(rawText);
       assert.equal(receiptResp.replayProtectionScope, "process_local_best_effort");
+      assert.match(receiptResp.receipt.corroborationTag, /^[a-f0-9]{16}$/);
 
       // Offline receipt verification succeeds with matching authHashHex, Clerk ID, Google sub fingerprint, and unexpired time
       assert.deepEqual(
