@@ -187,8 +187,16 @@ export async function registerRoutes(
   // and live read-only launch flags (never exposes credentials or activates Stripe Checkout).
   app.get("/api/public/pricing", async (_req, res) => {
     try {
-      const { evaluateFoundingWaitlistAvailability } = await import("./salesInquiries");
+      const [{ evaluateFoundingWaitlistAvailability }, { evaluatePublicFoundingCampaignStatus }] = await Promise.all([
+        import("./salesInquiries"),
+        import("./promotionalCampaigns"),
+      ]);
       const availability = await evaluateFoundingWaitlistAvailability();
+      const campaign = await evaluatePublicFoundingCampaignStatus({
+        publicWaitlistOpen: availability.publicWaitlistOpen,
+        customerCheckoutEnabled: availability.otherCommercialFlags.customerCheckoutEnabled,
+        foundingWaitlistOpen: availability.foundingWaitlistOpen,
+      });
       res.setHeader("Cache-Control", "no-store");
       res.json({
         catalogVersion: COMMERCIAL_CATALOG_VERSION,
@@ -206,6 +214,7 @@ export async function registerRoutes(
         waitlist: {
           foundingOpen: availability.foundingWaitlistOpen,
         },
+        campaign,
       });
     } catch (err: any) {
       res.status(500).json({ message: "Unable to load commercial pricing catalog." });

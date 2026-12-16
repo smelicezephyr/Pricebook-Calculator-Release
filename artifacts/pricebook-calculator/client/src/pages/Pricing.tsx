@@ -134,6 +134,19 @@ interface PublicPricingResponse {
   waitlist?: {
     foundingOpen: boolean;
   };
+  campaign?: {
+    key: string;
+    configured: boolean;
+    status: "pre_launch" | "open" | "paused" | "ended";
+    lifecycleState: string | null;
+    waitlistOpen: boolean;
+    enrollmentOpen: boolean;
+    allocationsAvailable: boolean;
+    capacityExhausted: boolean;
+    discountPercent: number;
+    durationMonths: number;
+    maxQualifyingOrgs: number;
+  };
 }
 
 export default function Pricing() {
@@ -211,6 +224,17 @@ export default function Pricing() {
   };
   const checkoutOpen = launch.publicRegistrationOpen && launch.customerCheckoutEnabled;
   const foundingWaitlistOpen = Boolean(pricingQuery.data?.waitlist?.foundingOpen);
+  const campaign = pricingQuery.data?.campaign;
+  const campaignStatus = campaign?.status ?? "pre_launch";
+  const campaignEnded = campaignStatus === "ended";
+  const campaignPaused = campaignStatus === "paused";
+  const campaignCapacityExhausted = Boolean(campaign?.capacityExhausted);
+
+  useEffect(() => {
+    if (campaignEnded && pricingMode === "founding") {
+      setPricingMode("standard");
+    }
+  }, [campaignEnded, pricingMode]);
 
   useEffect(() => {
     if (!activeModal) return;
@@ -478,10 +502,12 @@ export default function Pricing() {
               </div>
             </div>
 
-            {/* Prominent Founding Customer Program Banner (Section 7) */}
+            {/* Prominent Founding Customer Program Banner (Section 7) — hidden when campaign has ended */}
+            {!campaignEnded && (
             <div
               className="mt-8 rounded-2xl border border-blue-400/35 bg-gradient-to-r from-blue-900/70 via-slate-900/90 to-indigo-950/80 p-6 sm:p-7 shadow-xl"
               data-testid="section-founding-program"
+              data-campaign-status={campaignStatus}
             >
               <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
                 <div className="max-w-2xl space-y-2">
@@ -492,7 +518,9 @@ export default function Pricing() {
                     First {FOUNDING_MAX_QUALIFYING_ORGS} qualifying organizations. Save {FOUNDING_DISCOUNT_PERCENT}% for your first {FOUNDING_DURATION_MONTHS} months.
                   </h2>
                   <p className="text-sm text-slate-200">
-                    Apply your founding discount to eligible Starter, Growth, or Multi-Location / Pro base subscriptions and share direct product feedback to help shape future development.{" "}
+                    {campaignCapacityExhausted
+                      ? "Initial Founding Customer promotional allocations are currently filled. You may still request waitlist consideration for future availability without a guaranteed promotional discount."
+                      : "Apply your founding discount to eligible Starter, Growth, or Multi-Location / Pro base subscriptions and share direct product feedback to help shape future development."}{" "}
                     <strong className="text-white">No payment required. No commitment today.</strong>
                   </p>
                   <p className="text-xs text-blue-200/90">
@@ -517,16 +545,21 @@ export default function Pricing() {
                     >
                       <p className="inline-flex items-center gap-1.5 text-xs font-semibold text-white">
                         <Clock className="h-3.5 w-3.5 text-blue-300 shrink-0" aria-hidden="true" />
-                        Founding Customer enrollment is coming soon
+                        {campaignPaused
+                          ? "Founding Customer waitlist is temporarily paused"
+                          : "Founding Customer enrollment is coming soon"}
                       </p>
                       <p className="mt-1 text-[11px] leading-4 text-slate-300">
-                        Seat requests will become available shortly. Review plans and pricing today, or submit an Enterprise or Consultant Partner inquiry below.
+                        {campaignPaused
+                          ? "Waitlist requests are temporarily paused while we prepare the next enrollment window. Review plans below or submit an Enterprise or Partner inquiry."
+                          : "Seat requests will become available shortly. Review plans and pricing today, or submit an Enterprise or Consultant Partner inquiry below."}
                       </p>
                     </div>
                   )}
                 </div>
               </div>
             </div>
+            )}
 
             {/* 4-Tier Pricing Grid with Consistent Alignment */}
             <div className="mt-10 grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-4 items-stretch">

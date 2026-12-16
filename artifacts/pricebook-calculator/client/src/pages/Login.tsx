@@ -25,8 +25,10 @@ export default function Login({
 }) {
   const { sessionExpired } = useAuth();
   const { signOut } = useClerk();
-  // Fail-closed: default to false while loading or if /api/public/pricing is unavailable
+  // Fail-closed: default to pre_launch/closed while loading or if /api/public/pricing is unavailable
   const [foundingWaitlistOpen, setFoundingWaitlistOpen] = useState(false);
+  const [campaignStatus, setCampaignStatus] = useState<"pre_launch" | "open" | "paused" | "ended">("pre_launch");
+  const [campaignCapacityExhausted, setCampaignCapacityExhausted] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -38,9 +40,18 @@ export default function Login({
           data?.launch?.publicWaitlistOpen === true &&
           data?.waitlist?.foundingOpen === true;
         setFoundingWaitlistOpen(isOpen);
+        const st = data?.campaign?.status;
+        if (st === "pre_launch" || st === "open" || st === "paused" || st === "ended") {
+          setCampaignStatus(st);
+        }
+        setCampaignCapacityExhausted(Boolean(data?.campaign?.capacityExhausted));
       })
       .catch(() => {
-        if (active) setFoundingWaitlistOpen(false);
+        if (active) {
+          setFoundingWaitlistOpen(false);
+          setCampaignStatus("pre_launch");
+          setCampaignCapacityExhausted(false);
+        }
       });
     return () => {
       active = false;
@@ -85,57 +96,90 @@ export default function Login({
               </p>
             </div>
 
-            <div
-              className="rounded-2xl border border-blue-200/20 bg-slate-800/60 p-5 shadow-lg shadow-slate-950/20 sm:p-6"
-              data-testid="card-founding-customer-promo"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-sky-300">
-                  FOUNDING CUSTOMER PROGRAM
-                </p>
-                {!foundingWaitlistOpen && (
-                  <span
-                    className="inline-flex items-center gap-1 rounded-full border border-blue-300/30 bg-blue-950/70 px-2.5 py-0.5 text-[11px] font-medium text-blue-100"
-                    data-testid="badge-login-enrollment-coming-soon"
-                  >
-                    <Clock className="h-3 w-3 text-sky-300" aria-hidden="true" />
-                    Enrollment Coming Soon
-                  </span>
-                )}
-              </div>
-              <p className="mt-2.5 text-lg font-semibold leading-snug text-white sm:text-xl text-balance">
-                Be among the first {FOUNDING_MAX_QUALIFYING_ORGS}.
-              </p>
-              <p className="mt-1 text-xl font-semibold tracking-[-0.01em] leading-snug text-sky-200 sm:text-2xl text-balance">
-                Save {FOUNDING_DISCOUNT_PERCENT}% for your first {FOUNDING_DURATION_MONTHS} months.
-              </p>
-              {foundingWaitlistOpen ? (
-                <p className="mt-2.5 text-sm leading-6 text-slate-200">
-                  Request early access and join our founding customer waitlist. No payment required today.
-                </p>
-              ) : (
-                <p className="mt-2.5 text-sm leading-6 text-slate-200">
-                  Founding Customer enrollment is coming soon. Review plans and pricing today&mdash;no payment is required to submit an eligible waitlist request once enrollment opens.
-                </p>
-              )}
-
-              <a
-                href={`${basePath}/pricing`}
-                className="mt-5 flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-white px-5 py-3 text-sm font-semibold text-slate-950 shadow-sm transition hover:bg-blue-50 active:bg-blue-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
-                data-testid="link-login-pricing"
+            {campaignStatus !== "ended" ? (
+              <div
+                className="rounded-2xl border border-blue-200/20 bg-slate-800/60 p-5 shadow-lg shadow-slate-950/20 sm:p-6"
+                data-testid="card-founding-customer-promo"
+                data-campaign-status={campaignStatus}
               >
-                <span>
-                  {foundingWaitlistOpen ? "Explore Plans & Request a Seat" : "Explore Plans & Pricing"}
-                </span>
-                <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />
-              </a>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-sky-300">
+                    FOUNDING CUSTOMER PROGRAM
+                  </p>
+                  {!foundingWaitlistOpen && (
+                    <span
+                      className="inline-flex items-center gap-1 rounded-full border border-blue-300/30 bg-blue-950/70 px-2.5 py-0.5 text-[11px] font-medium text-blue-100"
+                      data-testid="badge-login-enrollment-coming-soon"
+                    >
+                      <Clock className="h-3 w-3 text-sky-300" aria-hidden="true" />
+                      {campaignStatus === "paused" ? "Enrollment Temporarily Paused" : "Enrollment Coming Soon"}
+                    </span>
+                  )}
+                </div>
+                <p className="mt-2.5 text-lg font-semibold leading-snug text-white sm:text-xl text-balance">
+                  Be among the first {FOUNDING_MAX_QUALIFYING_ORGS}.
+                </p>
+                <p className="mt-1 text-xl font-semibold tracking-[-0.01em] leading-snug text-sky-200 sm:text-2xl text-balance">
+                  Save {FOUNDING_DISCOUNT_PERCENT}% for your first {FOUNDING_DURATION_MONTHS} months.
+                </p>
+                {foundingWaitlistOpen ? (
+                  <p className="mt-2.5 text-sm leading-6 text-slate-200">
+                    {campaignCapacityExhausted
+                      ? "Initial promotional allocations are currently filled. Join the waitlist for future availability—no payment required today."
+                      : "Request early access and join our founding customer waitlist. No payment required today."}
+                  </p>
+                ) : campaignStatus === "paused" ? (
+                  <p className="mt-2.5 text-sm leading-6 text-slate-200">
+                    Founding Customer waitlist requests are temporarily paused. Review plans and pricing today while we prepare the next enrollment window.
+                  </p>
+                ) : (
+                  <p className="mt-2.5 text-sm leading-6 text-slate-200">
+                    Founding Customer enrollment is coming soon. Review plans and pricing today&mdash;no payment is required to submit an eligible waitlist request once enrollment opens.
+                  </p>
+                )}
 
-              <p className="mt-2.5 text-center text-xs text-slate-300">
-                {foundingWaitlistOpen
-                  ? "Limited founding customer availability"
-                  : `Limited to the first ${FOUNDING_MAX_QUALIFYING_ORGS} qualifying organizations`}
-              </p>
-            </div>
+                <a
+                  href={`${basePath}/pricing`}
+                  className="mt-5 flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-white px-5 py-3 text-sm font-semibold text-slate-950 shadow-sm transition hover:bg-blue-50 active:bg-blue-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
+                  data-testid="link-login-pricing"
+                >
+                  <span>
+                    {foundingWaitlistOpen ? "Explore Plans & Request a Seat" : "Explore Plans & Pricing"}
+                  </span>
+                  <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />
+                </a>
+
+                <p className="mt-2.5 text-center text-xs text-slate-300">
+                  {foundingWaitlistOpen
+                    ? "Limited founding customer availability · Waitlist requests do not guarantee promotional allocation"
+                    : `Limited to the first ${FOUNDING_MAX_QUALIFYING_ORGS} qualifying organizations`}
+                </p>
+              </div>
+            ) : (
+              <div
+                className="rounded-2xl border border-white/15 bg-slate-800/50 p-5 shadow-lg shadow-slate-950/20 sm:p-6"
+                data-testid="card-standard-pricing-info"
+                data-campaign-status="ended"
+              >
+                <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-300">
+                  PLANS &amp; PRICING
+                </p>
+                <p className="mt-2 text-base font-semibold leading-snug text-white">
+                  Explore Pricebook Calc plans for ServiceTitan contractors.
+                </p>
+                <p className="mt-2 text-sm leading-6 text-slate-300">
+                  Review standard subscription tiers, Guided Onboarding, and Enterprise options.
+                </p>
+                <a
+                  href={`${basePath}/pricing`}
+                  className="mt-4 flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-white px-5 py-3 text-sm font-semibold text-slate-950 shadow-sm transition hover:bg-blue-50"
+                  data-testid="link-login-pricing"
+                >
+                  <span>Explore Plans &amp; Pricing</span>
+                  <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />
+                </a>
+              </div>
+            )}
           </div>
 
           <div className="text-xs text-slate-400">
