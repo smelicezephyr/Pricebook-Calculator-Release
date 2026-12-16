@@ -23,6 +23,7 @@ import { publicInquiryBodyMiddleware, registerSalesInquiries } from "./salesInqu
 import { registerPromotionalCampaignRoutes } from "./promotionalCampaigns";
 import { registerStripeCatalogGovernance } from "./stripeCatalogGovernance";
 import { registerNotificationRoutes, registerResendWebhookRoute } from "./notificationService";
+import { registerProductionHygieneMaintenanceRoute } from "./productionHygieneCleanup";
 import { registerBillingAdmin, registerCustomerBilling } from "./billingRoutes";
 import {initializeStripe,WebhookHandlers} from "./stripeRuntime";
 import {startBillingReconciler} from "./stripeFulfillment";
@@ -190,6 +191,7 @@ app.use((req, res, next) => {
   registerPromotionalCampaignRoutes(app);
   registerStripeCatalogGovernance(app);
   registerNotificationRoutes(app);
+  registerProductionHygieneMaintenanceRoute(app);
   app.use("/api", attachWorkspace);
   app.use("/api", (req, res, next) => {
     const publicApiPaths = new Set([

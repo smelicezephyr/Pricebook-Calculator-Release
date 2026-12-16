@@ -99,7 +99,6 @@ test("platform APIs enforce roles, CSRF, confirmations, isolation, and audits", 
     assert.equal((await pool.query("SELECT platform_role FROM users WHERE id=ANY($1::int[])",[[owner,nextOwner]])).rows.every(row=>row.platform_role==="none"),true);
   } finally {
     await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));
-    await pool.query("DELETE FROM platform_audit_logs WHERE actor_user_id=$1 OR target_user_id=ANY($2::int[])",[owner,[owner,nextOwner]]);
     await pool.query("DELETE FROM platform_support_sessions WHERE actor_user_id=$1",[owner]);
     await pool.query("DELETE FROM workspaces WHERE id=ANY($1::int[])",[[workspace,peer]]);
     await pool.query("DELETE FROM users WHERE id=ANY($1::int[])",[[owner,nextOwner]]);

@@ -132,7 +132,6 @@ test("owned/member workspace switching isolates settings, permissions, connectio
     assert.equal((await pool.query("SELECT platform_role FROM users WHERE id=$1",[owner])).rows[0].platform_role,"none");
   }finally{
     await new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve()));
-    await pool.query("DELETE FROM billing_audit_logs WHERE actor_user_id=ANY($1::int[])",[[owner,other]]);
     await pool.query("DELETE FROM billing_workspace_subscriptions WHERE workspace_id IN (SELECT id FROM workspaces WHERE owner_user_id=ANY($1::int[]))",[[owner,other]]);
     await pool.query("DELETE FROM billing_pricing_agreements WHERE created_by=$1",[owner]);
     await pool.query("DELETE FROM billing_price_versions WHERE created_by=$1",[owner]);

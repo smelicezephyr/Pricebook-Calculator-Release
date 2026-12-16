@@ -108,7 +108,6 @@ async function resetWaitlistFixtures() {
   await pool.query("DELETE FROM sales_inquiry_audit");
   await pool.query("DELETE FROM sales_inquiries");
   await pool.query("DELETE FROM promotional_enrollments");
-  await pool.query("DELETE FROM billing_audit_logs WHERE action = 'waitlist.availability_updated'");
   await pool.query(
     `INSERT INTO billing_launch_state (id, public_registration_open, public_waitlist_open, customer_checkout_enabled, live_billing_enabled, production_enforcement_enabled)
      VALUES (1, false, false, false, false, false)
