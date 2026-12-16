@@ -396,3 +396,169 @@ test("Permanent platform security middleware: fail-closed requireRecentSignIn, p
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test("Phase 6G.7G.1: Exact SQL Playground single-statement CTE recovery passes all 14 safety, rollback, idempotency, and post-sync tests", async () => {
+  const ctePath = path.resolve(import.meta.dirname, "../../../.local/backups/phase6g7g1-audit-attribution-recovery-cte.sql");
+  const postSnapPath = path.resolve(import.meta.dirname, "../../../.local/backups/neondb-post-6g7f-recovery-snapshot-20261216T172500Z.json");
+  if (!fs.existsSync(ctePath) || !fs.existsSync(postSnapPath)) {
+    return;
+  }
+
+  const rawCteSql = fs.readFileSync(ctePath, "utf8");
+  assert.equal(rawCteSql.includes(";"), false, "SQL Playground CTE must contain zero semicolons");
+  assert.equal(rawCteSql.includes("$$"), false, "SQL Playground CTE must contain zero dollar-quoted blocks");
+
+  await initializeBillingFoundation();
+  const { rows: [dbRow] } = await pool.query(`SELECT current_database() AS db`);
+  const dbName = String(dbRow.db);
+  assert.ok(dbName.startsWith("pbc_test_"));
+
+  const migSql = fs.readFileSync(
+    path.resolve(import.meta.dirname, "../migrations/0012_phase6g7b_audit_attribution_preservation.sql"),
+    "utf8",
+  );
+
+  // Reset disposable DB cleanly via TRUNCATE before loading exact post-cleanup production baseline & enabling triggers
+  const postSnap = JSON.parse(fs.readFileSync(postSnapPath, "utf8"));
+  await pool.query("TRUNCATE TABLE platform_audit_logs, billing_audit_logs, platform_bootstrap_grants, workspaces, users RESTART IDENTITY CASCADE");
+  await pool.query(migSql);
+
+  for (const u of postSnap.tables.users) {
+    await pool.query(
+      `INSERT INTO users (id, email, name, app_status, platform_role, clerk_user_id, google_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [u.id, u.email, u.name, u.app_status, u.platform_role, u.clerk_user_id, u.google_id],
+    );
+  }
+  for (const w of postSnap.tables.workspaces) {
+    await pool.query(
+      `INSERT INTO workspaces (id, name, owner_user_id, status, onboarding_status, onboarding_step)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [w.id, w.name, w.owner_user_id, w.status, w.onboarding_status, w.onboarding_step],
+    );
+  }
+  for (const pa of postSnap.tables.platform_audit_logs) {
+    await pool.query(
+      `INSERT INTO platform_audit_logs (id, actor_user_id, action, workspace_id, target_user_id, reason, outcome, details, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::json, $9)`,
+      [pa.id, pa.actor_user_id, pa.action, pa.workspace_id, pa.target_user_id, pa.reason, pa.outcome, JSON.stringify(pa.details ?? null), pa.created_at],
+    );
+  }
+  await pool.query(`SELECT setval(pg_get_serial_sequence('platform_audit_logs','id'), 400)`);
+  for (const ba of postSnap.tables.billing_audit_logs) {
+    await pool.query(
+      `INSERT INTO billing_audit_logs (id, actor_user_id, workspace_id, action, reason, before, after, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8)`,
+      [ba.id, ba.actor_user_id, ba.workspace_id, ba.action, ba.reason, JSON.stringify(ba.before ?? null), JSON.stringify(ba.after ?? null), ba.created_at],
+    );
+  }
+  await pool.query(
+    `UPDATE billing_launch_state
+        SET public_registration_open = false, public_waitlist_open = false,
+            customer_checkout_enabled = false, live_billing_enabled = false,
+            production_enforcement_enabled = false
+      WHERE id = 1`,
+  );
+
+  // 1. Raw unmodified SQL rejects wrong DB (pbc_test_* != neondb)
+  await assert.rejects(() => pool.query(rawCteSql), /ERR_WRONG_DB_/);
+
+  // Bind disposable DB name strictly for the remaining negative & positive guard tests
+  const testCteSql = rawCteSql.replace("WHEN db_name <> 'neondb'", `WHEN db_name <> '${dbName}'`);
+
+  // 2. Read-only transaction rejected
+  const roClient = await pool.connect();
+  try {
+    await roClient.query("BEGIN TRANSACTION READ ONLY");
+    await assert.rejects(() => roClient.query(testCteSql), /ERR_READONLY_DB|read-only/);
+    await roClient.query("ROLLBACK");
+  } finally {
+    roClient.release();
+  }
+
+  // 3. Missing archived column rejected
+  await pool.query("ALTER TABLE billing_audit_logs DROP COLUMN archived_workspace_name");
+  await assert.rejects(() => pool.query(testCteSql), /ERR_MISSING_ARCHIVED_COLS_9|archived_workspace_name/);
+  await pool.query("ALTER TABLE billing_audit_logs ADD COLUMN archived_workspace_name text");
+
+  // 4. Incorrect FK behavior rejected
+  await pool.query(`
+    ALTER TABLE billing_audit_logs
+      DROP CONSTRAINT billing_audit_logs_actor_user_id_users_id_fk,
+      ADD CONSTRAINT billing_audit_logs_actor_user_id_users_id_fk FOREIGN KEY (actor_user_id) REFERENCES users(id) ON DELETE NO ACTION
+  `);
+  await assert.rejects(() => pool.query(testCteSql), /ERR_INVALID_FKS_3/);
+  await pool.query(`
+    ALTER TABLE billing_audit_logs
+      DROP CONSTRAINT billing_audit_logs_actor_user_id_users_id_fk,
+      ADD CONSTRAINT billing_audit_logs_actor_user_id_users_id_fk FOREIGN KEY (actor_user_id) REFERENCES users(id) ON DELETE SET NULL
+  `);
+
+  // 5. Disabled immutability trigger rejected
+  await pool.query("ALTER TABLE platform_audit_logs DISABLE TRIGGER trg_platform_audit_logs_immutable");
+  await assert.rejects(() => pool.query(testCteSql), /ERR_TRIGGERS_1/);
+  await pool.query("ALTER TABLE platform_audit_logs ENABLE TRIGGER trg_platform_audit_logs_immutable");
+
+  // 6. Changed protected owner identity rejected
+  await pool.query("UPDATE users SET email = 'wrong@example.com' WHERE id = 13");
+  await assert.rejects(() => pool.query(testCteSql), /ERR_OWNER_13_CHECK/);
+  await pool.query("UPDATE users SET email = 'melice@gmail.com' WHERE id = 13");
+
+  // 7. Active commercial launch flag rejected
+  await pool.query("UPDATE billing_launch_state SET public_waitlist_open = true WHERE id = 1");
+  await assert.rejects(() => pool.query(testCteSql), /ERR_LAUNCH_FLAGS_ACTIVE/);
+  await pool.query("UPDATE billing_launch_state SET public_waitlist_open = false WHERE id = 1");
+
+  // 8. Conflicting pre-existing attribution rejected atomically (0 other rows modified)
+  const conflictClient = await pool.connect();
+  try {
+    await conflictClient.query("BEGIN");
+    await conflictClient.query("UPDATE platform_audit_logs SET archived_actor_user_id = 99999 WHERE id = (SELECT id FROM platform_audit_logs WHERE id NOT IN (35,364,365,366) ORDER BY id LIMIT 1)");
+    await assert.rejects(() => conflictClient.query(testCteSql), /ERR_PLAT_CONFLICTS_1/);
+    await conflictClient.query("ROLLBACK");
+  } finally {
+    conflictClient.release();
+  }
+
+  // 9. Successful atomic first-time execution recovers exact 12 platform + 78 billing rows & inserts 1 audit
+  const res1 = await pool.query(testCteSql);
+  assert.equal(res1.rows.length, 1);
+  assert.equal(Number(res1.rows[0].recovered_platform_count), 12);
+  assert.equal(Number(res1.rows[0].recovered_billing_count), 78);
+  assert.ok(Number(res1.rows[0].recovery_audit_id) > 366);
+  assert.equal(res1.rows[0].final_disposition, "RECOVERED_PASS");
+
+  // 10. Repeated execution is idempotent no-op with ZERO duplicate audit creation
+  const res2 = await pool.query(testCteSql);
+  assert.equal(Number(res2.rows[0].recovered_platform_count), 0);
+  assert.equal(Number(res2.rows[0].recovered_billing_count), 0);
+  assert.equal(res2.rows[0].recovery_audit_id, null);
+  assert.equal(res2.rows[0].final_disposition, "ALREADY_RECOVERED_NOOP");
+
+  const { rows: [cnts] } = await pool.query(`
+    SELECT
+      (SELECT count(*)::int FROM platform_audit_logs) AS total_plat,
+      (SELECT count(*)::int FROM platform_audit_logs WHERE archived_actor_user_id IS NOT NULL OR archived_target_user_id IS NOT NULL OR archived_workspace_id IS NOT NULL) AS arch_plat,
+      (SELECT count(*)::int FROM billing_audit_logs WHERE archived_actor_user_id IS NOT NULL OR archived_workspace_id IS NOT NULL) AS arch_bill,
+      (SELECT actor_user_id IS NULL AND archived_actor_user_id IS NULL AND target_user_id = 13 AND workspace_id = 13 FROM platform_audit_logs WHERE id = 364) AS audit_364_ok
+  `);
+  assert.equal(Number(cnts.total_plat), 17);
+  assert.equal(Number(cnts.arch_plat), 12);
+  assert.equal(Number(cnts.arch_bill), 78);
+  assert.equal(cnts.audit_364_ok, true);
+
+  // 11. Subsequent drizzle-kit push preserves all recovered values, columns, FKs, and triggers
+  const pkgRoot = path.resolve(import.meta.dirname, "..");
+  execFileSync("pnpm", ["exec", "drizzle-kit", "push", "--force"], {
+    cwd: pkgRoot,
+    env: process.env,
+    stdio: "pipe",
+  });
+  const { rows: [postPush] } = await pool.query(`
+    SELECT
+      (SELECT count(*)::int FROM platform_audit_logs WHERE archived_actor_user_id IS NOT NULL OR archived_target_user_id IS NOT NULL OR archived_workspace_id IS NOT NULL) AS arch_plat,
+      (SELECT count(*)::int FROM billing_audit_logs WHERE archived_actor_user_id IS NOT NULL OR archived_workspace_id IS NOT NULL) AS arch_bill
+  `);
+  assert.equal(Number(postPush.arch_plat), 12);
+  assert.equal(Number(postPush.arch_bill), 78);
+});
