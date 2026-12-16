@@ -699,7 +699,7 @@ export interface BillingSummary {
     arrCents: number | null;
   };
   stripe: { connected: boolean; mode: "test"; message: string };
-  launch: { publicRegistrationOpen: boolean; customerCheckoutEnabled: boolean; liveBillingEnabled: boolean; productionEnforcementEnabled: boolean };
+  launch: { publicWaitlistOpen: boolean; publicRegistrationOpen: boolean; customerCheckoutEnabled: boolean; liveBillingEnabled: boolean; productionEnforcementEnabled: boolean };
   readiness: { id: string; label: string; state: "passed" | "pending" | "blocked"; detail: string }[];
 }
 export interface CustomerBilling {

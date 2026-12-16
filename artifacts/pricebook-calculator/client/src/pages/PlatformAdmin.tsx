@@ -480,6 +480,13 @@ function OverviewSection({ onNavigate }: { onNavigate: (section: SectionId) => v
     disabledLabel?: string;
   }[] = [
     {
+      id: "public_waitlist",
+      label: "Public waitlist",
+      enabled: launch?.publicWaitlistOpen,
+      enabledLabel: "Open",
+      disabledLabel: "Closed",
+    },
+    {
       id: "public_registration",
       label: "Public registration",
       enabled: launch?.publicRegistrationOpen,
@@ -690,9 +697,30 @@ function OverviewSection({ onNavigate }: { onNavigate: (section: SectionId) => v
                 </p>
               </div>
               {billingQ.data && (
-                <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-700 shrink-0">
-                  {billingQ.data.pricingMode === "live" ? "Live Mode" : "Test Mode"}
-                </span>
+                <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+                  <span
+                    className={clsx(
+                      "inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider",
+                      billingQ.data.pricingMode === "live"
+                        ? "border-blue-200 bg-blue-50 text-blue-800"
+                        : "border-slate-200 bg-slate-100 text-slate-700",
+                    )}
+                    data-testid="commercial-env-badge"
+                  >
+                    {billingQ.data.pricingMode === "live" ? "Production" : "Development"}
+                  </span>
+                  <span
+                    className={clsx(
+                      "inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider",
+                      launch?.liveBillingEnabled
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                        : "border-slate-200 bg-slate-100 text-slate-600",
+                    )}
+                    data-testid="commercial-billing-badge"
+                  >
+                    {launch?.liveBillingEnabled ? "Billing Active" : "Billing Inactive"}
+                  </span>
+                </div>
               )}
             </div>
 
