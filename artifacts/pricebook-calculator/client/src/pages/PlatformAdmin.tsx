@@ -330,6 +330,13 @@ function ConfirmDialog({ spec, onClose }: { spec: ConfirmSpec | null; onClose: (
 /* ---------- overview ---------- */
 interface PromotionsOverviewResponse {
   environmentLabel: string;
+  foundingStatus?: {
+    provisioned: boolean;
+    lifecycleState: string | null;
+    plannedMaxQualifyingOrgs: number;
+    persistedMaxQualifyingOrgs: number | null;
+    remainingCapacity: number | null;
+  };
   analytics: {
     totalWaitlistInquiries: number;
     qualifiedOrganizations: number;
@@ -337,7 +344,7 @@ interface PromotionsOverviewResponse {
     pendingReservations: number;
     redeemedMemberships: number;
     maxQualifyingOrgs: number;
-    remainingCapacity: number;
+    remainingCapacity: number | null;
   };
 }
 
@@ -471,6 +478,10 @@ function OverviewSection({ onNavigate }: { onNavigate: (section: SectionId) => v
   const defs = q.data?.definitions ?? {};
   const launch = billingQ.data?.launch;
   const promoAnalytics = promotionsQ.data?.analytics;
+  const foundingProvisioned = promotionsQ.data?.foundingStatus?.provisioned ?? false;
+  const plannedFoundingMax =
+    promotionsQ.data?.foundingStatus?.plannedMaxQualifyingOrgs ?? FOUNDING_MAX_QUALIFYING_ORGS;
+  const persistedFoundingMax = promotionsQ.data?.foundingStatus?.persistedMaxQualifyingOrgs ?? null;
 
   const commercialFlags: readonly {
     id: string;
@@ -513,7 +524,7 @@ function OverviewSection({ onNavigate }: { onNavigate: (section: SectionId) => v
   const foundingMetrics: readonly {
     id: string;
     label: string;
-    value: number | undefined;
+    value: number | string | null | undefined;
     sub?: string;
   }[] = [
     {
@@ -542,9 +553,11 @@ function OverviewSection({ onNavigate }: { onNavigate: (section: SectionId) => v
     },
     {
       id: "remaining",
-      label: "Remaining capacity",
-      value: promoAnalytics?.remainingCapacity,
-      sub: `of ${promoAnalytics?.maxQualifyingOrgs ?? FOUNDING_MAX_QUALIFYING_ORGS} max`,
+      label: foundingProvisioned ? "Remaining capacity" : "Available capacity",
+      value: foundingProvisioned ? promoAnalytics?.remainingCapacity : "Not provisioned",
+      sub: foundingProvisioned
+        ? `of ${persistedFoundingMax ?? FOUNDING_MAX_QUALIFYING_ORGS} max`
+        : `Planned cap: ${plannedFoundingMax} orgs`,
     },
   ];
 
@@ -770,8 +783,21 @@ function OverviewSection({ onNavigate }: { onNavigate: (section: SectionId) => v
                 <Sparkles size={15} className="text-blue-700 shrink-0" aria-hidden="true" />
                 <span>Founding Customer Program</span>
               </h3>
+              {!promotionsQ.isLoading && !promotionsQ.error && (
+                <span
+                  className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                    foundingProvisioned
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                      : "border-amber-200 bg-amber-50 text-amber-900"
+                  }`}
+                  data-testid="overview-founding-provisioned-badge"
+                >
+                  {foundingProvisioned ? "Provisioned" : "Not Provisioned"}
+                </span>
+              )}
               <div className="flex flex-wrap items-center gap-1.5" data-testid="founding-program-terms">
                 <span className="inline-flex items-center rounded-md bg-slate-900 px-2 py-0.5 text-[11px] font-semibold text-white tabular-nums">
+                  {foundingProvisioned ? "" : "Planned: "}
                   {FOUNDING_MAX_QUALIFYING_ORGS} max organizations
                 </span>
                 <span className="inline-flex items-center rounded-md bg-blue-50 border border-blue-200 px-2 py-0.5 text-[11px] font-semibold text-blue-800 tabular-nums">
@@ -786,17 +812,33 @@ function OverviewSection({ onNavigate }: { onNavigate: (section: SectionId) => v
               Waitlist requests do not reserve promotional capacity or grant approved Founding Customer status.
             </p>
           </div>
-          <Button
-            type="button"
-            size="sm"
-            onClick={() => onNavigate("sales")}
-            className="bg-blue-700 hover:bg-blue-800 text-white gap-1.5 shrink-0 h-8 text-xs self-start sm:self-center"
-            data-testid="button-manage-sales-waitlist"
-          >
-            <Handshake size={14} aria-hidden="true" />
-            <span>Manage Sales &amp; Waitlist</span>
-            <ArrowRight size={13} aria-hidden="true" />
-          </Button>
+          <div className="flex flex-wrap items-center gap-2 self-start sm:self-center shrink-0">
+            {!promotionsQ.isLoading && !foundingProvisioned && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => onNavigate("promotions")}
+                className="gap-1.5 h-8 text-xs border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100"
+                data-testid="button-go-provision-founding"
+              >
+                <Tag size={13} aria-hidden="true" />
+                <span>Provision Campaign</span>
+                <ArrowRight size={13} aria-hidden="true" />
+              </Button>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => onNavigate("sales")}
+              className="bg-blue-700 hover:bg-blue-800 text-white gap-1.5 h-8 text-xs"
+              data-testid="button-manage-sales-waitlist"
+            >
+              <Handshake size={14} aria-hidden="true" />
+              <span>Manage Sales &amp; Waitlist</span>
+              <ArrowRight size={13} aria-hidden="true" />
+            </Button>
+          </div>
         </div>
 
         {promotionsQ.error ? (
@@ -813,10 +855,16 @@ function OverviewSection({ onNavigate }: { onNavigate: (section: SectionId) => v
                 <p className="text-xs font-medium text-muted-foreground truncate">{fm.label}</p>
                 {promotionsQ.isLoading ? (
                   <Skeleton className="h-7 w-12 mt-1" />
-                ) : (
+                ) : typeof fm.value === "number" ? (
                   <p className="text-2xl font-display font-bold tabular-nums text-foreground mt-1 leading-none">
-                    {typeof fm.value === "number" ? fm.value.toLocaleString() : "—"}
+                    {fm.value.toLocaleString()}
                   </p>
+                ) : typeof fm.value === "string" ? (
+                  <p className="text-sm font-semibold text-amber-900 mt-2 leading-none">
+                    {fm.value}
+                  </p>
+                ) : (
+                  <p className="text-2xl font-display font-bold tabular-nums text-foreground mt-1 leading-none">—</p>
                 )}
                 {fm.sub && <p className="text-[11px] text-muted-foreground mt-1 truncate">{fm.sub}</p>}
               </div>

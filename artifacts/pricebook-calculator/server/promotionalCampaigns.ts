@@ -2,7 +2,7 @@ import type { Express } from "express";
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { pool } from "./db";
-import { platformCsrf, requireSuperAdmin } from "./platformSecurity";
+import { platformCsrf, requirePlatformOwner, requireRecentSignIn, requireSuperAdmin } from "./platformSecurity";
 import {
   COMMERCIAL_PLAN_CATALOG,
   FOUNDING_CAMPAIGN_KEY,
@@ -58,6 +58,7 @@ export interface ProvisionFoundingCampaignParams {
   actorUserId: number | null;
   actorName: string;
   reason: string;
+  idempotent?: boolean;
   maxQualifyingOrgs?: number;
   discountPercent?: number;
   durationMonths?: number;
@@ -75,11 +76,13 @@ export async function provisionFoundingCustomerCampaign(
   params: ProvisionFoundingCampaignParams,
 ): Promise<{
   provisioned: boolean;
+  alreadyProvisioned?: boolean;
   code?: string;
   message: string;
   campaignId?: number;
   versionId?: number;
   auditLogId?: number;
+  platformAuditLogId?: number;
 }> {
   if (params.expectedEnvironment !== params.actualEnvironment) {
     return {
@@ -131,15 +134,58 @@ export async function provisionFoundingCustomerCampaign(
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`promo-provision:${FOUNDING_CAMPAIGN_KEY}`]);
 
     const { rows: existing } = await client.query(
-      `SELECT id FROM promotional_campaigns WHERE campaign_key = $1 FOR UPDATE`,
+      `SELECT id, max_qualifying_orgs, preserve_redeemed_benefits
+         FROM promotional_campaigns
+        WHERE campaign_key = $1
+        FOR UPDATE`,
       [FOUNDING_CAMPAIGN_KEY],
     );
     if (existing.length > 0) {
+      const existingCamp = existing[0];
+      const { rows: versions } = await client.query(
+        `SELECT id, version_number, state, discount_percent, duration_months,
+                eligible_plan_ids, eligible_intervals, allow_annual_stacking
+           FROM promotional_campaign_versions
+          WHERE campaign_id = $1
+          ORDER BY version_number ASC`,
+        [existingCamp.id],
+      );
+      const v1 = versions.find((v: any) => Number(v.version_number) === 1);
+      const v1Plans = Array.isArray(v1?.eligible_plan_ids) ? [...v1.eligible_plan_ids].sort().join(",") : "";
+      const v1Intervals = Array.isArray(v1?.eligible_intervals) ? [...v1.eligible_intervals].sort().join(",") : "";
+      const matchesApprovedTerms =
+        Number(existingCamp.max_qualifying_orgs) === FOUNDING_MAX_QUALIFYING_ORGS &&
+        existingCamp.preserve_redeemed_benefits === true &&
+        Boolean(v1) &&
+        Number(v1.discount_percent) === FOUNDING_DISCOUNT_PERCENT &&
+        Number(v1.duration_months) === FOUNDING_DURATION_MONTHS &&
+        v1Plans === "growth,pro,starter" &&
+        v1Intervals === "annual,monthly" &&
+        v1.allow_annual_stacking === true;
+
       await client.query("ROLLBACK");
+      if (!matchesApprovedTerms) {
+        return {
+          provisioned: false,
+          code: "campaign_conflict",
+          message: `Existing campaign '${FOUNDING_CAMPAIGN_KEY}' (id=${existingCamp.id}) conflicts with approved terms and was not overwritten.`,
+          campaignId: existingCamp.id,
+        };
+      }
+      if (params.idempotent) {
+        return {
+          provisioned: true,
+          alreadyProvisioned: true,
+          code: "already_provisioned",
+          message: `Campaign '${FOUNDING_CAMPAIGN_KEY}' is already provisioned with approved terms (id=${existingCamp.id}).`,
+          campaignId: existingCamp.id,
+          versionId: v1?.id,
+        };
+      }
       return {
         provisioned: false,
         code: "campaign_already_exists",
-        message: `Campaign '${FOUNDING_CAMPAIGN_KEY}' already exists (id=${existing[0].id}).`,
+        message: `Campaign '${FOUNDING_CAMPAIGN_KEY}' already exists (id=${existingCamp.id}).`,
       };
     }
 
@@ -177,6 +223,27 @@ export async function provisionFoundingCustomerCampaign(
       ],
     );
 
+    const auditDetails = {
+      environment: params.actualEnvironment,
+      campaignKey: FOUNDING_CAMPAIGN_KEY,
+      campaignId: campaign.id,
+      versionId: version.id,
+      maxQualifyingOrgs: FOUNDING_MAX_QUALIFYING_ORGS,
+      discountPercent: FOUNDING_DISCOUNT_PERCENT,
+      durationMonths: FOUNDING_DURATION_MONTHS,
+      eligiblePlanIds: [...APPROVED_FOUNDING_PLAN_IDS],
+      eligibleIntervals: [...APPROVED_FOUNDING_INTERVALS],
+      allowAnnualStacking: true,
+      marketingVisible: true,
+      waitlistEnabled: true,
+      enrollmentEnabled: false,
+      redemptionEnabled: false,
+      sandboxSyncEnabled: false,
+      productionSyncEnabled: false,
+      preserveRedeemedBenefits: true,
+      reason: params.reason.trim(),
+    };
+
     const { rows: [auditRow] } = await client.query(
       `INSERT INTO promotional_audit_log (campaign_id, campaign_version_id, actor_user_id, actor_name, action, details)
        VALUES ($1, $2, $3, $4, 'campaign_provisioned', $5::jsonb)
@@ -186,28 +253,32 @@ export async function provisionFoundingCustomerCampaign(
         version.id,
         params.actorUserId,
         params.actorName,
-        JSON.stringify({
-          environment: params.actualEnvironment,
-          campaignKey: FOUNDING_CAMPAIGN_KEY,
-          maxQualifyingOrgs: FOUNDING_MAX_QUALIFYING_ORGS,
-          discountPercent: FOUNDING_DISCOUNT_PERCENT,
-          durationMonths: FOUNDING_DURATION_MONTHS,
-          waitlistEnabled: true,
-          enrollmentEnabled: false,
-          redemptionEnabled: false,
-          productionSyncEnabled: false,
-          reason: params.reason.trim(),
-        }),
+        JSON.stringify(auditDetails),
+      ],
+    );
+
+    const { rows: [platformAuditRow] } = await client.query(
+      `INSERT INTO platform_audit_logs
+         (actor_user_id, action, workspace_id, target_user_id, reason, details, outcome)
+       VALUES ($1, 'founding_campaign_provisioned', NULL, $2, $3, $4::json, 'success')
+       RETURNING id`,
+      [
+        params.actorUserId,
+        params.actorUserId,
+        params.reason.trim(),
+        JSON.stringify({ ...auditDetails, promotionalAuditLogId: auditRow.id }),
       ],
     );
 
     await client.query("COMMIT");
     return {
       provisioned: true,
+      alreadyProvisioned: false,
       message: `Provisioned approved Founding Customer campaign (${FOUNDING_MAX_QUALIFYING_ORGS} max organizations) with enrollment and redemption disabled.`,
       campaignId: campaign.id,
       versionId: version.id,
       auditLogId: auditRow.id,
+      platformAuditLogId: platformAuditRow.id,
     };
   } catch (err: any) {
     await client.query("ROLLBACK").catch(() => {});
@@ -1020,35 +1091,49 @@ export async function reviewFoundingReinstatement(params: {
 }
 
 export function registerPromotionalCampaignRoutes(app: Express) {
-  // Authenticated Platform Super Admin: Provision approved Founding Customer campaign (no Stripe mutations, no launch-flag changes)
-  app.post("/api/platform-admin/promotions/provision-founding", requireSuperAdmin, platformCsrf, async (req, res) => {
-    try {
-      const schema = z.object({
-        expectedEnvironment: z.enum(["development", "production"]),
-        reason: z.string().trim().min(10).max(500),
-      }).strict();
-      const parsed = schema.safeParse(req.body);
-      if (!parsed.success) {
-        return res.status(400).json({ message: parsed.error.errors[0]?.message ?? "Invalid provisioning request." });
+  // Canonical Platform Owner: Provision approved Founding Customer campaign (no Stripe mutations, no launch-flag changes)
+  app.post(
+    "/api/platform-admin/promotions/provision-founding",
+    requirePlatformOwner,
+    platformCsrf,
+    requireRecentSignIn,
+    async (req, res) => {
+      try {
+        const schema = z.object({
+          expectedEnvironment: z.enum(["development", "production"]),
+          reason: z.string().trim().min(10, "Administrative reason must be at least 10 characters.").max(500),
+          confirmProvisioning: z.literal(true, {
+            errorMap: () => ({ message: "Explicit provisioning confirmation is required." }),
+          }),
+          acknowledgeLaunchControlsUnchanged: z.literal(true, {
+            errorMap: () => ({ message: "You must acknowledge that provisioning does not open public registration or activate billing." }),
+          }),
+        }).strict();
+        const parsed = schema.safeParse(req.body);
+        if (!parsed.success) {
+          return res.status(400).json({ message: parsed.error.errors[0]?.message ?? "Invalid provisioning request." });
+        }
+        const { resolveInquiryEnvironment } = await import("./salesInquiries");
+        const actualEnvironment = resolveInquiryEnvironment();
+        const result = await provisionFoundingCustomerCampaign({
+          expectedEnvironment: parsed.data.expectedEnvironment,
+          actualEnvironment,
+          actorUserId: req.user?.id ?? null,
+          actorName: req.user?.name ?? "Platform Owner",
+          reason: parsed.data.reason,
+          idempotent: true,
+        });
+        if (!result.provisioned) {
+          const status =
+            result.code === "campaign_conflict" || result.code === "campaign_already_exists" ? 409 : 400;
+          return res.status(status).json(result);
+        }
+        return res.status(result.alreadyProvisioned ? 200 : 201).json(result);
+      } catch (err: any) {
+        return res.status(500).json({ message: "Unable to provision Founding Customer campaign." });
       }
-      const { resolveInquiryEnvironment } = await import("./salesInquiries");
-      const actualEnvironment = resolveInquiryEnvironment();
-      const result = await provisionFoundingCustomerCampaign({
-        expectedEnvironment: parsed.data.expectedEnvironment,
-        actualEnvironment,
-        actorUserId: req.user?.id ?? null,
-        actorName: req.user?.name ?? "Platform Admin",
-        reason: parsed.data.reason,
-      });
-      if (!result.provisioned) {
-        const status = result.code === "campaign_already_exists" ? 409 : 400;
-        return res.status(status).json(result);
-      }
-      return res.status(201).json(result);
-    } catch (err: any) {
-      return res.status(500).json({ message: "Unable to provision Founding Customer campaign." });
-    }
-  });
+    },
+  );
 
   // Authenticated Platform Super Admin: Reconcile persisted Founding Customer capacity (preserves immutable version history)
   app.post("/api/platform-admin/promotions/:id/reconcile-capacity", requireSuperAdmin, platformCsrf, async (req, res) => {
@@ -1080,14 +1165,20 @@ export function registerPromotionalCampaignRoutes(app: Express) {
     }
   });
 
-  // Platform Super Admin: Full promotional campaign overview, versions, provider mappings, enrollments & test-mode analytics
-  app.get("/api/platform-admin/promotions", requireSuperAdmin, async (_req, res) => {
+  // Platform Super Admin: Full promotional campaign overview, versions, provider mappings, enrollments & authoritative launch/campaign state
+  app.get("/api/platform-admin/promotions", requireSuperAdmin, async (req, res) => {
     try {
       const { rows: campaigns } = await pool.query(`SELECT * FROM promotional_campaigns ORDER BY id ASC`);
       const { rows: versions } = await pool.query(`SELECT * FROM promotional_campaign_versions ORDER BY campaign_id ASC, version_number DESC`);
       const { rows: mappings } = await pool.query(`SELECT * FROM promotional_provider_mappings ORDER BY id DESC`);
       const { rows: enrollments } = await pool.query(`SELECT id, campaign_id, campaign_version_id, organization_key, workspace_id, inquiry_id, state, plan_id, billing_interval, additional_tenants, invitation_expires_at, reservation_expires_at, stripe_subscription_id, promo_starts_at, promo_expires_at, standard_amount_cents, discount_amount_cents, net_amount_cents, created_at, updated_at FROM promotional_enrollments ORDER BY created_at DESC LIMIT 200`);
-      const { rows: audit } = await pool.query(`SELECT * FROM promotional_audit_log ORDER BY created_at DESC LIMIT 100`);
+      const { rows: auditRows } = await pool.query(`SELECT * FROM promotional_audit_log ORDER BY created_at DESC LIMIT 100`);
+      const { rows: [launchRow] } = await pool.query(
+        `SELECT public_registration_open, public_waitlist_open, customer_checkout_enabled,
+                live_billing_enabled, production_enforcement_enabled
+           FROM billing_launch_state
+          WHERE id = 1`,
+      );
 
       const { resolveInquiryEnvironment } = await import("./salesInquiries");
       const currentEnv = resolveInquiryEnvironment();
@@ -1103,12 +1194,29 @@ export function registerPromotionalCampaignRoutes(app: Express) {
       const redeemed = enrollments.filter((e: any) => e.state === "redeemed");
       const pendingReservations = enrollments.filter((e: any) => ["reserved", "checkout_pending", "reconciliation_required"].includes(e.state));
       const invited = enrollments.filter((e: any) => e.state === "invited");
-      const primary = campaigns.find((c: any) => c.campaign_key === FOUNDING_CAMPAIGN_KEY) ?? campaigns[0];
-      const maxOrgs = resolveEffectiveCampaignMaxOrgs(
-        primary?.campaign_key ?? FOUNDING_CAMPAIGN_KEY,
-        primary?.max_qualifying_orgs,
+      const foundingCampaign = campaigns.find((c: any) => c.campaign_key === FOUNDING_CAMPAIGN_KEY) ?? null;
+      const foundingProvisioned = Boolean(foundingCampaign);
+      const persistedMaxOrgs = foundingCampaign
+        ? resolveEffectiveCampaignMaxOrgs(FOUNDING_CAMPAIGN_KEY, foundingCampaign.max_qualifying_orgs)
+        : null;
+      const remainingCapacity =
+        persistedMaxOrgs !== null ? Math.max(0, persistedMaxOrgs - redeemed.length - pendingReservations.length) : null;
+
+      const publicRegistrationOpen = Boolean(launchRow?.public_registration_open);
+      const globalPublicWaitlistOpen = Boolean(launchRow?.public_waitlist_open);
+      const customerCheckoutEnabled = Boolean(launchRow?.customer_checkout_enabled);
+      const liveBillingEnabled = Boolean(launchRow?.live_billing_enabled);
+      const productionEnforcementEnabled = Boolean(launchRow?.production_enforcement_enabled);
+      const campaignWaitlistEnabled = Boolean(foundingCampaign?.waitlist_enabled);
+      const effectivePublicWaitlistOpen = Boolean(
+        foundingCampaign &&
+          foundingCampaign.lifecycle_state === "approved" &&
+          campaignWaitlistEnabled &&
+          globalPublicWaitlistOpen,
       );
-      const remainingCapacity = Math.max(0, maxOrgs - redeemed.length - pendingReservations.length);
+
+      const envDisplay = currentEnv === "production" ? "Production" : "Development";
+      const billingStatusLabel = liveBillingEnabled ? "Live Billing Active" : "Inactive / Test Mode";
 
       const totalWaitlist = Number(waitlistStats?.total_waitlist ?? 0);
       const standardValueCents = redeemed.reduce((s: number, e: any) => s + Number(e.standard_amount_cents ?? 0), 0);
@@ -1116,19 +1224,49 @@ export function registerPromotionalCampaignRoutes(app: Express) {
       const netContractedCents = redeemed.reduce((s: number, e: any) => s + Number(e.net_amount_cents ?? 0), 0);
 
       res.json({
-        environmentLabel: "TEST MODE / SANDBOX — Not live commercial revenue",
+        applicationEnvironment: currentEnv,
+        environmentLabel: `${envDisplay} — Billing ${billingStatusLabel}`,
+        billingState: {
+          mode: liveBillingEnabled ? "live" : "test_inactive",
+          label: billingStatusLabel,
+          publicRegistrationOpen,
+          publicWaitlistOpen: globalPublicWaitlistOpen,
+          customerCheckoutEnabled,
+          liveBillingEnabled,
+          productionEnforcementEnabled,
+        },
+        foundingStatus: {
+          provisioned: foundingProvisioned,
+          campaignId: foundingCampaign?.id ?? null,
+          campaignKey: FOUNDING_CAMPAIGN_KEY,
+          lifecycleState: foundingCampaign?.lifecycle_state ?? null,
+          marketingVisible: Boolean(foundingCampaign?.marketing_visible),
+          campaignWaitlistEnabled,
+          globalPublicWaitlistOpen,
+          effectivePublicWaitlistOpen,
+          enrollmentEnabled: Boolean(foundingCampaign?.enrollment_enabled),
+          redemptionEnabled: Boolean(foundingCampaign?.redemption_enabled),
+          sandboxSyncEnabled: Boolean(foundingCampaign?.sandbox_sync_enabled),
+          productionSyncEnabled: Boolean(foundingCampaign?.production_sync_enabled),
+          preserveRedeemedBenefits: Boolean(foundingCampaign?.preserve_redeemed_benefits),
+          plannedMaxQualifyingOrgs: FOUNDING_MAX_QUALIFYING_ORGS,
+          persistedMaxQualifyingOrgs: persistedMaxOrgs,
+          remainingCapacity,
+        },
+        canProvisionFounding: Boolean(req.user?.isPlatformOwner && !foundingProvisioned),
         campaigns,
         versions,
         mappings,
         enrollments,
-        audit,
+        audit: auditRows,
         analytics: {
           totalWaitlistInquiries: totalWaitlist,
           qualifiedOrganizations: Number(waitlistStats?.qualified_orgs ?? 0),
           invitedOrganizations: invited.length,
           pendingReservations: pendingReservations.length,
           redeemedMemberships: redeemed.length,
-          maxQualifyingOrgs: maxOrgs,
+          maxQualifyingOrgs: persistedMaxOrgs ?? FOUNDING_MAX_QUALIFYING_ORGS,
+          plannedMaxQualifyingOrgs: FOUNDING_MAX_QUALIFYING_ORGS,
           remainingCapacity,
           waitlistToPaidConversionPct: totalWaitlist > 0 ? Number(((redeemed.length / totalWaitlist) * 100).toFixed(2)) : 0,
           byInterval: {
@@ -1143,7 +1281,7 @@ export function registerPromotionalCampaignRoutes(app: Express) {
           standardSubscriptionValueCents: standardValueCents,
           promotionalDiscountsGrantedCents: discountGrantedCents,
           contractedNetValueCents: netContractedCents,
-          actualCollectedRevenueCents: 0, // Explicitly separated from contracted & sandbox figures
+          actualCollectedRevenueCents: 0, // Explicitly separated from contracted & simulated figures
           oneTimeOnboardingRevenueCents: 0,
           upcomingExpirations: redeemed
             .filter((e: any) => e.promo_expires_at)

@@ -74,6 +74,17 @@ export const requireSuperAdmin: RequestHandler = (req, res, next) => {
   next();
 };
 
+export const requirePlatformOwner: RequestHandler = (req, res, next) => {
+  if (!req.isAuthenticated() || !req.user) return res.status(401).json({ message: "Sign in required." });
+  if (req.user.platformRole !== "super_admin" || req.user.appStatus !== "active" || req.user.isPlatformOwner !== true) {
+    return res.status(403).json({
+      code: "platform_owner_required",
+      message: "Canonical Platform Owner access is required for this operation.",
+    });
+  }
+  next();
+};
+
 export const platformCsrf: RequestHandler = (req, res, next) => {
   if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
   const expected = req.session.platformCsrf;
