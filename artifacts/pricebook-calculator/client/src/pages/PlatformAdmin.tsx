@@ -1450,6 +1450,13 @@ export default function PlatformAdmin() {
     queryKey: ["platform-admin", "/support"], queryFn: () => paGet("/support"),
     refetchInterval: 15_000, refetchOnWindowFocus: false, staleTime: 0,
   });
+  const runtimeCtx = useQuery<{ environment: "development" | "production" }>({
+    queryKey: ["platform-admin", "/runtime-context"],
+    queryFn: () => paGet("/runtime-context"),
+    refetchOnWindowFocus: true,
+    staleTime: 30_000,
+  });
+  const runtimeEnv = runtimeCtx.data?.environment ?? null;
   const session = support.data?.session ?? null;
   const canUseApp = user?.appStatus === "active" && user?.workspace?.status !== "suspended" && user?.workspace?.onboardingStatus === "complete";
   const activeSectionMeta = SECTIONS.find((s) => s.id === section) ?? SECTIONS[0];
@@ -1640,6 +1647,25 @@ export default function PlatformAdmin() {
               <h1 className="font-display text-sm sm:text-base font-semibold tracking-tight truncate">
                 {activeSectionMeta.label}
               </h1>
+              <span
+                className={clsx(
+                  "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider shrink-0",
+                  runtimeEnv === "production"
+                    ? "border-red-600 bg-red-600 text-white"
+                    : runtimeEnv === "development"
+                      ? "border-slate-700 bg-slate-900 text-white"
+                      : "border-amber-500 bg-amber-100 text-amber-950",
+                )}
+                data-testid="platform-admin-env-badge"
+                aria-label={`Application environment: ${runtimeEnv ? runtimeEnv.toUpperCase() : "UNKNOWN"}`}
+              >
+                {runtimeEnv === "production" ? (
+                  <AlertTriangle size={11} aria-hidden="true" />
+                ) : (
+                  <ShieldCheck size={11} aria-hidden="true" />
+                )}
+                <span>{runtimeEnv ? runtimeEnv.toUpperCase() : "ENV UNKNOWN"}</span>
+              </span>
             </div>
           </div>
 

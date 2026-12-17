@@ -2,6 +2,7 @@ import { Router, type Express, type Request } from "express";
 import { randomUUID } from "node:crypto";
 import { clerkClient } from "@clerk/express";
 import { z } from "zod";
+import { resolveInquiryEnvironment } from "./salesInquiries";
 import { pool } from "./db";
 import { storage } from "./storage";
 import { ServiceTitanAPI } from "./servicetitan";
@@ -73,6 +74,10 @@ export function registerPlatformAdmin(app: Express) {
   router.get("/csrf", (req, res) => {
     req.session.platformCsrf ||= csrfToken();
     res.json({ token: req.session.platformCsrf });
+  });
+  router.get("/runtime-context", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ environment: resolveInquiryEnvironment() });
   });
   router.get("/overview", async (_req, res) => {
     const { rows } = await pool.query(`SELECT

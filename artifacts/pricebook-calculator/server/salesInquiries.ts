@@ -159,6 +159,25 @@ export function csvSafeCell(value: unknown): string {
   return str;
 }
 
+function formatCsvIsoUtc(value: unknown): string {
+  if (value === null || value === undefined || value === "") return "";
+  const d = value instanceof Date ? value : new Date(String(value));
+  return Number.isNaN(d.getTime()) ? String(value) : d.toISOString();
+}
+
+function formatCsvInquiryType(raw: unknown): string {
+  if (raw === "founding_customer") return "Founding Customer Waitlist";
+  if (raw === "enterprise") return "Enterprise / PE";
+  if (raw === "consultant_partner") return "Consultant Partner";
+  return String(raw ?? "");
+}
+
+function formatCsvInterval(raw: unknown): string {
+  if (raw === "annual") return "Annual";
+  if (raw === "monthly") return "Monthly";
+  return "";
+}
+
 export function buildInquiriesCsv(
   rows: Array<Record<string, unknown>>,
   profile: "operational" | "marketing",
@@ -180,9 +199,9 @@ export function buildInquiriesCsv(
           "ServiceTitan Tenants",
           "Operational Consent",
           "Marketing Consent",
-          "Consent Recorded At",
+          "Consent Recorded At (UTC)",
           "Disclosure Version",
-          "Submitted At",
+          "Submitted At (UTC)",
         ]
       : [
           "Inquiry ID",
@@ -202,12 +221,12 @@ export function buildInquiriesCsv(
           "Requirements",
           "Operational Consent",
           "Marketing Consent",
-          "Consent Recorded At",
+          "Consent Recorded At (UTC)",
           "Disclosure Version",
           "Duplicate Count",
-          "Last Duplicate At",
-          "Submitted At",
-          "Updated At",
+          "Last Duplicate At (UTC)",
+          "Submitted At (UTC)",
+          "Updated At (UTC)",
         ];
 
   const lines: string[] = [headers.map(csvSafeCell).join(",")];
@@ -229,7 +248,7 @@ export function buildInquiriesCsv(
         ? [
             r.id,
             r.environment,
-            r.inquiry_type,
+            formatCsvInquiryType(r.inquiry_type),
             stage,
             r.first_name,
             r.last_name,
@@ -237,18 +256,18 @@ export function buildInquiriesCsv(
             r.company_name,
             r.job_title ?? "",
             planLabel,
-            r.preferred_interval ?? "",
+            formatCsvInterval(r.preferred_interval),
             r.tenant_count_label ?? "",
             r.contact_consent ? "Yes" : "No",
             r.marketing_consent ? "Yes" : "No",
-            r.consent_recorded_at ?? "",
+            formatCsvIsoUtc(r.consent_recorded_at),
             r.disclosure_version ?? "",
-            r.created_at ?? "",
+            formatCsvIsoUtc(r.created_at),
           ]
         : [
             r.id,
             r.environment,
-            r.inquiry_type,
+            formatCsvInquiryType(r.inquiry_type),
             stage,
             r.first_name,
             r.last_name,
@@ -257,18 +276,18 @@ export function buildInquiriesCsv(
             r.job_title ?? "",
             r.annual_revenue_range ?? "",
             planLabel,
-            r.preferred_interval ?? "",
+            formatCsvInterval(r.preferred_interval),
             r.tenant_count_label ?? "",
             r.additional_pro_tenants ?? 0,
             r.requirements ?? "",
             r.contact_consent ? "Yes" : "No",
             r.marketing_consent ? "Yes" : "No",
-            r.consent_recorded_at ?? "",
+            formatCsvIsoUtc(r.consent_recorded_at),
             r.disclosure_version ?? "",
             r.duplicate_submission_count ?? 0,
-            r.last_duplicate_at ?? "",
-            r.created_at ?? "",
-            r.updated_at ?? "",
+            formatCsvIsoUtc(r.last_duplicate_at),
+            formatCsvIsoUtc(r.created_at),
+            formatCsvIsoUtc(r.updated_at),
           ];
     lines.push(cols.map(csvSafeCell).join(","));
   }
@@ -278,6 +297,37 @@ export function buildInquiriesCsv(
 export type InquiryEnvironment = "development" | "production";
 
 export const PUBLIC_WAITLIST_DISCLOSURE_VERSION = "2026-04-prelaunch-v1" as const;
+export const PRODUCTION_WAITLIST_OPEN_PHRASE = "OPEN PRODUCTION PUBLIC WAITLIST" as const;
+
+export interface ProductionWaitlistReadiness {
+  ready: boolean;
+  blockers: string[];
+}
+
+/**
+ * Server-authoritative Gate A readiness check for opening the PRODUCTION public waitlist.
+ * Fails closed whenever dedicated rate-limit secret, explicit proxy hop configuration,
+ * or explicit production privacy/notification readiness verification is unresolved.
+ */
+export function evaluateProductionWaitlistReadiness(
+  env: NodeJS.ProcessEnv = process.env,
+): ProductionWaitlistReadiness {
+  const blockers: string[] = [];
+  const dedicatedSecret = env.PUBLIC_INQUIRY_RATE_LIMIT_SECRET?.trim() ?? "";
+  if (dedicatedSecret.length < MIN_RATE_LIMIT_SECRET_BYTES) {
+    blockers.push("Dedicated PUBLIC_INQUIRY_RATE_LIMIT_SECRET is not configured.");
+  }
+  const proxyHopsRaw = env.PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS?.trim() ?? "";
+  if (!/^\d+$/.test(proxyHopsRaw) || Number(proxyHopsRaw) < 1 || Number(proxyHopsRaw) > 5) {
+    blockers.push("Explicit production PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS topology is not configured.");
+  }
+  if (env.PRODUCTION_WAITLIST_READINESS_VERIFIED !== "true") {
+    blockers.push(
+      "Production privacy disclosure, retention policy, and notification policy readiness have not been explicitly verified.",
+    );
+  }
+  return { ready: blockers.length === 0, blockers };
+}
 export const PUBLIC_INQUIRY_MAX_BODY_BYTES = 16 * 1024; // 16 KB
 export const DEFAULT_RATE_WINDOW_SECONDS = 15 * 60; // 15 minutes
 export const DEFAULT_RATE_MAX_PER_IP = 5;
@@ -1215,6 +1265,7 @@ export function registerSalesInquiries(app: Express) {
       return res.json({
         availability,
         canManageWaitlistAvailability: Boolean(req.user?.isPlatformOwner),
+        productionReadiness: evaluateProductionWaitlistReadiness(),
         audit,
       });
     } catch {
@@ -1241,6 +1292,7 @@ export function registerSalesInquiries(app: Express) {
             confirmChange: z.literal(true, {
               errorMap: () => ({ message: "Explicit confirmation is required before changing waitlist availability." }),
             }),
+            productionConfirmPhrase: z.string().optional(),
           })
           .strict();
         const parsed = schema.safeParse(req.body);
@@ -1256,6 +1308,25 @@ export function registerSalesInquiries(app: Express) {
             code: "environment_mismatch",
             message: `Target environment mismatch: expected '${parsed.data.expectedEnvironment}', runtime is '${environment}'.`,
           });
+        }
+
+        // Stronger PRODUCTION opening safeguards (Phase 6G.11C Section 13):
+        // Closing production NEVER requires the opening phrase or readiness gate so mistaken openings can be closed immediately.
+        if (environment === "production" && parsed.data.publicWaitlistOpen === true) {
+          if (parsed.data.productionConfirmPhrase !== PRODUCTION_WAITLIST_OPEN_PHRASE) {
+            return res.status(400).json({
+              code: "production_confirmation_phrase_required",
+              message: `Opening the PRODUCTION public waitlist requires the exact confirmation phrase: ${PRODUCTION_WAITLIST_OPEN_PHRASE}`,
+            });
+          }
+          const readiness = evaluateProductionWaitlistReadiness();
+          if (!readiness.ready) {
+            return res.status(409).json({
+              code: "production_readiness_incomplete",
+              message: "Production public waitlist cannot be opened until Gate A readiness prerequisites are verified.",
+              blockers: readiness.blockers,
+            });
+          }
         }
 
         let unchanged = false;
@@ -1560,6 +1631,7 @@ export function registerSalesInquiries(app: Express) {
       return res.json({
         environment,
         canManageWaitlistAvailability: Boolean(req.user?.isPlatformOwner),
+        productionReadiness: evaluateProductionWaitlistReadiness(),
         availability,
         availabilityAudit: availabilityAuditRes.rows,
         counts: {
@@ -1911,14 +1983,27 @@ export function registerSalesInquiries(app: Express) {
         stage: d.stage === "all" ? undefined : d.stage,
         plan: d.plan === "all" ? undefined : d.plan,
         interval: d.interval === "all" ? undefined : d.interval,
-        marketingConsent:
-          d.marketingConsent === "all"
-            ? undefined
-            : d.exportProfile === "marketing" && d.marketingConsent === undefined
-              ? true
-              : d.marketingConsent,
+        marketingConsent: d.marketingConsent === "all" ? undefined : d.marketingConsent,
         q: d.q,
       });
+
+      // Unconditional server-side consent enforcement for Marketing-Safe exports (Phase 6G.11C Section 5):
+      // ONLY records with explicit affirmative marketing_consent IS TRUE may be exported.
+      // Conflicting filters (e.g. marketingConsent=false) intersect rather than broaden the set (returning 0 rows).
+      const effectiveClause =
+        d.exportProfile === "marketing"
+          ? `${clause} AND marketing_consent IS TRUE`
+          : clause;
+      const auditedScope =
+        d.exportProfile === "marketing"
+          ? {
+              ...normalizedScope,
+              marketingConsent:
+                normalizedScope.marketingConsent === "not_opted_in"
+                  ? "conflicting_filter_zero_rows"
+                  : "opted_in_enforced",
+            }
+          : normalizedScope;
 
       const { rows } = await pool.query(
         `SELECT id, environment, inquiry_type, status, qualification_status,
@@ -1928,7 +2013,7 @@ export function registerSalesInquiries(app: Express) {
                 contact_consent, marketing_consent, consent_recorded_at, disclosure_version,
                 duplicate_submission_count, last_duplicate_at, created_at, updated_at
            FROM sales_inquiries
-           ${clause}
+           ${effectiveClause}
           ORDER BY created_at DESC
           LIMIT 2000`,
         params,
@@ -1947,7 +2032,7 @@ export function registerSalesInquiries(app: Express) {
           JSON.stringify({
             environment,
             exportProfile: d.exportProfile,
-            scope: normalizedScope,
+            scope: auditedScope,
             exportedCount: rows.length,
           }),
         ],

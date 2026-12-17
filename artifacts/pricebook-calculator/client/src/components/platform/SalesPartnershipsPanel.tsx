@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   RefreshCw,
@@ -13,12 +13,27 @@ import {
   Clock,
   MessageSquarePlus,
   Sparkles,
+  ChevronDown,
+  ChevronRight,
+  AlertTriangle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { paGet, paSend, paDownloadCsv, fmtDate, errorText } from "@/lib/platformAdmin";
+import {
+  buildProspectTimelineNewestFirst,
+  getInternalNotesNewestFirst,
+} from "@shared/prospectTimeline";
 
 type FoundingStage =
   | "seat_requested"
@@ -93,6 +108,11 @@ interface WaitlistAvailability {
   };
 }
 
+interface ProductionWaitlistReadiness {
+  ready: boolean;
+  blockers: string[];
+}
+
 interface AvailabilityAuditRow {
   id: number;
   actor_user_id: number | null;
@@ -118,6 +138,7 @@ interface PipelineMetrics {
 interface InquiriesResponse {
   environment?: "development" | "production";
   canManageWaitlistAvailability?: boolean;
+  productionReadiness?: ProductionWaitlistReadiness;
   availability?: WaitlistAvailability;
   availabilityAudit?: AvailabilityAuditRow[];
   counts?: {
@@ -130,6 +151,8 @@ interface InquiriesResponse {
   inquiries: SalesInquiryRow[];
   audit: SalesInquiryAuditRow[];
 }
+
+const PRODUCTION_OPEN_PHRASE = "OPEN PRODUCTION PUBLIC WAITLIST";
 
 const LEGACY_STATUS_LABELS: Record<SalesInquiryRow["status"], string> = {
   new: "New",
@@ -199,8 +222,8 @@ export default function SalesPartnershipsPanel() {
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<number | null>(null);
 
-  // Founding Customer stage transition state
-  const [transitionReason, setTransitionReason] = useState("");
+  // Individual prospect transition state (strictly isolated from global waitlist availability)
+  const [prospectTransitionReason, setProspectTransitionReason] = useState("");
   const [transitioning, setTransitioning] = useState(false);
   const [transitionMessage, setTransitionMessage] = useState<string | null>(null);
 
@@ -215,9 +238,12 @@ export default function SalesPartnershipsPanel() {
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
 
-  // Waitlist availability control state
-  const [availabilityReason, setAvailabilityReason] = useState("");
+  // Global waitlist availability controls (collapsed by default — Section 12)
+  const [showAvailabilityControls, setShowAvailabilityControls] = useState(false);
+  const [globalAvailabilityReason, setGlobalAvailabilityReason] = useState("");
   const [confirmWaitlistChange, setConfirmWaitlistChange] = useState(false);
+  const [showProdOpenDialog, setShowProdOpenDialog] = useState(false);
+  const [prodOpenTypedPhrase, setProdOpenTypedPhrase] = useState("");
   const [togglingWaitlist, setTogglingWaitlist] = useState(false);
   const [availabilityMessage, setAvailabilityMessage] = useState<string | null>(null);
 
@@ -243,6 +269,7 @@ export default function SalesPartnershipsPanel() {
   const inquiries = q.data?.inquiries ?? [];
   const allAudit = q.data?.audit ?? [];
   const availability = q.data?.availability;
+  const productionReadiness = q.data?.productionReadiness;
   const availabilityAudit = q.data?.availabilityAudit ?? [];
   const counts = q.data?.counts ?? {
     total: inquiries.length,
@@ -261,16 +288,23 @@ export default function SalesPartnershipsPanel() {
     promotionalAllocationsCount: 0,
   };
   const selected = inquiries.find((i) => i.id === selectedId) ?? null;
-  const selectedAudit = selected ? allAudit.filter((a) => a.inquiry_id === selected.id) : [];
 
-  const targetEnv = q.data?.environment ?? availability?.environment ?? "development";
+  const targetEnv = q.data?.environment ?? availability?.environment ?? null;
   const canManageWaitlist = Boolean(q.data?.canManageWaitlistAvailability);
+
+  // Clear stale confirmation & reason values when environment or current open/closed state changes (Section 12)
+  useEffect(() => {
+    setGlobalAvailabilityReason("");
+    setConfirmWaitlistChange(false);
+    setProdOpenTypedPhrase("");
+    setShowProdOpenDialog(false);
+  }, [targetEnv, availability?.publicWaitlistOpen]);
 
   const openRow = (row: SalesInquiryRow) => {
     setSelectedId(row.id);
     setDraftStatus(row.status);
     setDraftNotes(row.internal_notes ?? "");
-    setTransitionReason("");
+    setProspectTransitionReason("");
     setTransitionMessage(null);
     setNewNoteText("");
     setNoteMessage(null);
@@ -280,7 +314,7 @@ export default function SalesPartnershipsPanel() {
   const handleFoundingTransition = async (nextStage: FoundingStage) => {
     if (!selected) return;
     const currentStage = (selected.acquisition_stage ?? "seat_requested") as FoundingStage;
-    const trimmedReason = transitionReason.trim();
+    const trimmedReason = prospectTransitionReason.trim();
     if (requiresReason(currentStage, nextStage) && trimmedReason.length < 5) {
       setTransitionMessage(
         `Enter an administrative reason (at least 5 characters) before moving this prospect to ${FOUNDING_STAGE_LABELS[nextStage]}.`,
@@ -295,7 +329,7 @@ export default function SalesPartnershipsPanel() {
         reason: trimmedReason || undefined,
         expectedUpdatedAt: selected.updated_at,
       });
-      setTransitionReason("");
+      setProspectTransitionReason("");
       setTransitionMessage(
         res.unchanged
           ? `Prospect is already in ${FOUNDING_STAGE_LABELS[nextStage]}.`
@@ -321,7 +355,7 @@ export default function SalesPartnershipsPanel() {
     try {
       await paSend("POST", `/inquiries/${selected.id}/notes`, { note: trimmed });
       setNewNoteText("");
-      setNoteMessage("Internal note appended to prospect timeline with author attribution.");
+      setNoteMessage("Internal note appended with author attribution.");
       await qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
     } catch (e) {
       setNoteMessage(errorText(e));
@@ -349,10 +383,14 @@ export default function SalesPartnershipsPanel() {
     }
   };
 
-  const handleToggleWaitlist = async (nextOpen: boolean) => {
-    const trimmed = availabilityReason.trim();
+  const submitWaitlistAvailability = async (nextOpen: boolean, prodPhrase?: string) => {
+    if (!targetEnv) {
+      setAvailabilityMessage("Server environment is unknown. Reload before modifying waitlist availability.");
+      return;
+    }
+    const trimmed = globalAvailabilityReason.trim();
     if (trimmed.length < 5) {
-      setAvailabilityMessage("Enter a brief audit reason (at least 5 characters) before changing waitlist availability.");
+      setAvailabilityMessage("Enter a global waitlist audit reason (at least 5 characters).");
       return;
     }
     if (!confirmWaitlistChange) {
@@ -362,22 +400,28 @@ export default function SalesPartnershipsPanel() {
     setTogglingWaitlist(true);
     setAvailabilityMessage(null);
     try {
+      const payload: Record<string, unknown> = {
+        publicWaitlistOpen: nextOpen,
+        expectedEnvironment: targetEnv,
+        reason: trimmed,
+        confirmChange: true,
+      };
+      if (targetEnv === "production" && nextOpen) {
+        payload.productionConfirmPhrase = prodPhrase ?? "";
+      }
       const res = await paSend<{ unchanged?: boolean; platformAuditLogId?: number | null }>(
         "PATCH",
         "/waitlist/availability",
-        {
-          publicWaitlistOpen: nextOpen,
-          expectedEnvironment: targetEnv,
-          reason: trimmed,
-          confirmChange: true,
-        },
+        payload,
       );
-      setAvailabilityReason("");
+      setGlobalAvailabilityReason("");
       setConfirmWaitlistChange(false);
+      setProdOpenTypedPhrase("");
+      setShowProdOpenDialog(false);
       setAvailabilityMessage(
         res.unchanged
-          ? `Public waitlist in ${targetEnv} was already ${nextOpen ? "Open" : "Closed"} (no duplicate audit recorded).`
-          : `Public waitlist set to ${nextOpen ? "Open" : "Closed"} in ${targetEnv} and audited${res.platformAuditLogId ? ` (Platform Audit #${res.platformAuditLogId})` : ""}. Other commercial launch flags remain unchanged.`,
+          ? `Global public waitlist in ${targetEnv} was already ${nextOpen ? "Open" : "Closed"} (no duplicate audit recorded).`
+          : `Global public waitlist set to ${nextOpen ? "Open" : "Closed"} in ${targetEnv} and audited${res.platformAuditLogId ? ` (Platform Audit #${res.platformAuditLogId})` : ""}. Other commercial launch flags remain unchanged.`,
       );
       await qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
     } catch (e) {
@@ -385,6 +429,16 @@ export default function SalesPartnershipsPanel() {
     } finally {
       setTogglingWaitlist(false);
     }
+  };
+
+  const handleGlobalAvailabilityClick = () => {
+    const nextOpen = !availability?.publicWaitlistOpen;
+    if (targetEnv === "production" && nextOpen) {
+      setProdOpenTypedPhrase("");
+      setShowProdOpenDialog(true);
+      return;
+    }
+    void submitWaitlistAvailability(nextOpen);
   };
 
   const handleExportCsv = async () => {
@@ -408,7 +462,7 @@ export default function SalesPartnershipsPanel() {
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      setExportMessage(`Exported ${filename} (${targetEnv}, ${exportProfile} profile) and recorded audit log.`);
+      setExportMessage(`Exported ${filename} (${targetEnv ?? "unknown"}, ${exportProfile} profile) and recorded audit log.`);
       setShowExportPanel(false);
     } catch (e) {
       setExportMessage(errorText(e));
@@ -420,17 +474,19 @@ export default function SalesPartnershipsPanel() {
   const selectedStage = selected?.inquiry_type === "founding_customer"
     ? ((selected.acquisition_stage ?? "seat_requested") as FoundingStage)
     : null;
+  const selectedTimeline = selected ? buildProspectTimelineNewestFirst(selected, allAudit) : [];
+  const selectedNotes = selected ? getInternalNotesNewestFirst(selected.id, allAudit) : [];
 
   return (
     <div className="space-y-4" data-testid="sales-partnerships-panel">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
+        <div className="min-w-0">
           <h2 className="text-lg font-semibold">Sales &amp; Waitlist</h2>
           <p className="text-xs text-muted-foreground">
             Environment-scoped Founding Customer acquisition pipeline, Enterprise inquiries, and Consultant Partner applications. Qualifying or approving a prospect never creates an account, workspace, or promotional allocation.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <Button
             size="sm"
             variant="outline"
@@ -452,33 +508,36 @@ export default function SalesPartnershipsPanel() {
       {/* Safe Environment-Scoped CSV Export Confirmation Panel */}
       {showExportPanel && (
         <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-4 space-y-3" data-testid="csv-export-panel">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-sm font-semibold text-foreground">Safe Environment-Scoped CSV Export</h3>
-              <p className="text-xs text-muted-foreground">
-                Scoped strictly to <strong className="uppercase">{targetEnv}</strong> with active filters applied ({inquiries.length} matching unique prospect{inquiries.length === 1 ? "" : "s"}). Formula-injection protected; hashes and credentials excluded; export event audited without storing PII.
+          <div className="space-y-1">
+            <h3 className="text-sm font-semibold text-foreground">Safe Environment-Scoped CSV Export</h3>
+            <p className="text-xs text-muted-foreground">
+              Scoped strictly to <strong className="uppercase">{targetEnv ?? "UNKNOWN"}</strong> with active filters applied ({inquiries.length} matching unique prospect{inquiries.length === 1 ? "" : "s"} currently displayed). Timestamps are exported in ISO 8601 UTC; formula injection is neutralized; hashes and credentials are excluded; export activity is audited without storing exported PII.
+            </p>
+            {exportProfile === "marketing" && (
+              <p className="text-xs font-medium text-blue-950 bg-blue-100/80 border border-blue-200 rounded-md px-2.5 py-1.5">
+                Marketing-Safe exports are unconditionally restricted server-side to contacts with affirmative marketing consent (operational consent never substitutes; internal notes and customer requirements are excluded). Exporting a contact does not imply eligibility for every marketing channel or campaign.
               </p>
-            </div>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-3">
             <Select value={exportProfile} onValueChange={(v) => setExportProfile(v as "operational" | "marketing")}>
-              <SelectTrigger className="w-[290px] h-9 bg-background text-xs" data-testid="select-export-profile">
+              <SelectTrigger className="w-full sm:w-[320px] h-9 bg-background text-xs" data-testid="select-export-profile">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="operational">Operational Review Export (excludes hashes &amp; notes)</SelectItem>
-                <SelectItem value="marketing">Marketing-Safe Export (marketing opt-in only, no notes)</SelectItem>
+                <SelectItem value="operational">Operational Review Export (active filters, no hashes/notes)</SelectItem>
+                <SelectItem value="marketing">Marketing-Safe Export (affirmative marketing consent only)</SelectItem>
               </SelectContent>
             </Select>
             <Button
               type="button"
               size="sm"
-              disabled={exporting}
+              disabled={exporting || !targetEnv}
               onClick={handleExportCsv}
               className="gap-1.5"
               data-testid="button-confirm-export-csv"
             >
-              <Download size={14} /> {exporting ? "Exporting..." : `Confirm & Download (${targetEnv})`}
+              <Download size={14} /> {exporting ? "Exporting..." : `Confirm & Download (${targetEnv ?? "unknown"})`}
             </Button>
             <Button type="button" size="sm" variant="ghost" onClick={() => setShowExportPanel(false)}>
               Cancel
@@ -492,18 +551,18 @@ export default function SalesPartnershipsPanel() {
         </p>
       )}
 
-      {/* Independent Public Waitlist Availability & Environment Summary */}
+      {/* Compact, Always-Visible Global Availability Status + Collapsible Mutation Controls (Section 12) */}
       <div className="rounded-xl border border-border bg-card p-4 space-y-3" data-testid="waitlist-availability-card">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <ShieldCheck size={16} className="text-blue-700" aria-hidden="true" />
-            <h3 className="text-sm font-semibold">Public Waitlist Availability &amp; Environment Scope</h3>
+          <div className="flex items-center gap-2 min-w-0">
+            <ShieldCheck size={16} className="text-blue-700 shrink-0" aria-hidden="true" />
+            <h3 className="text-sm font-semibold truncate">Public Waitlist Availability &amp; Environment Scope</h3>
           </div>
           <span
-            className="inline-flex items-center rounded-full border border-border bg-muted px-2.5 py-0.5 text-[11px] font-medium uppercase tracking-wide"
+            className="inline-flex items-center rounded-full border border-border bg-muted px-2.5 py-0.5 text-[11px] font-medium uppercase tracking-wide shrink-0"
             data-testid="waitlist-environment-badge"
           >
-            Environment: {targetEnv}
+            Environment: {targetEnv ?? "UNKNOWN"}
           </span>
         </div>
 
@@ -535,80 +594,120 @@ export default function SalesPartnershipsPanel() {
           </div>
         </div>
 
-        {canManageWaitlist ? (
-          <div className="space-y-2.5 rounded-lg border border-border/80 bg-muted/20 p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-semibold text-foreground">
-                Canonical Platform Owner Action (requires fresh sign-in within 10 minutes)
-              </span>
-              <span
-                className={`rounded-md px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide ${
-                  targetEnv === "production" ? "bg-blue-700 text-white" : "bg-slate-800 text-white"
-                }`}
-                data-testid="waitlist-target-env-pill"
-              >
-                Target Environment: {targetEnv}
-              </span>
+        {/* Collapsible Global Availability Mutation Section (default collapsed; separate from individual prospect actions) */}
+        <div className="rounded-lg border border-border/80 bg-muted/15">
+          <button
+            type="button"
+            onClick={() => setShowAvailabilityControls((v) => !v)}
+            className="w-full flex items-center justify-between gap-2 px-3 py-2 text-left text-xs font-semibold text-foreground hover:bg-muted/40 rounded-lg transition-colors"
+            aria-expanded={showAvailabilityControls}
+            data-testid="button-toggle-global-availability-panel"
+          >
+            <span className="flex items-center gap-1.5">
+              {showAvailabilityControls ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              Global Public Waitlist Availability Controls ({targetEnv ? targetEnv.toUpperCase() : "UNKNOWN"} — Owner Only)
+            </span>
+            <span className="text-[11px] font-normal text-muted-foreground">
+              {showAvailabilityControls ? "Hide controls" : "Collapsed to prevent accidental global changes"}
+            </span>
+          </button>
+
+          {showAvailabilityControls && (
+            <div className="border-t border-border/70 p-3 space-y-2.5" data-testid="global-availability-controls-body">
+              {canManageWaitlist && targetEnv ? (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-foreground">
+                      Global Waitlist Toggle (separate from individual prospect transitions; requires fresh sign-in)
+                    </span>
+                    <span
+                      className={`rounded-md px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide ${
+                        targetEnv === "production" ? "bg-red-600 text-white" : "bg-slate-800 text-white"
+                      }`}
+                      data-testid="waitlist-target-env-pill"
+                    >
+                      Target Environment: {targetEnv}
+                    </span>
+                  </div>
+
+                  {targetEnv === "production" && !availability?.publicWaitlistOpen && productionReadiness && !productionReadiness.ready && (
+                    <div className="rounded-md border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-950 space-y-1">
+                      <p className="font-semibold flex items-center gap-1.5">
+                        <AlertTriangle size={13} aria-hidden="true" /> Production Gate A Readiness Unresolved (Fail-Closed)
+                      </p>
+                      <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
+                        {productionReadiness.blockers.map((b) => (
+                          <li key={b}>{b}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                    <Input
+                      value={globalAvailabilityReason}
+                      onChange={(e) => setGlobalAvailabilityReason(e.target.value)}
+                      placeholder="Enter global waitlist availability reason"
+                      className="h-9 flex-1 text-xs"
+                      maxLength={500}
+                      aria-label="Global waitlist availability audit reason"
+                      data-testid="input-waitlist-reason"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={availability?.publicWaitlistOpen ? "outline" : "default"}
+                      disabled={
+                        togglingWaitlist ||
+                        !availability?.configLoaded ||
+                        globalAvailabilityReason.trim().length < 5 ||
+                        !confirmWaitlistChange
+                      }
+                      onClick={handleGlobalAvailabilityClick}
+                      className="gap-1.5 shrink-0"
+                      data-testid="button-toggle-waitlist-availability"
+                    >
+                      {availability?.publicWaitlistOpen ? (
+                        <>
+                          <Lock size={14} aria-hidden="true" /> Close Global Waitlist ({targetEnv})
+                        </>
+                      ) : (
+                        <>
+                          <Unlock size={14} aria-hidden="true" /> Open Global Waitlist ({targetEnv})
+                        </>
+                      )}
+                    </Button>
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">
+                    Required (minimum 5 characters). Applies only to global public waitlist availability, never to individual prospect records.
+                  </p>
+                  <label className="flex items-start gap-2 text-xs text-foreground cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={confirmWaitlistChange}
+                      onChange={(e) => setConfirmWaitlistChange(e.target.checked)}
+                      className="mt-0.5"
+                      data-testid="checkbox-confirm-waitlist-change"
+                    />
+                    <span>
+                      I confirm{" "}
+                      <strong>{availability?.publicWaitlistOpen ? "closing" : "opening"}</strong> the global public waitlist
+                      in <strong className="uppercase">{targetEnv}</strong>. Public registration, customer checkout, live
+                      billing, and production enforcement remain unchanged.
+                    </span>
+                  </label>
+                </>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  {!targetEnv
+                    ? "Server environment is unknown. Global waitlist controls are disabled."
+                    : "Read-only view. Only the canonical Platform Owner can open or close global public waitlist availability."}
+                </p>
+              )}
             </div>
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-              <Input
-                value={availabilityReason}
-                onChange={(e) => setAvailabilityReason(e.target.value)}
-                placeholder={`Audit reason for ${availability?.publicWaitlistOpen ? "closing" : "opening"} ${targetEnv} public waitlist (min 5 chars)...`}
-                className="h-9 flex-1 text-xs"
-                maxLength={500}
-                aria-label="Audit reason for waitlist availability change"
-                data-testid="input-waitlist-reason"
-              />
-              <Button
-                type="button"
-                size="sm"
-                variant={availability?.publicWaitlistOpen ? "outline" : "default"}
-                disabled={
-                  togglingWaitlist ||
-                  !availability?.configLoaded ||
-                  availabilityReason.trim().length < 5 ||
-                  !confirmWaitlistChange
-                }
-                onClick={() => handleToggleWaitlist(!availability?.publicWaitlistOpen)}
-                className="gap-1.5 shrink-0"
-                data-testid="button-toggle-waitlist-availability"
-              >
-                {availability?.publicWaitlistOpen ? (
-                  <>
-                    <Lock size={14} aria-hidden="true" /> Close Public Waitlist ({targetEnv})
-                  </>
-                ) : (
-                  <>
-                    <Unlock size={14} aria-hidden="true" /> Open Public Waitlist ({targetEnv})
-                  </>
-                )}
-              </Button>
-            </div>
-            <label className="flex items-start gap-2 text-xs text-foreground cursor-pointer">
-              <input
-                type="checkbox"
-                checked={confirmWaitlistChange}
-                onChange={(e) => setConfirmWaitlistChange(e.target.checked)}
-                className="mt-0.5"
-                data-testid="checkbox-confirm-waitlist-change"
-              />
-              <span>
-                I confirm{" "}
-                <strong>{availability?.publicWaitlistOpen ? "closing" : "opening"}</strong> the global public waitlist
-                in <strong className="uppercase">{targetEnv}</strong>. Public registration, customer checkout, live
-                billing, and production enforcement remain unchanged.
-              </span>
-            </label>
-          </div>
-        ) : (
-          <p className="rounded-lg border border-border/70 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
-            Read-only view. Only the canonical Platform Owner can open or close global public waitlist availability.
-          </p>
-        )}
-        <p className="text-[11px] text-muted-foreground">
-          Independent of public registration, customer checkout, live billing, and production enforcement (all remain separately controlled).
-        </p>
+          )}
+        </div>
+
         {availabilityMessage && (
           <p className="text-xs font-medium text-foreground" role="status" data-testid="waitlist-availability-message">
             {availabilityMessage}
@@ -634,13 +733,76 @@ export default function SalesPartnershipsPanel() {
         )}
       </div>
 
+      {/* Production Waitlist Opening Typed Confirmation Dialog (Section 13) */}
+      <Dialog open={showProdOpenDialog} onOpenChange={setShowProdOpenDialog}>
+        <DialogContent className="sm:max-w-lg" data-testid="dialog-prod-open-waitlist">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-red-700">
+              <AlertTriangle size={18} aria-hidden="true" /> Confirm Opening PRODUCTION Public Waitlist
+            </DialogTitle>
+            <DialogDescription>
+              This action affects the live PRODUCTION environment. Review every safeguard below before proceeding.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 text-xs">
+            <ul className="list-disc pl-5 space-y-1 text-foreground">
+              <li>Production public intake will become accessible to external visitors.</li>
+              <li>Real prospective customers may submit personal and business information.</li>
+              <li>Public registration, customer checkout, live billing, and production enforcement remain separately controlled.</li>
+              <li>All Gate A production launch prerequisites (dedicated rate-limit secret, ingress topology, privacy disclosure, and notification policy) must be verified.</li>
+            </ul>
+            {productionReadiness && !productionReadiness.ready && (
+              <div className="rounded-md border border-red-300 bg-red-50 p-2.5 text-red-900 space-y-1">
+                <p className="font-semibold">Blocked — Unresolved Production Readiness Requirements:</p>
+                <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
+                  {productionReadiness.blockers.map((b) => (
+                    <li key={b}>{b}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <div className="space-y-1.5">
+              <label className="font-medium block">
+                Type exact phrase to confirm: <span className="font-mono font-bold">{PRODUCTION_OPEN_PHRASE}</span>
+              </label>
+              <Input
+                value={prodOpenTypedPhrase}
+                onChange={(e) => setProdOpenTypedPhrase(e.target.value)}
+                placeholder={PRODUCTION_OPEN_PHRASE}
+                className="h-9 text-xs font-mono"
+                data-testid="input-prod-open-phrase"
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => setShowProdOpenDialog(false)}>
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              disabled={
+                togglingWaitlist ||
+                prodOpenTypedPhrase !== PRODUCTION_OPEN_PHRASE ||
+                !productionReadiness?.ready
+              }
+              onClick={() => void submitWaitlistAvailability(true, prodOpenTypedPhrase)}
+              data-testid="button-confirm-prod-open"
+            >
+              {togglingWaitlist ? "Opening..." : "Open PRODUCTION Waitlist"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       {/* Environment-Scoped Founding Customer Pipeline Metrics */}
       <div className="rounded-xl border border-border bg-card p-4 space-y-2.5" data-testid="pipeline-metrics-card">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Sparkles size={15} className="text-blue-700" aria-hidden="true" />
             <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-              Founding Customer Pipeline ({targetEnv} — Unique Prospects)
+              Founding Customer Pipeline ({targetEnv ?? "unknown"} — Unique Prospects)
             </h3>
           </div>
           <span className="text-[11px] text-muted-foreground">
@@ -689,7 +851,7 @@ export default function SalesPartnershipsPanel() {
 
       {/* Combined Filters */}
       <div className="flex flex-wrap items-center gap-2.5">
-        <div className="relative flex-1 min-w-[220px]">
+        <div className="relative flex-1 min-w-[200px]">
           <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
           <Input
             value={search}
@@ -700,7 +862,7 @@ export default function SalesPartnershipsPanel() {
           />
         </div>
         <Select value={stageFilter} onValueChange={setStageFilter}>
-          <SelectTrigger className="w-[165px] h-9 text-xs" data-testid="filter-stage">
+          <SelectTrigger className="w-full sm:w-[155px] h-9 text-xs" data-testid="filter-stage">
             <SelectValue placeholder="All stages" />
           </SelectTrigger>
           <SelectContent>
@@ -714,7 +876,7 @@ export default function SalesPartnershipsPanel() {
           </SelectContent>
         </Select>
         <Select value={planFilter} onValueChange={setPlanFilter}>
-          <SelectTrigger className="w-[165px] h-9 text-xs" data-testid="filter-plan">
+          <SelectTrigger className="w-full sm:w-[160px] h-9 text-xs" data-testid="filter-plan">
             <SelectValue placeholder="All plans" />
           </SelectTrigger>
           <SelectContent>
@@ -725,7 +887,7 @@ export default function SalesPartnershipsPanel() {
           </SelectContent>
         </Select>
         <Select value={intervalFilter} onValueChange={setIntervalFilter}>
-          <SelectTrigger className="w-[140px] h-9 text-xs" data-testid="filter-interval">
+          <SelectTrigger className="w-full sm:w-[135px] h-9 text-xs" data-testid="filter-interval">
             <SelectValue placeholder="All intervals" />
           </SelectTrigger>
           <SelectContent>
@@ -735,7 +897,7 @@ export default function SalesPartnershipsPanel() {
           </SelectContent>
         </Select>
         <Select value={marketingFilter} onValueChange={setMarketingFilter}>
-          <SelectTrigger className="w-[180px] h-9 text-xs" data-testid="filter-marketing-consent">
+          <SelectTrigger className="w-full sm:w-[175px] h-9 text-xs" data-testid="filter-marketing-consent">
             <SelectValue placeholder="All consent states" />
           </SelectTrigger>
           <SelectContent>
@@ -751,7 +913,7 @@ export default function SalesPartnershipsPanel() {
         <div className="lg:col-span-5 rounded-xl border border-border bg-card overflow-hidden">
           {inquiries.length === 0 ? (
             <div className="p-8 text-center text-sm text-muted-foreground">
-              No inquiries match the selected filters in {targetEnv}.
+              No inquiries match the selected filters in {targetEnv ?? "this environment"}.
             </div>
           ) : (
             <div className="divide-y divide-border">
@@ -764,15 +926,15 @@ export default function SalesPartnershipsPanel() {
                   className={`w-full text-left p-4 hover:bg-muted/40 transition-colors ${selectedId === row.id ? "bg-muted/60" : ""}`}
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         {row.inquiry_type === "enterprise" ? (
                           <Building2 size={14} className="text-blue-700 shrink-0" />
                         ) : (
                           <Users size={14} className="text-indigo-700 shrink-0" />
                         )}
-                        <span className="font-semibold text-sm truncate">{row.company_name}</span>
-                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-700">
+                        <span className="font-semibold text-sm break-words">{row.company_name}</span>
+                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-700 shrink-0">
                           {row.inquiry_type === "founding_customer"
                             ? "Founding Waitlist"
                             : row.inquiry_type === "enterprise"
@@ -780,7 +942,7 @@ export default function SalesPartnershipsPanel() {
                               : "Consultant Partner"}
                         </span>
                       </div>
-                      <p className="text-xs text-muted-foreground mt-0.5 truncate">
+                      <p className="text-xs text-muted-foreground mt-0.5 break-all">
                         #{row.id} · {row.first_name} {row.last_name} · {row.business_email}
                       </p>
                       <p className="text-[11px] text-muted-foreground mt-0.5">
@@ -792,12 +954,12 @@ export default function SalesPartnershipsPanel() {
                       </p>
                     </div>
                     <div className="text-right shrink-0">
-                      <span className="inline-block rounded-full border border-border px-2 py-0.5 text-[11px] font-medium">
+                      <span className="inline-block rounded-full border border-border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap">
                         {row.inquiry_type === "founding_customer"
                           ? (row.acquisition_stage_label ?? displayStageOrStatus(row.qualification_status))
                           : LEGACY_STATUS_LABELS[row.status]}
                       </span>
-                      <p className="text-[11px] text-muted-foreground mt-1">{fmtDate(row.created_at)}</p>
+                      <p className="text-[11px] text-muted-foreground mt-1 whitespace-nowrap">{fmtDate(row.created_at)}</p>
                     </div>
                   </div>
                 </button>
@@ -807,16 +969,16 @@ export default function SalesPartnershipsPanel() {
         </div>
 
         {/* Spacious Prospect Profile & Audited Controls */}
-        <div className="lg:col-span-7 rounded-xl border border-border bg-card p-5 space-y-5" data-testid="prospect-detail-panel">
+        <div className="lg:col-span-7 rounded-xl border border-border bg-card p-5 space-y-5 min-w-0" data-testid="prospect-detail-panel">
           {!selected ? (
             <p className="text-sm text-muted-foreground py-12 text-center">
-              Select a prospect on the left to inspect identity, product preferences, consent timestamps, acquisition stage actions, internal notes, and chronological activity history.
+              Select a prospect on the left to inspect identity, product preferences, consent timestamps, acquisition stage actions, internal notes, and recent activity.
             </p>
           ) : (
             <>
               {/* 1. Identity & Company */}
               <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-4">
-                <div>
+                <div className="min-w-0 flex-1">
                   <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
                     {selected.inquiry_type === "founding_customer"
                       ? "Founding Customer Waitlist Prospect"
@@ -825,26 +987,26 @@ export default function SalesPartnershipsPanel() {
                         : "Consultant Partner Application"}{" "}
                     · Reference #{selected.id}
                   </p>
-                  <h3 className="text-lg font-semibold mt-0.5">{selected.company_name}</h3>
-                  <p className="text-xs text-muted-foreground">
+                  <h3 className="text-lg font-semibold mt-0.5 break-words">{selected.company_name}</h3>
+                  <p className="text-xs text-muted-foreground break-all">
                     {selected.first_name} {selected.last_name} · {selected.business_email}
                   </p>
                 </div>
-                <span className="rounded-full border border-border bg-muted px-2.5 py-0.5 text-[11px] font-semibold uppercase">
-                  {selected.environment ?? targetEnv}
+                <span className="rounded-full border border-border bg-muted px-2.5 py-0.5 text-[11px] font-semibold uppercase shrink-0">
+                  {selected.environment ?? targetEnv ?? "unknown"}
                 </span>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                <div className="rounded-lg border border-border/70 bg-muted/20 p-3 space-y-1">
+                <div className="rounded-lg border border-border/70 bg-muted/20 p-3 space-y-1 min-w-0">
                   <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Identity &amp; Company</p>
-                  <p><strong>Contact:</strong> {selected.first_name} {selected.last_name}</p>
-                  <p><strong>Email:</strong> {selected.business_email}</p>
-                  <p><strong>Job Title:</strong> {selected.job_title?.trim() || "Not Provided"}</p>
+                  <p className="break-words"><strong>Contact:</strong> {selected.first_name} {selected.last_name}</p>
+                  <p className="break-all"><strong>Email:</strong> {selected.business_email}</p>
+                  <p className="break-words"><strong>Job Title:</strong> {selected.job_title?.trim() || "Not Provided"}</p>
                   <p><strong>Annual Revenue:</strong> {selected.annual_revenue_range?.trim() || "Not Provided"}</p>
                 </div>
 
-                <div className="rounded-lg border border-border/70 bg-muted/20 p-3 space-y-1">
+                <div className="rounded-lg border border-border/70 bg-muted/20 p-3 space-y-1 min-w-0">
                   <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Product Preferences</p>
                   {selected.inquiry_type === "founding_customer" ? (
                     <>
@@ -864,21 +1026,21 @@ export default function SalesPartnershipsPanel() {
                       {selected.estimated_monthly_cents !== null && (
                         <p><strong>Informational Estimate:</strong> ${(selected.estimated_monthly_cents / 100).toLocaleString()}/mo</p>
                       )}
-                      {selected.company_website && <p><strong>Website:</strong> {selected.company_website}</p>}
+                      {selected.company_website && <p className="break-all"><strong>Website:</strong> {selected.company_website}</p>}
                     </>
                   )}
                 </div>
               </div>
 
-              {/* Customer-Submitted Business Requirements (distinct from Internal Notes) */}
+              {/* Customer-Submitted Business Requirements */}
               <div className="rounded-lg border border-border/70 bg-muted/15 p-3 text-xs space-y-1">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
                   Customer-Submitted Requirements
                 </p>
-                <p className="text-foreground whitespace-pre-wrap">{selected.requirements || "None submitted."}</p>
+                <p className="text-foreground whitespace-pre-wrap break-words">{selected.requirements || "None submitted."}</p>
               </div>
 
-              {/* Consent & Privacy (strictly read-only, actual shared timestamp) */}
+              {/* Consent & Privacy (strictly read-only, actual shared timestamp in local display format) */}
               <div className="rounded-lg border border-border/70 bg-muted/15 p-3 text-xs space-y-1">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
                   Consent &amp; Privacy Record (Read-Only)
@@ -896,13 +1058,13 @@ export default function SalesPartnershipsPanel() {
                 </div>
               </div>
 
-              {/* Qualification & Acquisition Pipeline OR Independent Enterprise/Partner Workflow */}
+              {/* Individual Prospect Acquisition Stage Controls */}
               {selected.inquiry_type === "founding_customer" && selectedStage ? (
                 <div className="rounded-lg border border-border p-3.5 space-y-3" data-testid="founding-pipeline-controls">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                        Acquisition Pipeline Stage
+                        Individual Prospect Acquisition Stage (#{selected.id})
                       </p>
                       <p className="text-sm font-semibold text-foreground" data-testid="current-acquisition-stage">
                         {FOUNDING_STAGE_LABELS[selectedStage]}
@@ -914,15 +1076,23 @@ export default function SalesPartnershipsPanel() {
                   </div>
 
                   <div className="space-y-2">
-                    <Input
-                      value={transitionReason}
-                      onChange={(e) => setTransitionReason(e.target.value)}
-                      placeholder="Administrative reason (required for Approved, Declined, Withdrawn, reversal, or reopen — min 5 chars)..."
-                      className="h-9 text-xs"
+                    <label htmlFor="prospect-transition-reason" className="text-xs font-medium block">
+                      Prospect Transition Reason
+                    </label>
+                    <Textarea
+                      id="prospect-transition-reason"
+                      value={prospectTransitionReason}
+                      onChange={(e) => setProspectTransitionReason(e.target.value)}
+                      placeholder="Enter administrative reason"
+                      rows={2}
+                      className="text-xs"
                       maxLength={500}
                       data-testid="input-stage-reason"
                     />
-                    <div className="flex flex-wrap gap-2">
+                    <p className="text-[11px] text-muted-foreground">
+                      Required (minimum 5 characters) for Approved, Declined, Withdrawn, approval reversal, or reopening a declined/withdrawn prospect. Applies only to this individual prospect.
+                    </p>
+                    <div className="flex flex-wrap gap-2 pt-1">
                       {(selected.allowed_next_stages ?? []).map((nextStage) => (
                         <Button
                           key={nextStage}
@@ -989,26 +1159,45 @@ export default function SalesPartnershipsPanel() {
                 </div>
               )}
 
-              {/* Append-Only Internal Notes */}
-              <div className="rounded-lg border border-border p-3.5 space-y-2.5">
+              {/* Append-Only Internal Notes (Visually Distinct Newest-First Entries — Section 8) */}
+              <div className="rounded-lg border border-border p-3.5 space-y-3" data-testid="internal-notes-section">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground flex items-center gap-1.5">
-                  <MessageSquarePlus size={13} aria-hidden="true" /> Append-Only Internal Notes (Never Shared Publicly)
+                  <MessageSquarePlus size={13} aria-hidden="true" /> Internal Notes — Newest First (Never Shared Publicly)
                 </p>
-                {selected.internal_notes && (
-                  <pre className="rounded-md bg-muted/30 p-2.5 text-[11px] whitespace-pre-wrap font-sans text-foreground">
-                    {selected.internal_notes}
-                  </pre>
+                {selectedNotes.length > 0 ? (
+                  <div className="space-y-2">
+                    {selectedNotes.map((n) => (
+                      <div
+                        key={n.id}
+                        className="rounded-md border border-border/70 bg-muted/25 p-2.5 text-xs space-y-1"
+                        data-testid={`internal-note-card-${n.id}`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                          <span className="font-semibold text-foreground">{n.actor_name ?? "Platform Admin"}</span>
+                          <span>{fmtDate(n.created_at)}</span>
+                        </div>
+                        <p className="text-foreground whitespace-pre-wrap break-words">{n.note}</p>
+                      </div>
+                    ))}
+                  </div>
+                ) : selected.internal_notes?.trim() ? (
+                  <div className="rounded-md border border-border/70 bg-muted/25 p-2.5 text-xs space-y-1">
+                    <p className="text-[11px] font-semibold text-muted-foreground">Legacy Recorded Notes (Preserved Verbatim)</p>
+                    <p className="text-foreground whitespace-pre-wrap break-words">{selected.internal_notes}</p>
+                  </div>
+                ) : (
+                  <p className="text-xs text-muted-foreground">No internal notes recorded yet.</p>
                 )}
-                <div className="flex flex-col gap-2">
+                <div className="flex flex-col gap-2 pt-1">
                   <Textarea
                     value={newNoteText}
                     onChange={(e) => setNewNoteText(e.target.value)}
                     rows={2}
                     className="text-xs"
-                    placeholder="Add an author-attributed internal note (appends to chronological history)..."
+                    placeholder="Add an author-attributed internal note..."
                     data-testid="input-internal-note"
                   />
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <Button
                       type="button"
                       size="sm"
@@ -1025,39 +1214,61 @@ export default function SalesPartnershipsPanel() {
                 </div>
               </div>
 
-              {/* Chronological Prospect Activity Timeline (strictly persisted evidence) */}
-              <div className="rounded-lg border border-border/80 bg-muted/10 p-3.5 space-y-2" data-testid="prospect-timeline">
+              {/* Recent Activity — Newest First (Unified Chronological Timeline — Section 7) */}
+              <div className="rounded-lg border border-border/80 bg-muted/10 p-3.5 space-y-2.5" data-testid="prospect-timeline">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground flex items-center gap-1.5">
-                  <Clock size={13} aria-hidden="true" /> Chronological Activity History
+                  <Clock size={13} aria-hidden="true" /> Recent Activity — Newest First
                 </p>
                 <div className="space-y-2 text-xs">
-                  <div className="border-l-2 border-blue-600 pl-2.5">
-                    <p className="font-medium">Initial Submission Captured</p>
-                    <p className="text-[11px] text-muted-foreground">
-                      {fmtDate(selected.created_at)} · Consent recorded ({selected.disclosure_version ?? "v1"})
-                    </p>
-                  </div>
-                  {(selected.duplicate_submission_count ?? 0) > 0 && (
-                    <div className="border-l-2 border-amber-500 pl-2.5">
-                      <p className="font-medium">
-                        Duplicate Submission Summary ({selected.duplicate_submission_count} repeat{selected.duplicate_submission_count === 1 ? "" : "s"})
-                      </p>
-                      <p className="text-[11px] text-muted-foreground">
-                        Latest repeat: {selected.last_duplicate_at ? fmtDate(selected.last_duplicate_at) : "Recorded"} · Original consent preserved
-                      </p>
-                    </div>
-                  )}
-                  {selectedAudit.map((entry) => (
-                    <div key={entry.id} className="border-l-2 border-slate-400 pl-2.5">
-                      <p className="font-medium">
-                        {entry.new_status === "note_added"
-                          ? `Internal Note by ${entry.actor_name ?? "Platform Admin"}`
-                          : `${displayStageOrStatus(entry.previous_status)} → ${displayStageOrStatus(entry.new_status)} (${entry.actor_name ?? "Platform Admin"})`}
-                      </p>
-                      <p className="text-[11px] text-muted-foreground">
-                        {fmtDate(entry.created_at)}
-                        {entry.note ? ` — ${entry.note}` : ""}
-                      </p>
+                  {selectedTimeline.map((ev) => (
+                    <div
+                      key={ev.key}
+                      className={`border-l-2 pl-2.5 ${
+                        ev.kind === "initial_submission"
+                          ? "border-blue-600"
+                          : ev.kind === "duplicate_summary"
+                            ? "border-amber-500"
+                            : ev.kind === "internal_note"
+                              ? "border-indigo-500"
+                              : "border-slate-500"
+                      }`}
+                      data-testid={`timeline-event-${ev.key}`}
+                    >
+                      {ev.kind === "initial_submission" ? (
+                        <>
+                          <p className="font-medium">Initial Submission Captured</p>
+                          <p className="text-[11px] text-muted-foreground">
+                            {fmtDate(ev.timestampIso)} · Consent recorded ({ev.disclosureVersion ?? "v1"})
+                          </p>
+                        </>
+                      ) : ev.kind === "duplicate_summary" ? (
+                        <>
+                          <p className="font-medium">
+                            Duplicate Submission Summary ({ev.duplicateCount} repeat{ev.duplicateCount === 1 ? "" : "s"})
+                          </p>
+                          <p className="text-[11px] text-muted-foreground">
+                            Latest repeat: {fmtDate(ev.timestampIso)} · Original consent preserved
+                          </p>
+                        </>
+                      ) : ev.kind === "internal_note" ? (
+                        <>
+                          <p className="font-medium">Internal Note by {ev.actorName ?? "Platform Admin"}</p>
+                          <p className="text-[11px] text-muted-foreground break-words">
+                            {fmtDate(ev.timestampIso)}
+                            {ev.note ? ` — ${ev.note}` : ""}
+                          </p>
+                        </>
+                      ) : (
+                        <>
+                          <p className="font-medium">
+                            {displayStageOrStatus(ev.previousStatus)} → {displayStageOrStatus(ev.newStatus)} ({ev.actorName ?? "Platform Admin"})
+                          </p>
+                          <p className="text-[11px] text-muted-foreground break-words">
+                            {fmtDate(ev.timestampIso)}
+                            {ev.note ? ` — ${ev.note}` : ""}
+                          </p>
+                        </>
+                      )}
                     </div>
                   ))}
                 </div>

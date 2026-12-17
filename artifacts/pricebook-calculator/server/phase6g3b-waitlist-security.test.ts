@@ -7,11 +7,13 @@ import { pool } from "./db";
 import {
   ELIGIBLE_WAITLIST_CAMPAIGN_STATES,
   FOUNDING_PUBLIC_ACK_MESSAGE,
+  PRODUCTION_WAITLIST_OPEN_PHRASE,
   PUBLIC_INQUIRY_MAX_BODY_BYTES,
   PUBLIC_WAITLIST_DISCLOSURE_VERSION,
   RateLimitConfigError,
   csvSafeCell,
   evaluateFoundingWaitlistAvailability,
+  evaluateProductionWaitlistReadiness,
   getRateLimitConfig,
   normalizeFoundingStage,
   privacyHash,
@@ -26,6 +28,7 @@ import {
   setInquiryRateLimitConfigForTests,
 } from "./salesInquiries";
 import { FOUNDING_CAMPAIGN_KEY } from "@shared/billing";
+import { buildProspectTimelineNewestFirst, getInternalNotesNewestFirst } from "@shared/prospectTimeline";
 import { CAMPAIGN_LIFECYCLE_STATES, reserveFoundingMembership } from "./promotionalCampaigns";
 import { initializeStripe, isStripeStartupWebhookMutationAuthorized, stripeRuntime } from "./stripeRuntime";
 
@@ -1538,6 +1541,214 @@ test("Phase 6G.11A: Structured prospect pipeline, concurrency, commercial locks,
     assert.ok(pricingSrc.includes('kind === "founding_customer" ? "1 location" : "5–10 locations"'));
     assert.ok(pricingSrc.includes("setTenantCountLabel(defaultTenantCountForInquiryType(kind))"));
   } finally {
+    await srv.close();
+  }
+});
+
+test("Phase 6G.11C: Unconditional Marketing-Safe CSV consent enforcement, ISO 8601 UTC CSV labels, newest-first timeline/notes ordering, and production opening fail-closed safeguards", async () => {
+  await resetWaitlistFixtures();
+  const srv = createTestServer({ trustProxy: true });
+  const base = await srv.listen();
+
+  const adminHeaders = (extra: Record<string, string> = {}) => ({
+    "content-type": "application/json",
+    origin: base,
+    "x-test-role": "owner",
+    "x-platform-csrf": "test-csrf-token",
+    ...extra,
+  });
+
+  try {
+    // Open dev waitlist and seed 3 rows: marketingConsent=true, marketingConsent=false, and direct NULL/false operational-only
+    assert.equal(
+      (await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+        method: "PATCH",
+        headers: adminHeaders(),
+        body: JSON.stringify({
+          publicWaitlistOpen: true,
+          expectedEnvironment: "development",
+          reason: "Phase 6G.11C marketing export & prod safeguard tests",
+          confirmChange: true,
+        }),
+      })).status,
+      200,
+    );
+
+    assert.equal(
+      (await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.31" },
+        body: JSON.stringify(
+          validFoundingPayload({
+            businessEmail: "mkt-yes@example.invalid",
+            companyName: "Opted In HVAC",
+            interestedPlanId: "pro",
+            preferredInterval: "annual",
+            marketingConsent: true,
+          }),
+        ),
+      })).status,
+      202,
+    );
+
+    assert.equal(
+      (await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.32" },
+        body: JSON.stringify(
+          validFoundingPayload({
+            businessEmail: "mkt-no@example.invalid",
+            companyName: "Operational Only HVAC",
+            interestedPlanId: "growth",
+            preferredInterval: "annual",
+            marketingConsent: false,
+          }),
+        ),
+      })).status,
+      202,
+    );
+
+    // 1. Marketing-Safe export with marketingConsent="all" MUST exclude marketing_consent=false (operational consent never substitutes)
+    const mktAllRes = await fetch(`${base}/api/platform-admin/inquiries/export`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ exportProfile: "marketing", type: "all", marketingConsent: "all" }),
+    });
+    assert.equal(mktAllRes.status, 200);
+    const mktAllCsv = await mktAllRes.text();
+    assert.ok(mktAllCsv.includes("mkt-yes@example.invalid"), "Marketing opted-in row must be exported");
+    assert.equal(mktAllCsv.includes("mkt-no@example.invalid"), false, "Marketing-Safe export must exclude marketing_consent=false even when filter is 'all'");
+    assert.ok(mktAllCsv.includes("Founding Customer Waitlist"), "CSV must use readable inquiry type label");
+    assert.ok(mktAllCsv.includes(",Annual,"), "CSV must display readable billing interval");
+    assert.match(mktAllCsv, /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/, "CSV timestamps must use ISO 8601 UTC");
+    assert.equal(mktAllCsv.includes("Looking to standardize"), false, "Marketing-Safe export must exclude requirements");
+
+    // 2. Direct HTTP bypass attempt passing marketingConsent=false on Marketing-Safe profile returns 0 rows (never broadens)
+    const mktBypassRes = await fetch(`${base}/api/platform-admin/inquiries/export`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ exportProfile: "marketing", marketingConsent: "false" }),
+    });
+    assert.equal(mktBypassRes.status, 200);
+    const mktBypassCsv = await mktBypassRes.text();
+    assert.equal(mktBypassCsv.includes("mkt-no@example.invalid"), false);
+    assert.equal(mktBypassCsv.includes("mkt-yes@example.invalid"), false);
+
+    // 3. Operational export continues returning both rows with readable labels & ISO 8601 UTC timestamps
+    const opRes = await fetch(`${base}/api/platform-admin/inquiries/export`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ exportProfile: "operational", type: "all", marketingConsent: "all" }),
+    });
+    assert.equal(opRes.status, 200);
+    const opCsv = await opRes.text();
+    assert.ok(opCsv.includes("mkt-yes@example.invalid"));
+    assert.ok(opCsv.includes("mkt-no@example.invalid"));
+    assert.ok(opCsv.includes("Founding Customer Waitlist"));
+
+    // 4. Export audit count reflects exact exported rows (1 for mktAll, 0 for mktBypass, 2 for op)
+    const { rows: expAuds } = await pool.query(
+      `SELECT details FROM platform_audit_logs WHERE action = 'sales_inquiries_exported' ORDER BY id DESC LIMIT 3`,
+    );
+    assert.equal(expAuds[0].details.exportedCount, 2);
+    assert.equal(expAuds[1].details.exportedCount, 0);
+    assert.equal(expAuds[2].details.exportedCount, 1);
+
+    // 5. Production opening safeguards: requires exact typed phrase AND fails closed when Gate A readiness is incomplete; closing remains available!
+    setInquiryEnvironmentForTests("production");
+    assert.equal(evaluateProductionWaitlistReadiness({}).ready, false);
+
+    // Missing/wrong typed phrase -> 400 production_confirmation_phrase_required
+    const prodNoPhrase = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+      method: "PATCH",
+      headers: adminHeaders(),
+      body: JSON.stringify({
+        publicWaitlistOpen: true,
+        expectedEnvironment: "production",
+        reason: "Attempting production open without typed phrase",
+        confirmChange: true,
+      }),
+    });
+    assert.equal(prodNoPhrase.status, 400);
+    assert.equal((await prodNoPhrase.json()).code, "production_confirmation_phrase_required");
+
+    // Exact typed phrase but unresolved Gate A readiness -> 409 production_readiness_incomplete (fail-closed!)
+    const prodUnready = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+      method: "PATCH",
+      headers: adminHeaders(),
+      body: JSON.stringify({
+        publicWaitlistOpen: true,
+        expectedEnvironment: "production",
+        reason: "Attempting production open while readiness unresolved",
+        confirmChange: true,
+        productionConfirmPhrase: PRODUCTION_WAITLIST_OPEN_PHRASE,
+      }),
+    });
+    assert.equal(prodUnready.status, 409);
+    const unreadyBody = await prodUnready.json();
+    assert.equal(unreadyBody.code, "production_readiness_incomplete");
+    assert.ok(Array.isArray(unreadyBody.blockers) && unreadyBody.blockers.length >= 1);
+
+    // Closing production NEVER requires typed phrase or readiness check (safe immediate closure!)
+    const prodClose = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+      method: "PATCH",
+      headers: adminHeaders(),
+      body: JSON.stringify({
+        publicWaitlistOpen: false,
+        expectedEnvironment: "production",
+        reason: "Emergency production waitlist closure test",
+        confirmChange: true,
+      }),
+    });
+    assert.equal(prodClose.status, 200);
+    assert.equal((await prodClose.json()).availability.publicWaitlistOpen, false);
+    setInquiryEnvironmentForTests(null);
+
+    // 6. Unified newest-first timeline ordering & deterministic tie-breaker (Beta & Alpha exact order from Section 7)
+    const betaTimeline = buildProspectTimelineNewestFirst(
+      {
+        id: 24,
+        created_at: "2026-12-16T20:29:30.434Z",
+        disclosure_version: "2026-04-prelaunch-v1",
+        duplicate_submission_count: 1,
+        last_duplicate_at: "2026-12-16T20:31:33.506Z",
+      },
+      [
+        { id: 14, inquiry_id: 24, actor_name: "Scott", previous_status: "seat_requested", new_status: "declined", note: "Declined", created_at: "2026-12-16T21:28:21.624Z" },
+        { id: 15, inquiry_id: 24, actor_name: "Scott", previous_status: "declined", new_status: "under_review", note: "Reopened", created_at: "2026-12-17T15:19:55.199Z" },
+      ],
+    );
+    assert.deepEqual(
+      betaTimeline.map((e) => e.key),
+      ["audit:15", "audit:14", "duplicate:24", "initial:24"],
+      "Beta timeline must sort newest-first across transitions, duplicate summary, and initial submission",
+    );
+
+    const alphaAudits = [
+      { id: 9, inquiry_id: 23, actor_name: "Scott", previous_status: "seat_requested", new_status: "under_review", note: null, created_at: "2026-12-16T21:06:36.358Z" },
+      { id: 10, inquiry_id: 23, actor_name: "Scott", previous_status: "under_review", new_status: "qualified", note: null, created_at: "2026-12-16T21:23:20.173Z" },
+      { id: 11, inquiry_id: 23, actor_name: "Scott", previous_status: "qualified", new_status: "approved", note: "Approved", created_at: "2026-12-16T21:26:04.844Z" },
+      { id: 12, inquiry_id: 23, actor_name: "Scott", previous_status: "approved", new_status: "note_added", note: "First note", created_at: "2026-12-16T21:26:49.789Z" },
+      { id: 13, inquiry_id: 23, actor_name: "Scott", previous_status: "approved", new_status: "note_added", note: "Second note", created_at: "2026-12-16T21:26:57.181Z" },
+    ];
+    const alphaTimeline = buildProspectTimelineNewestFirst(
+      { id: 23, created_at: "2026-12-16T20:27:57.318Z", disclosure_version: "2026-04-prelaunch-v1", duplicate_submission_count: 0 },
+      alphaAudits,
+    );
+    assert.deepEqual(alphaTimeline.map((e) => e.key), ["audit:13", "audit:12", "audit:11", "audit:10", "audit:9", "initial:23"]);
+    assert.deepEqual(getInternalNotesNewestFirst(23, alphaAudits).map((n) => n.id), [13, 12]);
+
+    // Deterministic tie-breaker when timestamps are identical
+    const tieTimeline = buildProspectTimelineNewestFirst(
+      { id: 99, created_at: "2026-12-16T21:00:00.000Z" },
+      [
+        { id: 101, inquiry_id: 99, actor_name: "A", previous_status: "seat_requested", new_status: "under_review", note: null, created_at: "2026-12-16T21:00:00.000Z" },
+        { id: 102, inquiry_id: 99, actor_name: "A", previous_status: "under_review", new_status: "note_added", note: "Note", created_at: "2026-12-16T21:00:00.000Z" },
+      ],
+    );
+    assert.deepEqual(tieTimeline.map((e) => e.key), ["audit:102", "audit:101", "initial:99"]);
+  } finally {
+    setInquiryEnvironmentForTests(null);
     await srv.close();
   }
 });
