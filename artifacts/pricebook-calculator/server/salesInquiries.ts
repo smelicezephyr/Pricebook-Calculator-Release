@@ -7,6 +7,7 @@ import { billingAudit } from "./billingState";
 import { getAuth } from "@clerk/express";
 import { platformCsrf, requirePlatformOwner, requireRecentSignIn, requireSuperAdmin } from "./platformSecurity";
 import { scheduleNotification } from "./notificationService";
+import { registerTempIngressDiagnostic } from "./tempIngressDiagnostic";
 
 export const INQUIRY_STATUSES = [
   "new",
@@ -993,6 +994,9 @@ function acknowledgmentForType(inquiryType: "founding_customer" | "enterprise" |
 }
 
 export function registerSalesInquiries(app: Express) {
+  // Temporary Phase 6G.12B read-only canonical-owner production ingress diagnostic (fail-closed 404 by default)
+  registerTempIngressDiagnostic(app);
+
   // Public signed-out inquiry capture (Founding Customer Waitlist, Enterprise & Consultant Partner)
   // NEVER creates accounts, workspaces, tenants, allocations, subscriptions, Stripe objects, or real emails.
   app.post("/api/public/inquiries", async (req, res) => {
