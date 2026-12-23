@@ -56,3 +56,101 @@ mtime_ms = 1793361611203
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/36934fa8-6afe-4827-930d-742f58bcb5c8/0e2b9249-f7d4-4df3-8650-7eda4c99465b"
 storage_version_token = "1793361760324044"
 content_type = "text/html"
+
+[[outputs]]
+id = "DWeU9H3o83MsroNeSiwfE"
+uri = "file://screenshots/6g12f5b/panel.png"
+type = "image"
+title = "Privacy section and requests"
+description = "Real admin component rendered with synthetic data"
+logical_id = "1f5252cb-d945-4fa3-9883-a84a341ffdf1"
+content_hash = "sha256:a84e9ce3331cb3dd91f48978cddaf09b272b8b8d3d8414ecc3d18a04879eb3f7"
+size = 244403
+mtime_ms = 1798057608468
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/1f5252cb-d945-4fa3-9883-a84a341ffdf1/409d8cfd-d2e1-4e31-9d58-e6e2fc87f955"
+storage_version_token = "1798057799536705"
+content_type = "image/png"
+
+[[outputs]]
+id = "TUElJSTRdCzQnHeuKcSxM"
+uri = "file://screenshots/6g12f5b/marketing_withdrawal.png"
+type = "image"
+title = "Marketing withdrawal dialog"
+description = "Real admin component rendered with synthetic data"
+logical_id = "1361bd90-f88c-4068-b7b9-eb16b6e4ae91"
+content_hash = "sha256:6363773bc7f0e986d169ec988dbcbbb64e6fdcd8c13defe4d51513a436a487de"
+size = 84999
+mtime_ms = 1798057567128
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/1361bd90-f88c-4068-b7b9-eb16b6e4ae91/d9406663-04ba-4750-9bf8-2f6ee51ba5e1"
+storage_version_token = "1798057799963882"
+content_type = "image/png"
+
+[[outputs]]
+id = "72L5El2eXIUXO3PbBPSeP"
+uri = "file://screenshots/6g12f5b/inquiry_missing.png"
+type = "image"
+title = "Inquiry withdrawal, no evidence yet"
+description = "Real admin component rendered with synthetic data"
+logical_id = "1a0aa155-8858-4015-9f1c-e5898e7df840"
+content_hash = "sha256:0fab24d9beff150152281ac1400b33c698f2e1ab02c9608f8117ccc8f49ed90c"
+size = 82736
+mtime_ms = 1798057574380
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/1a0aa155-8858-4015-9f1c-e5898e7df840/142c284f-9288-4363-bfda-8af75564b918"
+storage_version_token = "1798057800409709"
+content_type = "image/png"
+
+[[outputs]]
+id = "eqYCMsYxDG-JtFcvloKlZ"
+uri = "file://screenshots/6g12f5b/inquiry_withdrawal.png"
+type = "image"
+title = "Inquiry withdrawal, evidence recorded"
+description = "Real admin component rendered with synthetic data"
+logical_id = "e43d104a-2788-45a4-ac5c-042a9118c833"
+content_hash = "sha256:be56cfc231279d49e55803e59e569df39f2b6c0d5b27fb6b9f303e6a0e7a53d0"
+size = 84664
+mtime_ms = 1798057568536
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/e43d104a-2788-45a4-ac5c-042a9118c833/13173f2d-dd8b-4056-bc59-97013c4d8262"
+storage_version_token = "1798057800832053"
+content_type = "image/png"
+
+[[outputs]]
+id = "9lxs683kvfKSI0mWs-UOp"
+uri = "file://screenshots/6g12f5b/correction.png"
+type = "image"
+title = "Data correction dialog"
+description = "Real admin component rendered with synthetic data"
+logical_id = "233eee9c-5e41-45f7-af23-c861a7dd0075"
+content_hash = "sha256:46c297c896140ec791658d162e80465aa93c3cf32a16b630ffb00448432df836"
+size = 88515
+mtime_ms = 1798057571376
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/233eee9c-5e41-45f7-af23-c861a7dd0075/e0aec2f8-f311-4ee6-9488-24cfb155d07c"
+storage_version_token = "1798057801281925"
+content_type = "image/png"
+
+[[outputs]]
+id = "OeN4FBLYP7WwN1H2NCrpJ"
+uri = "file://screenshots/6g12f5b/access_error.png"
+type = "image"
+title = "Access request with validation error"
+description = "Real admin component rendered with synthetic data"
+logical_id = "4e262989-7166-43a6-b004-d6ff6e6b8f74"
+content_hash = "sha256:03fa7d3115e4a10d88564fc9eb8f522a090274bbc63f2c64d46f868720df3d23"
+size = 88201
+mtime_ms = 1798057575812
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/4e262989-7166-43a6-b004-d6ff6e6b8f74/fdcd9cc4-5ec9-4eba-b44d-01a01a8cbda3"
+storage_version_token = "1798057801673493"
+content_type = "image/png"
+
+[[outputs]]
+id = "lRlS1MCPUxW6sv0DotZ8c"
+uri = "file://screenshots/6g12f5b/personal_data_deletion.png"
+type = "image"
+title = "Personal data deletion dialog"
+description = "Real admin component rendered with synthetic data"
+logical_id = "76e577bd-643e-4811-8e89-d974a595d613"
+content_hash = "sha256:05ad3a52f795c02995c8c7f1b08f62a2ef3f0ca87d0d47579ca7353c35f9a909"
+size = 88922
+mtime_ms = 1798057569904
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/76e577bd-643e-4811-8e89-d974a595d613/0205f8d7-8a23-49af-8219-ec952af42547"
+storage_version_token = "1798057802070241"
+content_type = "image/png"
