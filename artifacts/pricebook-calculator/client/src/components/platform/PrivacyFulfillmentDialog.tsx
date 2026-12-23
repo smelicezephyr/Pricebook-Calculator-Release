@@ -22,6 +22,7 @@ interface Props {
   statusLabels: Record<RequestStatus, string>;
   inquiry: {
     inquiry_withdrawn_at?: string | null;
+    inquiry_is_withdrawn?: boolean;
     inquiry_withdrawal_effective_at?: string | null;
     inquiry_withdrawn_by_name?: string | null;
     inquiry_withdrawal_reason?: string | null;
@@ -108,6 +109,8 @@ export default function PrivacyFulfillmentDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const completing = status === "completed";
+  // Evidence from before a reopen is history, not current fulfillment evidence.
+  const hasWithdrawalEvidence = inquiry.inquiry_is_withdrawn ?? Boolean(inquiry.inquiry_withdrawn_at);
 
   const suppression = useQuery({
     queryKey: ["platform-admin", "marketing-suppression", request.inquiry_id],
@@ -119,7 +122,7 @@ export default function PrivacyFulfillmentDialog({
   const blocked =
     completing &&
     ((type === "marketing_withdrawal" && !suppression.data?.verified) ||
-      (type === "inquiry_withdrawal" && !inquiry.inquiry_withdrawn_at));
+      (type === "inquiry_withdrawal" && !hasWithdrawalEvidence));
 
   const reasonMissing = () => {
     if (reason.trim().length >= 5) return false;
@@ -240,7 +243,7 @@ export default function PrivacyFulfillmentDialog({
 
           {type === "inquiry_withdrawal" && (
             <div className="rounded-md border border-border p-2.5 space-y-2" data-testid="inquiry-withdrawal-evidence">
-              {inquiry.inquiry_withdrawn_at ? (
+              {hasWithdrawalEvidence && inquiry.inquiry_withdrawn_at ? (
                 <>
                   <p className="font-medium text-emerald-800">Withdrawal evidence recorded</p>
                   <p>Effective date: {(inquiry.inquiry_withdrawal_effective_at ?? inquiry.inquiry_withdrawn_at).slice(0, 10)}</p>
@@ -253,7 +256,7 @@ export default function PrivacyFulfillmentDialog({
               ) : (
                 <>
                   <p className="text-amber-900 font-medium">
-                    No withdrawal evidence. A lost or withdrawn sales outcome does not count.
+                    No withdrawal evidence. A lost or withdrawn sales outcome does not count. Recording it also withdraws marketing for this address.
                   </p>
                   {verificationChoice}
                   <label className="block space-y-1 font-medium">

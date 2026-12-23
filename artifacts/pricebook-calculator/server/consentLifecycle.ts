@@ -1,0 +1,531 @@
+/**
+ * Consent lifecycle (Phase 6G.12F.5H): suppression, withdrawal/reopen, email correction,
+ * verified reconsent, and restore reconciliation. Requires migrations 0013 and 0014.
+ * Nothing here sends email or touches transactional bounce/complaint suppression.
+ */
+import type { Express, Request, Response } from "express";
+import { createHash } from "node:crypto";
+import type { PoolClient } from "pg";
+import { z } from "zod";
+import { pool } from "./db";
+import { platformCsrf, requirePlatformOwner, requireRecentSignIn } from "./platformSecurity";
+import {
+  PUBLIC_WAITLIST_DISCLOSURE_VERSION,
+  businessEmailSchema,
+  getProspectPrivacySchema,
+  hashInquiryDedup,
+  marketingSuppressionEmailHash,
+  normalizeFoundingStage,
+  resolveInquiryEnvironment,
+  type InquiryEnvironment,
+} from "./salesInquiries";
+
+type Db = Pick<PoolClient, "query">;
+export interface Actor { id: number | null; name: string }
+
+const actorOf = (req: Request): Actor => ({
+  id: req.user?.id ?? null,
+  name: req.user?.name ?? req.user?.email ?? "Platform Owner",
+});
+
+/** True only when every 0013 and 0014 object, including enabled triggers, is present. */
+export async function getConsentLifecycleReady(): Promise<boolean> {
+  if ((await getProspectPrivacySchema()).state !== "complete") return false;
+  const { rows: [r] } = await pool.query<{ n: number }>(
+    `SELECT (SELECT COUNT(*) FROM information_schema.columns
+              WHERE table_schema = 'public' AND table_name = 'sales_inquiries'
+                AND column_name IN ('inquiry_reopened_at', 'marketing_reconsented_at'))
+          + (SELECT COUNT(*) FROM pg_trigger WHERE tgenabled IN ('O', 'A') AND (tgname, tgrelid) IN (
+              ('trg_consent_lifecycle_events_append_only', to_regclass('public.consent_lifecycle_events')),
+              ('trg_marketing_reconsent_records_append_only', to_regclass('public.marketing_reconsent_records')),
+              ('trg_marketing_suppression_requires_reconsent', to_regclass('public.marketing_consent_suppressions')),
+              ('trg_sales_inquiries_withdrawn_pipeline_guard', to_regclass('public.sales_inquiries')),
+              ('trg_sales_inquiries_withdrawal_suppresses', to_regclass('public.sales_inquiries')),
+              ('trg_sales_inquiries_email_change_protection', to_regclass('public.sales_inquiries'))))
+          + (CASE WHEN to_regclass('public.marketing_export_reconciliations') IS NULL THEN 0 ELSE 1 END) AS n`,
+  );
+  return Number(r.n) === 9;
+}
+
+export function isInquiryCurrentlyWithdrawn(row: {
+  inquiry_withdrawn_at?: Date | string | null;
+  inquiry_reopened_at?: Date | string | null;
+}): boolean {
+  if (!row.inquiry_withdrawn_at) return false;
+  return !row.inquiry_reopened_at || new Date(row.inquiry_reopened_at) < new Date(row.inquiry_withdrawn_at);
+}
+
+export async function lockSuppressionKeys(client: Db, environment: string, emails: string[]) {
+  // Sorted order: every multi-address writer acquires locks identically, so they cannot deadlock.
+  const keys = [...new Set(emails.map((e) => `marketing_suppression:${environment}:${marketingSuppressionEmailHash(e)}`))].sort();
+  for (const key of keys) await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [key]);
+}
+
+export async function recordLifecycleEvent(
+  client: Db, environment: string, inquiryId: number | null, type: string,
+  actor: Actor, reason: string, details: Record<string, unknown>,
+) {
+  await client.query(
+    `INSERT INTO consent_lifecycle_events (environment, inquiry_id, event_type, actor_user_id, actor_name, reason, details)
+     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+    [environment, inquiryId, type, actor.id, actor.name, reason, JSON.stringify(details)],
+  );
+}
+
+async function auditBoth(
+  client: Db, environment: string, inquiryId: number, actor: Actor, previous: string | null,
+  event: string, reason: string, platformAction: string, details: Record<string, unknown>,
+) {
+  await client.query(
+    `INSERT INTO sales_inquiry_audit (inquiry_id, environment, actor_user_id, actor_name, previous_status, new_status, note)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [inquiryId, environment, actor.id, actor.name, previous, event, reason],
+  );
+  await client.query(
+    `INSERT INTO platform_audit_logs (actor_user_id, action, workspace_id, target_user_id, reason, details, outcome)
+     VALUES ($1, $2, NULL, NULL, $3, $4::json, 'success')`,
+    [actor.id, platformAction, reason, JSON.stringify({ inquiryId, environment, ...details })],
+  );
+}
+
+/**
+ * Suppresses one normalized address in one environment and records per-inquiry evidence.
+ * The caller must hold the address lock and an open transaction. Idempotent.
+ */
+export async function applyMarketingSuppression(
+  client: Db,
+  p: { environment: string; email: string; inquiryId: number; inquiryType: string; actor: Actor; reason: string; lifecycleReady: boolean },
+) {
+  const emailNorm = p.email.trim().toLowerCase();
+  const emailHash = marketingSuppressionEmailHash(emailNorm);
+  const { rows: [inserted] } = await client.query(
+    `INSERT INTO marketing_consent_suppressions
+       (environment, email_hash, suppressed_at, actor_user_id, actor_name, reason, source_inquiry_id)
+     VALUES ($1, $2, now(), $3, $4, $5, $6)
+     ON CONFLICT (environment, email_hash) DO NOTHING
+     RETURNING id, suppressed_at, actor_user_id, actor_name, reason`,
+    [p.environment, emailHash, p.actor.id, p.actor.name, p.reason, p.inquiryId],
+  );
+  let row = inserted;
+  let existed = false;
+  if (!row) {
+    const { rows: [current] } = await client.query(
+      `SELECT id, suppressed_at, actor_user_id, actor_name, reason, reconsented_at
+         FROM marketing_consent_suppressions WHERE environment = $1 AND email_hash = $2 FOR UPDATE`,
+      [p.environment, emailHash],
+    );
+    if (current.reconsented_at) {
+      ({ rows: [row] } = await client.query(
+        `UPDATE marketing_consent_suppressions
+            SET suppressed_at = now(), actor_user_id = $3, actor_name = $4, reason = $5,
+                source_inquiry_id = $6, reconsented_at = NULL, updated_at = now()
+          WHERE environment = $1 AND email_hash = $2
+          RETURNING id, suppressed_at, actor_user_id, actor_name, reason`,
+        [p.environment, emailHash, p.actor.id, p.actor.name, p.reason, p.inquiryId],
+      ));
+    } else {
+      row = current;
+      existed = true;
+    }
+  }
+
+  // A previously reconsented record gets a fresh withdrawal timestamp; earlier evidence stays in the event log.
+  const reconsented = p.lifecycleReady ? "marketing_reconsented_at IS NOT NULL" : "FALSE";
+  const { rows: affected } = await client.query(
+    `UPDATE sales_inquiries
+        SET original_marketing_consent = COALESCE(original_marketing_consent, marketing_consent),
+            marketing_consent = FALSE,
+            ${p.lifecycleReady ? "marketing_reconsented_at = NULL," : ""}
+            marketing_consent_withdrawn_at = CASE WHEN ${reconsented} THEN $3 ELSE COALESCE(marketing_consent_withdrawn_at, $3) END,
+            marketing_consent_withdrawn_by_user_id = CASE WHEN ${reconsented} THEN $4 ELSE COALESCE(marketing_consent_withdrawn_by_user_id, $4) END,
+            marketing_consent_withdrawn_by_name = CASE WHEN ${reconsented} THEN $5 ELSE COALESCE(marketing_consent_withdrawn_by_name, $5) END,
+            marketing_consent_withdrawal_reason = CASE WHEN ${reconsented} THEN $6 ELSE COALESCE(marketing_consent_withdrawal_reason, $6) END,
+            updated_at = now()
+      WHERE environment = $1 AND LOWER(BTRIM(business_email)) = $2
+        AND (marketing_consent IS TRUE OR marketing_consent_withdrawn_at IS NULL OR ${reconsented})
+      RETURNING id`,
+    [p.environment, emailNorm, row.suppressed_at, row.actor_user_id, row.actor_name, row.reason],
+  );
+
+  const alreadyWithdrawn = existed && affected.length === 0;
+  if (!alreadyWithdrawn) {
+    for (const a of affected) {
+      await client.query(
+        `INSERT INTO sales_inquiry_audit (inquiry_id, environment, actor_user_id, actor_name, previous_status, new_status, note)
+         VALUES ($1, $2, $3, $4, $5, 'marketing_consent_withdrawn', $6)`,
+        [a.id, p.environment, p.actor.id, p.actor.name,
+          a.id === p.inquiryId ? "marketing_consent_active" : "cross_inquiry_email_suppression", p.reason],
+      );
+    }
+    const details = {
+      emailHashPrefix: emailHash.slice(0, 12),
+      suppressedInquiryCount: affected.length,
+      suppressedInquiryIds: affected.map((a: any) => a.id),
+    };
+    await client.query(
+      `INSERT INTO platform_audit_logs (actor_user_id, action, workspace_id, target_user_id, reason, details, outcome)
+       VALUES ($1, 'prospect.marketing_consent_withdrawn', NULL, NULL, $2, $3::json, 'success')`,
+      [p.actor.id, p.reason, JSON.stringify({ inquiryId: p.inquiryId, environment: p.environment, inquiryType: p.inquiryType, ...details })],
+    );
+    if (p.lifecycleReady) {
+      await recordLifecycleEvent(client, p.environment, p.inquiryId, "marketing_withdrawn", p.actor, p.reason, details);
+    }
+  }
+  return { alreadyWithdrawn, affectedCount: affected.length };
+}
+
+// ── Restore reconciliation ────────────────────────────────────────────────
+// The manifest is kept by the owner OUTSIDE the database. A restored database is never trusted to
+// prove it still holds every withdrawal. Email hashes are pseudonymous personal data, not anonymous.
+const MANIFEST_FORMAT = "pbc-suppression-recovery-v1";
+const APPROVAL_MINUTES = 30;
+const hash64 = z.string().regex(/^[0-9a-f]{64}$/);
+export const recoveryManifestSchema = z.object({
+  format: z.literal(MANIFEST_FORMAT),
+  environment: z.enum(["development", "production"]),
+  generatedAt: z.string().datetime(),
+  entries: z.array(hash64).max(100_000),
+  digest: hash64,
+}).strict();
+export type RecoveryManifest = z.infer<typeof recoveryManifestSchema>;
+
+function manifestDigest(m: Omit<RecoveryManifest, "digest">): string {
+  return createHash("sha256").update(JSON.stringify([m.format, m.environment, m.generatedAt, m.entries]), "utf8").digest("hex");
+}
+
+export async function compareManifest(db: Db, environment: InquiryEnvironment, manifest: RecoveryManifest) {
+  if (manifest.environment !== environment || manifestDigest(manifest) !== manifest.digest) {
+    return { valid: false as const, missing: [] as string[], unrecorded: 0 };
+  }
+  const { rows: active } = await db.query(
+    `SELECT email_hash FROM marketing_consent_suppressions WHERE environment = $1 AND reconsented_at IS NULL`,
+    [environment],
+  );
+  // A manifest entry may be inactive only if reconsent was verified AFTER the manifest was generated.
+  const { rows: lifted } = await db.query(
+    `SELECT r.email_hash FROM marketing_reconsent_records r
+       JOIN marketing_consent_suppressions s
+         ON s.environment = r.environment AND s.email_hash = r.email_hash AND s.reconsented_at IS NOT NULL
+      WHERE r.environment = $1 AND r.created_at > $2::timestamptz`,
+    [environment, manifest.generatedAt],
+  );
+  const current = new Set(active.map((r: any) => r.email_hash as string));
+  const excused = new Set(lifted.map((r: any) => r.email_hash as string));
+  const listed = new Set(manifest.entries);
+  return {
+    valid: true as const,
+    missing: manifest.entries.filter((h) => !current.has(h) && !excused.has(h)),
+    unrecorded: [...current].filter((h) => !listed.has(h)).length,
+  };
+}
+
+/** Returns a refusal reason, or null when the supplied manifest and a recent approval both check out. */
+export async function marketingExportBlocker(
+  environment: InquiryEnvironment, rawManifest: unknown,
+): Promise<{ code: string; message: string } | null> {
+  const parsed = recoveryManifestSchema.safeParse(rawManifest);
+  if (!parsed.success) {
+    return { code: "reconciliation_required", message: "Marketing-Safe export requires your current suppression recovery file and an approved reconciliation." };
+  }
+  const result = await compareManifest(pool, environment, parsed.data);
+  if (!result.valid) {
+    return { code: "recovery_manifest_invalid", message: "The recovery file is damaged or belongs to another environment." };
+  }
+  if (result.missing.length) {
+    return { code: "reconciliation_required", message: `The database is missing ${result.missing.length} suppression(s) listed in your recovery file. Reconcile before exporting.` };
+  }
+  if (result.unrecorded) {
+    return { code: "recovery_manifest_outdated", message: "Your recovery file is out of date. Download a new one, then reconcile." };
+  }
+  const { rows } = await pool.query(
+    `SELECT 1 FROM marketing_export_reconciliations
+      WHERE environment = $1 AND manifest_digest = $2
+        AND approved_at > now() - make_interval(mins => $3) LIMIT 1`,
+    [environment, parsed.data.digest, APPROVAL_MINUTES],
+  );
+  return rows.length ? null : { code: "reconciliation_required", message: `Approve reconciliation for this recovery file (valid ${APPROVAL_MINUTES} minutes) before exporting.` };
+}
+
+const reasonSchema = z.string().trim().min(5, "Provide a privacy-minimized reason (at least 5 characters).").max(500);
+
+class Refusal extends Error {
+  constructor(readonly status: number, readonly code: string, message: string) { super(message); }
+}
+
+export function registerConsentLifecycle(app: Express) {
+  const guard = [requirePlatformOwner, platformCsrf, requireRecentSignIn] as const;
+
+  const route = (
+    path: string,
+    fallback: string,
+    handler: (req: Request, res: Response, environment: InquiryEnvironment) => Promise<unknown>,
+  ) =>
+    app.post(path, ...guard, async (req, res) => {
+      try {
+        res.setHeader("Cache-Control", "no-store");
+        if (!(await getConsentLifecycleReady())) {
+          return res.status(503).json({
+            code: "consent_lifecycle_migration_required",
+            message: "Consent lifecycle migrations (0013 and 0014) are not fully applied in this database.",
+          });
+        }
+        await handler(req, res, resolveInquiryEnvironment());
+      } catch (error) {
+        if (error instanceof Refusal) return res.status(error.status).json({ code: error.code, message: error.message });
+        return res.status(500).json({ message: fallback });
+      }
+    });
+
+  const parse = <T extends z.ZodTypeAny>(schema: T, body: unknown): z.infer<T> => {
+    const result = schema.safeParse(body ?? {});
+    if (!result.success) throw new Refusal(400, "invalid_request", result.error.errors[0]?.message ?? "Invalid request.");
+    return result.data;
+  };
+
+  const inquiryId = (req: Request) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) throw new Refusal(400, "invalid_request", "Invalid inquiry ID.");
+    return id;
+  };
+
+  async function transaction<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const result = await work(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** Address lock(s) first, then the row lock; refuses if the address changed in between. */
+  async function lockInquiry(client: PoolClient, environment: string, id: number, extraEmails: string[] = []) {
+    const { rows: [seen] } = await client.query(
+      `SELECT business_email FROM sales_inquiries WHERE id = $1 AND environment = $2`, [id, environment]);
+    if (!seen) throw new Refusal(404, "inquiry_not_found", "Inquiry not found in this environment.");
+    await lockSuppressionKeys(client, environment, [seen.business_email, ...extraEmails]);
+    const { rows: [row] } = await client.query(
+      `SELECT * FROM sales_inquiries WHERE id = $1 AND environment = $2 FOR UPDATE`, [id, environment]);
+    if (!row || marketingSuppressionEmailHash(row.business_email) !== marketingSuppressionEmailHash(seen.business_email)) {
+      throw new Refusal(409, "stale_prospect_state", "This prospect changed while you were working. Refresh and retry.");
+    }
+    return row;
+  }
+
+  route("/api/platform-admin/inquiries/:id/reopen", "Unable to reopen inquiry.", async (req, res, environment) => {
+    const id = inquiryId(req);
+    const body = parse(z.object({ reason: reasonSchema, confirmReopen: z.literal(true, { errorMap: () => ({ message: "Confirm the reopen action." }) }) }).strict(), req.body);
+    const actor = actorOf(req);
+    const stage = await transaction(async (client) => {
+      const row = await lockInquiry(client, environment, id);
+      if (!isInquiryCurrentlyWithdrawn(row)) throw new Refusal(409, "inquiry_not_withdrawn", "Only a withdrawn inquiry can be reopened.");
+      const founding = row.inquiry_type === "founding_customer";
+      const previous = founding ? normalizeFoundingStage(row.qualification_status, row.status) : row.status;
+      // Back to review only: never qualified/approved, and marketing state is not touched.
+      await client.query(
+        `UPDATE sales_inquiries
+            SET inquiry_reopened_at = now(), status = $3, qualification_status = $4, updated_at = now()
+          WHERE id = $1 AND environment = $2`,
+        [id, environment, founding ? "contacted" : "new", founding ? "under_review" : row.qualification_status]);
+      const next = founding ? "under_review" : "new";
+      await recordLifecycleEvent(client, environment, id, "inquiry_reopened", actor, body.reason, {
+        previousStage: previous,
+        reviewStage: next,
+        withdrawal: {
+          withdrawnAt: row.inquiry_withdrawn_at,
+          effectiveAt: row.inquiry_withdrawal_effective_at,
+          verificationMethod: row.inquiry_withdrawal_verification_method,
+          recordedByUserId: row.inquiry_withdrawn_by_user_id,
+        },
+      });
+      await auditBoth(client, environment, id, actor, previous, "inquiry_reopened", body.reason,
+        "prospect.inquiry_reopened", { reviewStage: next });
+      return next;
+    });
+    res.json({ reopened: true, reviewStage: stage });
+  });
+
+  route("/api/platform-admin/inquiries/:id/correct-email", "Unable to correct email address.", async (req, res, environment) => {
+    const id = inquiryId(req);
+    const body = parse(z.object({
+      newEmail: businessEmailSchema,
+      verificationMethod: z.enum(["email_reply_verified", "owner_direct_verification"], { errorMap: () => ({ message: "Choose how the correction was verified." }) }),
+      reason: reasonSchema,
+      confirmCorrection: z.literal(true, { errorMap: () => ({ message: "Confirm the email correction." }) }),
+    }).strict(), req.body);
+    const actor = actorOf(req);
+    const outcome = await transaction(async (client) => {
+      const row = await lockInquiry(client, environment, id, [body.newEmail]);
+      const oldHash = marketingSuppressionEmailHash(row.business_email);
+      const newHash = marketingSuppressionEmailHash(body.newEmail);
+      if (oldHash === newHash) throw new Refusal(400, "email_unchanged", "The new address is the same as the current one.");
+      const dedup = hashInquiryDedup(environment, row.inquiry_type, body.newEmail, row.company_name);
+      const { rows: clash } = await client.query(
+        `SELECT 1 FROM sales_inquiries WHERE environment = $1 AND dedup_hash = $2 AND id <> $3`, [environment, dedup, id]);
+      if (clash.length) throw new Refusal(409, "duplicate_inquiry_for_email", "Another inquiry of this type already uses that address for this company.");
+      // The database trigger withholds consent from the new address and carries any suppression across.
+      const { rows: [updated] } = await client.query(
+        `UPDATE sales_inquiries SET business_email = $3, dedup_hash = $4, updated_at = now()
+          WHERE id = $1 AND environment = $2 RETURNING marketing_consent_withdrawn_at`,
+        [id, environment, body.newEmail, dedup]);
+      const details = {
+        previousEmailHashPrefix: oldHash.slice(0, 12),
+        newEmailHashPrefix: newHash.slice(0, 12),
+        verificationMethod: body.verificationMethod,
+        newAddressSuppressed: Boolean(updated.marketing_consent_withdrawn_at),
+      };
+      await recordLifecycleEvent(client, environment, id, "email_corrected", actor, body.reason, details);
+      await auditBoth(client, environment, id, actor, null, "email_corrected", body.reason, "prospect.email_corrected", details);
+      return details;
+    });
+    res.json({ corrected: true, newAddressSuppressed: outcome.newAddressSuppressed });
+  });
+
+  route("/api/platform-admin/inquiries/:id/marketing-reconsent", "Unable to record reconsent.", async (req, res, environment) => {
+    const id = inquiryId(req);
+    const body = parse(z.object({
+      email: businessEmailSchema,
+      requestedAt: z.string().datetime({ message: "Enter when the prospect asked to receive marketing." }),
+      requestChannel: z.enum(["email_from_address", "signed_written_request"], { errorMap: () => ({ message: "Choose how the prospect asked. An administrator preference is not consent." }) }),
+      requestReference: z.string().trim().regex(/^[A-Za-z0-9._-]{4,80}$/, "Reference must be 4–80 letters, numbers, dots, dashes or underscores."),
+      verificationMethod: z.enum(["email_reply_verified", "owner_direct_verification"], { errorMap: () => ({ message: "Choose how the address was verified." }) }),
+      disclosureVersion: z.literal(PUBLIC_WAITLIST_DISCLOSURE_VERSION, { errorMap: () => ({ message: "Consent must be given against the current disclosure version." }) }),
+      scope: z.literal("email_marketing"),
+      reason: reasonSchema,
+      confirmProspectRequested: z.literal(true, { errorMap: () => ({ message: "Confirm the prospect made this request." }) }),
+    }).strict(), req.body);
+    const actor = actorOf(req);
+    await transaction(async (client) => {
+      const row = await lockInquiry(client, environment, id);
+      const emailHash = marketingSuppressionEmailHash(row.business_email);
+      if (marketingSuppressionEmailHash(body.email) !== emailHash) {
+        throw new Refusal(409, "email_mismatch", "The verified address does not match this inquiry.");
+      }
+      const { rows: [sup] } = await client.query(
+        `SELECT id, suppressed_at FROM marketing_consent_suppressions
+          WHERE environment = $1 AND email_hash = $2 AND reconsented_at IS NULL FOR UPDATE`, [environment, emailHash]);
+      if (!sup) throw new Refusal(409, "not_suppressed", "This address has no active marketing suppression.");
+      const requested = new Date(body.requestedAt);
+      if (requested <= new Date(sup.suppressed_at) || requested.getTime() > Date.now()) {
+        throw new Refusal(409, "request_not_new", "The request must be newer than the withdrawal and not in the future.");
+      }
+      const { rows: withdrawn } = await client.query(
+        `SELECT 1 FROM sales_inquiries
+          WHERE environment = $1 AND LOWER(BTRIM(business_email)) = $2 AND inquiry_withdrawn_at IS NOT NULL
+            AND (inquiry_reopened_at IS NULL OR inquiry_reopened_at < inquiry_withdrawn_at) LIMIT 1`,
+        [environment, body.email]);
+      if (withdrawn.length) throw new Refusal(409, "inquiry_withdrawn", "Reopen the withdrawn inquiry for this address before recording reconsent.");
+
+      await client.query(
+        `INSERT INTO marketing_reconsent_records
+           (environment, email_hash, inquiry_id, consented_at, disclosure_version, verification_method,
+            request_channel, request_reference, consent_scope, actor_user_id, actor_name)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+        [environment, emailHash, id, requested, body.disclosureVersion, body.verificationMethod,
+          body.requestChannel, body.requestReference, body.scope, actor.id, actor.name]);
+      await client.query(
+        `UPDATE marketing_consent_suppressions SET reconsented_at = now(), updated_at = now() WHERE id = $1`, [sup.id]);
+      // Only the verified inquiry becomes marketable. Withdrawal columns are kept as history.
+      await client.query(
+        `UPDATE sales_inquiries SET marketing_consent = TRUE, marketing_reconsented_at = now(), updated_at = now()
+          WHERE id = $1 AND environment = $2`, [id, environment]);
+      const details = {
+        emailHashPrefix: emailHash.slice(0, 12),
+        consentedAt: requested.toISOString(),
+        disclosureVersion: body.disclosureVersion,
+        verificationMethod: body.verificationMethod,
+        requestChannel: body.requestChannel,
+        requestReference: body.requestReference,
+        scope: body.scope,
+        previousSuppressedAt: sup.suppressed_at,
+      };
+      await recordLifecycleEvent(client, environment, id, "marketing_reconsented", actor, body.reason, details);
+      await auditBoth(client, environment, id, actor, "marketing_withdrawn", "marketing_reconsented", body.reason,
+        "prospect.marketing_reconsented", details);
+    });
+    res.json({ reconsented: true });
+  });
+
+  route("/api/platform-admin/marketing-recovery/manifest", "Unable to create recovery file.", async (req, res, environment) => {
+    const actor = actorOf(req);
+    const manifest = await transaction(async (client) => {
+      const { rows } = await client.query(
+        `SELECT email_hash FROM marketing_consent_suppressions
+          WHERE environment = $1 AND reconsented_at IS NULL ORDER BY email_hash`, [environment]);
+      const { rows: [clock] } = await client.query(`SELECT now() AS now`);
+      const base = {
+        format: MANIFEST_FORMAT as typeof MANIFEST_FORMAT,
+        environment,
+        generatedAt: new Date(clock.now).toISOString(),
+        entries: rows.map((r) => r.email_hash as string),
+      };
+      await client.query(
+        `INSERT INTO platform_audit_logs (actor_user_id, action, workspace_id, target_user_id, reason, details, outcome)
+         VALUES ($1, 'marketing_recovery.manifest_downloaded', NULL, NULL, 'Suppression recovery file created', $2::json, 'success')`,
+        [actor.id, JSON.stringify({ environment, entryCount: base.entries.length })]);
+      return { ...base, digest: manifestDigest(base) };
+    });
+    res.json(manifest);
+  });
+
+  route("/api/platform-admin/marketing-recovery/reconcile", "Unable to reconcile.", async (req, res, environment) => {
+    const body = parse(z.object({
+      manifest: recoveryManifestSchema,
+      reason: reasonSchema,
+      restoreMissing: z.boolean().optional().default(false),
+      confirmReconciliation: z.literal(true, { errorMap: () => ({ message: "Confirm this is your latest recovery file." }) }),
+    }).strict(), req.body);
+    const actor = actorOf(req);
+    const result = await transaction(async (client) => {
+      const before = await compareManifest(client, environment, body.manifest);
+      if (!before.valid) throw new Refusal(400, "recovery_manifest_invalid", "The recovery file is damaged or belongs to another environment.");
+      if (before.missing.length && !body.restoreMissing) {
+        throw new Refusal(409, "suppressions_missing", `${before.missing.length} suppression(s) are missing from the database. Choose to restore them.`);
+      }
+      if (before.missing.length) {
+        for (const h of [...before.missing].sort()) {
+          await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`marketing_suppression:${environment}:${h}`]);
+          await client.query(
+            `INSERT INTO marketing_consent_suppressions AS s (environment, email_hash, actor_user_id, actor_name, reason)
+             VALUES ($1, $2, $3, $4, 'Restored from recovery file')
+             ON CONFLICT (environment, email_hash) DO UPDATE
+               SET reconsented_at = NULL, suppressed_at = now(), updated_at = now() WHERE s.reconsented_at IS NOT NULL`,
+            [environment, h, actor.id, actor.name]);
+        }
+        await client.query(
+          `UPDATE sales_inquiries
+              SET original_marketing_consent = COALESCE(original_marketing_consent, marketing_consent),
+                  marketing_consent = FALSE, marketing_reconsented_at = NULL,
+                  marketing_consent_withdrawn_at = COALESCE(marketing_consent_withdrawn_at, now()),
+                  marketing_consent_withdrawal_reason = COALESCE(marketing_consent_withdrawal_reason, 'Restored from recovery file'),
+                  updated_at = now()
+            WHERE environment = $1
+              AND encode(sha256(convert_to(lower(btrim(business_email)), 'UTF8')), 'hex') = ANY($2::text[])`,
+          [environment, before.missing]);
+        await recordLifecycleEvent(client, environment, null, "suppressions_restored", actor, body.reason,
+          { restoredCount: before.missing.length });
+      }
+      if (before.unrecorded) {
+        // Restorations above are kept; approval waits for a file that covers everything in the database.
+        return { approved: false, restored: before.missing.length };
+      }
+      await client.query(
+        `INSERT INTO marketing_export_reconciliations
+           (environment, manifest_digest, entry_count, restored_count, actor_user_id, actor_name, reason)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [environment, body.manifest.digest, body.manifest.entries.length, before.missing.length, actor.id, actor.name, body.reason]);
+      await client.query(
+        `INSERT INTO platform_audit_logs (actor_user_id, action, workspace_id, target_user_id, reason, details, outcome)
+         VALUES ($1, 'marketing_recovery.reconciliation_approved', NULL, NULL, $2, $3::json, 'success')`,
+        [actor.id, body.reason, JSON.stringify({ environment, entryCount: body.manifest.entries.length, restoredCount: before.missing.length })]);
+      return { approved: true, restored: before.missing.length };
+    });
+    res.json({ ...result, approvalMinutes: APPROVAL_MINUTES,
+      ...(result.approved ? {} : { message: "Your recovery file is out of date. Download a new one, then reconcile again." }) });
+  });
+}

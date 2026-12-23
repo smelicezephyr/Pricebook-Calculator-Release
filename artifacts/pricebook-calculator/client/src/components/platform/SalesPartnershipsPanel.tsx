@@ -31,6 +31,8 @@ import {
 } from "@/components/ui/dialog";
 import { paGet, paSend, paDownloadCsv, fmtDate, errorText } from "@/lib/platformAdmin";
 import PrivacyFulfillmentDialog from "./PrivacyFulfillmentDialog";
+import ConsentActionDialog, { type ConsentAction } from "./ConsentActionDialog";
+import MarketingRecoveryPanel from "./MarketingRecoveryPanel";
 import {
   buildProspectTimelineNewestFirst,
   getInternalNotesNewestFirst,
@@ -79,6 +81,10 @@ interface SalesInquiryRow {
   marketing_consent_withdrawn_by_name?: string | null;
   marketing_consent_withdrawal_reason?: string | null;
   inquiry_withdrawn_at?: string | null;
+  inquiry_reopened_at?: string | null;
+  inquiry_is_withdrawn?: boolean;
+  marketing_reconsented_at?: string | null;
+  marketing_suppressed?: boolean;
   inquiry_withdrawal_effective_at?: string | null;
   inquiry_withdrawn_by_name?: string | null;
   inquiry_withdrawal_reason?: string | null;
@@ -209,6 +215,8 @@ interface InquiriesResponse {
   environment?: "development" | "production";
   canManageWaitlistAvailability?: boolean;
   canManagePrivacyFulfillment?: boolean;
+  consentLifecycleReady?: boolean;
+  marketingDisclosureVersion?: string;
   privacySchemaReady?: boolean;
   productionReadiness?: ProductionWaitlistReadiness;
   inquiryProtection?: InquiryProtectionSummary | null;
@@ -337,6 +345,8 @@ export default function SalesPartnershipsPanel() {
   const [newPrivacyReason, setNewPrivacyReason] = useState("");
   const [submittingPrivacyReq, setSubmittingPrivacyReq] = useState(false);
   const [fulfillmentRequest, setFulfillmentRequest] = useState<PrivacyRequestRow | null>(null);
+  const [consentAction, setConsentAction] = useState<ConsentAction | null>(null);
+  const [recoveryManifest, setRecoveryManifest] = useState<unknown>(null);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
 
   // Global waitlist availability controls (collapsed by default — Section 12)
@@ -543,6 +553,22 @@ export default function SalesPartnershipsPanel() {
   };
 
   const canManagePrivacyFulfillment = Boolean(q.data?.canManagePrivacyFulfillment);
+  const lifecycleReady = Boolean(q.data?.consentLifecycleReady);
+  const inquiryWithdrawn = Boolean(selected?.inquiry_is_withdrawn);
+  const marketingWithdrawn = Boolean(
+    selected?.marketing_consent_withdrawn_at &&
+    !(selected.marketing_reconsented_at && selected.marketing_reconsented_at >= selected.marketing_consent_withdrawn_at),
+  );
+  // One plain explanation per unavailable action; the server enforces the same rules.
+  const unavailable = !canManagePrivacyFulfillment
+    ? "Only the Platform Owner can use consent actions."
+    : !lifecycleReady
+      ? "Consent actions need database migration 0014."
+      : null;
+  const reconsentBlocked = unavailable
+    ?? (!selected?.marketing_suppressed ? "Reconsent applies only to a suppressed address."
+      : inquiryWithdrawn ? "Reopen the inquiry before recording reconsent." : null);
+  const reopenBlocked = unavailable ?? (!inquiryWithdrawn ? "Only a withdrawn inquiry can be reopened." : null);
   const selectedPrivacyRequests = selected
     ? (q.data?.privacyRequests ?? []).filter((r) => r.inquiry_id === selected.id)
     : [];
@@ -608,6 +634,7 @@ export default function SalesPartnershipsPanel() {
     try {
       const { blob, filename } = await paDownloadCsv("/inquiries/export", {
         exportProfile,
+        ...(exportProfile === "marketing" && recoveryManifest ? { recoveryManifest } : {}),
         type: typeFilter,
         stage: stageFilter,
         plan: planFilter,
@@ -680,6 +707,17 @@ export default function SalesPartnershipsPanel() {
               </p>
             )}
           </div>
+          {exportProfile === "marketing" && (
+            lifecycleReady && canManagePrivacyFulfillment && targetEnv ? (
+              <MarketingRecoveryPanel environment={targetEnv} onManifest={setRecoveryManifest} />
+            ) : (
+              <p className="text-xs font-medium text-amber-900">
+                {canManagePrivacyFulfillment
+                  ? "Marketing-Safe export is blocked until database migration 0014 is applied."
+                  : "Only the Platform Owner can run a Marketing-Safe export."}
+              </p>
+            )
+          )}
           <div className="flex flex-wrap items-center gap-3">
             <Select value={exportProfile} onValueChange={(v) => setExportProfile(v as "operational" | "marketing")}>
               <SelectTrigger className="w-full sm:w-[320px] h-9 bg-background text-xs" data-testid="select-export-profile">
@@ -693,7 +731,7 @@ export default function SalesPartnershipsPanel() {
             <Button
               type="button"
               size="sm"
-              disabled={exporting || !targetEnv}
+              disabled={exporting || !targetEnv || (exportProfile === "marketing" && !recoveryManifest)}
               onClick={handleExportCsv}
               className="gap-1.5"
               data-testid="button-confirm-export-csv"
@@ -1312,7 +1350,17 @@ export default function SalesPartnershipsPanel() {
                     Privacy &amp; Consent
                   </p>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {selected.marketing_consent_withdrawn_at ? (
+                    {inquiryWithdrawn && (
+                      <span className="rounded-full border border-rose-300 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-900" data-testid="badge-inquiry-withdrawn">
+                        Inquiry Withdrawn
+                      </span>
+                    )}
+                    {selected.marketing_suppressed && (
+                      <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-900" data-testid="badge-marketing-suppressed">
+                        Email Suppressed
+                      </span>
+                    )}
+                    {marketingWithdrawn ? (
                       <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-900" data-testid="badge-marketing-withdrawn">
                         Marketing Withdrawn
                       </span>
@@ -1337,7 +1385,7 @@ export default function SalesPartnershipsPanel() {
                   <p><strong>Operational Contact Consent:</strong> {selected.contact_consent ? "Confirmed" : "Not confirmed"}</p>
                   <p>
                     <strong>Marketing Consent:</strong>{" "}
-                    {selected.marketing_consent_withdrawn_at
+                    {marketingWithdrawn
                       ? "Withdrawn"
                       : selected.marketing_consent
                         ? "Opted in"
@@ -1360,7 +1408,7 @@ export default function SalesPartnershipsPanel() {
                 </div>
 
                 {/* Owner-Only Marketing Consent Withdrawal Action */}
-                {canManagePrivacyFulfillment && selected.marketing_consent && !selected.marketing_consent_withdrawn_at && (
+                {canManagePrivacyFulfillment && selected.marketing_consent && !marketingWithdrawn && (
                   <div className="border-t border-border/60 pt-2 space-y-1.5">
                     <div className="flex flex-col sm:flex-row gap-1.5">
                       <Input
@@ -1484,9 +1532,55 @@ export default function SalesPartnershipsPanel() {
                   )}
                 </div>
 
+                {selected.marketing_reconsented_at && !marketingWithdrawn && (
+                  <p className="border-t border-border/60 pt-2 text-emerald-900">
+                    <strong>Verified Reconsent:</strong> {fmtDate(selected.marketing_reconsented_at)} (earlier withdrawal kept in history)
+                  </p>
+                )}
+                {selected.inquiry_reopened_at && !inquiryWithdrawn && (
+                  <p className="text-foreground"><strong>Inquiry Reopened:</strong> {fmtDate(selected.inquiry_reopened_at)}</p>
+                )}
+
+                <div className="border-t border-border/60 pt-2 space-y-1" data-testid="consent-actions">
+                  <div className="flex flex-wrap gap-1.5">
+                    <Button type="button" size="sm" variant="outline" className="h-7 text-xs" disabled={Boolean(reopenBlocked)} onClick={() => setConsentAction("reopen")} data-testid="button-reopen-inquiry">
+                      Reopen Inquiry
+                    </Button>
+                    <Button type="button" size="sm" variant="outline" className="h-7 text-xs" disabled={Boolean(reconsentBlocked)} onClick={() => setConsentAction("marketing-reconsent")} data-testid="button-reconsent">
+                      Verified Reconsent
+                    </Button>
+                    <Button type="button" size="sm" variant="outline" className="h-7 text-xs" disabled={Boolean(unavailable)} onClick={() => setConsentAction("correct-email")} data-testid="button-correct-email">
+                      Correct Email
+                    </Button>
+                  </div>
+                  {unavailable ? (
+                    <p className="text-[11px] text-muted-foreground">{unavailable}</p>
+                  ) : (
+                    <>
+                      {reopenBlocked && <p className="text-[11px] text-muted-foreground">Reopen: {reopenBlocked}</p>}
+                      {reconsentBlocked && <p className="text-[11px] text-muted-foreground">Reconsent: {reconsentBlocked}</p>}
+                    </>
+                  )}
+                </div>
+
+                {consentAction && (
+                  <ConsentActionDialog
+                    key={`${consentAction}-${selected.id}`}
+                    action={consentAction}
+                    inquiry={selected}
+                    disclosureVersion={q.data?.marketingDisclosureVersion ?? ""}
+                    onClose={() => setConsentAction(null)}
+                    onDone={(message) => {
+                      setConsentAction(null);
+                      setPrivacyActionMessage(message);
+                      void qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
+                    }}
+                  />
+                )}
+
                 {selected.inquiry_withdrawn_at && (
                   <p className="border-t border-border/60 pt-2 text-amber-900" data-testid="inquiry-withdrawal-details">
-                    <strong>Inquiry Withdrawn:</strong> effective {fmtDate(selected.inquiry_withdrawal_effective_at ?? selected.inquiry_withdrawn_at)}
+                    <strong>{inquiryWithdrawn ? "Inquiry Withdrawn" : "Earlier Withdrawal"}:</strong> effective {fmtDate(selected.inquiry_withdrawal_effective_at ?? selected.inquiry_withdrawn_at)}
                     {" · "}recorded {fmtDate(selected.inquiry_withdrawn_at)}
                     {selected.inquiry_withdrawn_by_name ? ` by ${selected.inquiry_withdrawn_by_name}` : ""}
                   </p>
@@ -1517,6 +1611,12 @@ export default function SalesPartnershipsPanel() {
               </div>
 
               {/* Individual Prospect Acquisition Stage Controls */}
+              {inquiryWithdrawn && (
+                <p className="rounded-md border border-rose-300 bg-rose-50 p-2.5 text-xs font-medium text-rose-900" data-testid="pipeline-locked-notice">
+                  Pipeline is locked because this inquiry was withdrawn. Use Reopen Inquiry to return it to review. Notes can still be added.
+                </p>
+              )}
+
               {selected.inquiry_type === "founding_customer" && selectedStage ? (
                 <div className="rounded-lg border border-border p-3.5 space-y-3" data-testid="founding-pipeline-controls">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1593,7 +1693,7 @@ export default function SalesPartnershipsPanel() {
                   <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
                     Independent Commercial Status ({selected.inquiry_type === "enterprise" ? "Enterprise / PE" : "Consultant Partner"})
                   </p>
-                  <Select value={draftStatus} onValueChange={(v) => setDraftStatus(v as SalesInquiryRow["status"])}>
+                  <Select value={draftStatus} disabled={inquiryWithdrawn} onValueChange={(v) => setDraftStatus(v as SalesInquiryRow["status"])}>
                     <SelectTrigger className="h-9 text-xs">
                       <SelectValue />
                     </SelectTrigger>
@@ -1717,6 +1817,12 @@ export default function SalesPartnershipsPanel() {
                               ? "Marketing Consent Withdrawn"
                               : ev.newStatus === "inquiry_withdrawal_recorded"
                                 ? "Inquiry Withdrawal Recorded"
+                              : ev.newStatus === "inquiry_reopened"
+                                ? "Inquiry Reopened"
+                              : ev.newStatus === "email_corrected"
+                                ? "Email Address Corrected"
+                              : ev.newStatus === "marketing_reconsented"
+                                ? "Marketing Reconsent Verified"
                               : ev.newStatus === "privacy_request_recorded"
                                 ? "Privacy Request Recorded"
                                 : "Privacy Request Updated"}{" "}

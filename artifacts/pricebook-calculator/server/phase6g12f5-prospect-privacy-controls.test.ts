@@ -14,6 +14,7 @@ import {
   setInquiryEnvironmentForTests,
   setRateLimitEnvForTests,
 } from "./salesInquiries";
+import { marketingExportBody } from "./consentTestSupport";
 import { PROVISIONAL_RETENTION_POLICY } from "@shared/retentionPolicy";
 import { buildProspectTimelineNewestFirst } from "@shared/prospectTimeline";
 
@@ -316,7 +317,7 @@ test("Phase 6G.12F.5A — Cross-inquiry, cross-company, case/whitespace-normaliz
         "x-platform-csrf": "csrf-6g12f5",
         origin: srv.base,
       },
-      body: JSON.stringify({ exportProfile: "marketing" }),
+      body: await marketingExportBody(srv.base, adminHeaders(srv.base)),
     });
     assert.equal(mktExport.status, 200);
     const mktCsv = await mktExport.text();
@@ -601,7 +602,10 @@ test("Phase 6G.12F.5A — Migration 0013 pre-migration upgrade, idempotent reapp
   const mig0013Sql = fs.readFileSync(mig0013Path, "utf8");
 
   try {
-    // 1. Simulate pre-0013 schema inside this disposable test DB
+    // 1. Simulate pre-0013 schema inside this disposable test DB (0014 depends on 0013, so remove it first)
+    for (const t of ["withdrawn_pipeline_guard", "withdrawal_suppresses", "email_change_protection"]) {
+      await pool.query(`DROP TRIGGER IF EXISTS trg_sales_inquiries_${t} ON sales_inquiries`);
+    }
     await pool.query(`DROP TRIGGER IF EXISTS trg_sales_inquiries_marketing_suppression ON sales_inquiries`);
     await pool.query(`DROP TABLE IF EXISTS prospect_privacy_requests CASCADE`);
     await pool.query(`DROP TABLE IF EXISTS marketing_consent_suppressions CASCADE`);
@@ -680,7 +684,9 @@ test("Phase 6G.12F.5A — Migration 0013 pre-migration upgrade, idempotent reapp
 async function withPrivacyApp(run: (srv: Awaited<ReturnType<typeof startPrivacyTestApp>>) => Promise<void>) {
   await seedOpenDevWaitlist();
   // The previous test leaves this disposable DB upgraded; reapplying is idempotent.
-  await pool.query(fs.readFileSync(path.resolve(process.cwd(), "migrations/0013_phase6g12f5_prospect_privacy_controls.sql"), "utf8"));
+  for (const file of ["0013_phase6g12f5_prospect_privacy_controls.sql", "0014_phase6g12f5h_consent_lifecycle.sql"]) {
+    await pool.query(fs.readFileSync(path.resolve(process.cwd(), "migrations", file), "utf8"));
+  }
   setInquiryEnvironmentForTests("development");
   setRateLimitEnvForTests({
     NODE_ENV: "development",
@@ -718,7 +724,7 @@ async function seedInquiry(email: string, key: string, environment = "developmen
   return row.id as number;
 }
 
-test("Phase 6G.12F.5B — lost is not withdrawal; explicit evidence is owner-only, idempotent, and preserves sales and marketing state", async () => {
+test("Phase 6G.12F.5B/H — lost is not withdrawal; explicit evidence is owner-only, idempotent, preserves sales state, and withdraws marketing", async () => {
   await withPrivacyApp(async (srv) => {
     const id = await seedInquiry("lost-lead@example.invalid", "dedup-5b-lost", "development", "lost");
     const prodId = await seedInquiry("lost-lead@example.invalid", "dedup-5b-lost-prod", "production", "lost");
@@ -755,7 +761,8 @@ test("Phase 6G.12F.5B — lost is not withdrawal; explicit evidence is owner-onl
 
     const { rows: [after] } = await pool.query(`SELECT * FROM sales_inquiries WHERE id = $1`, [id]);
     assert.equal(after.status, "lost");
-    assert.equal(after.marketing_consent, true);
+    assert.equal(after.marketing_consent, false);
+    assert.equal(after.original_marketing_consent, true);
     assert.equal(after.inquiry_withdrawal_effective_at.toISOString(), "2020-01-02T00:00:00.000Z");
     assert.equal(after.inquiry_withdrawn_by_name, "Canonical Owner");
     const { rows: [prod] } = await pool.query(`SELECT inquiry_withdrawn_at FROM sales_inquiries WHERE id = $1`, [prodId]);

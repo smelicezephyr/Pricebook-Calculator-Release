@@ -45,6 +45,7 @@ import {
   setInquiryRateLimitClockForTests,
   setInquiryRateLimitConfigForTests,
 } from "./salesInquiries";
+import { marketingExportBody } from "./consentTestSupport";
 import { FOUNDING_CAMPAIGN_KEY } from "@shared/billing";
 import { buildProspectTimelineNewestFirst, getInternalNotesNewestFirst } from "@shared/prospectTimeline";
 import { CAMPAIGN_LIFECYCLE_STATES, reserveFoundingMembership } from "./promotionalCampaigns";
@@ -1677,7 +1678,7 @@ test("Phase 6G.11C: Unconditional Marketing-Safe CSV consent enforcement, ISO 86
     const mktAllRes = await fetch(`${base}/api/platform-admin/inquiries/export`, {
       method: "POST",
       headers: adminHeaders(),
-      body: JSON.stringify({ exportProfile: "marketing", type: "all", marketingConsent: "all" }),
+      body: await marketingExportBody(base, adminHeaders(), { type: "all", marketingConsent: "all" }),
     });
     assert.equal(mktAllRes.status, 200);
     const mktAllCsv = await mktAllRes.text();
@@ -1692,7 +1693,7 @@ test("Phase 6G.11C: Unconditional Marketing-Safe CSV consent enforcement, ISO 86
     const mktBypassRes = await fetch(`${base}/api/platform-admin/inquiries/export`, {
       method: "POST",
       headers: adminHeaders(),
-      body: JSON.stringify({ exportProfile: "marketing", marketingConsent: "false" }),
+      body: await marketingExportBody(base, adminHeaders(), { marketingConsent: "false" }),
     });
     assert.equal(mktBypassRes.status, 200);
     const mktBypassCsv = await mktBypassRes.text();

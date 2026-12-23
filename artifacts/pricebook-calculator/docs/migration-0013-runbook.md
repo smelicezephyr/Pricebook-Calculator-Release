@@ -40,4 +40,5 @@ privacy request writes return 503.
 - A project checkpoint restore can return the **development** database to a pre-0013 schema. Publishing from that state
   can propose dropping production tables or columns. Re-apply 0013 to development before publishing anything.
 - A **database** restore to an earlier point loses later withdrawals. Export `marketing_consent_suppressions` first,
-  re-insert the rows after the restore, and re-apply 0013.
+  re-insert the rows after the restore, and re-apply 0013. With 0014, follow
+  [migration-0014-runbook.md](migration-0014-runbook.md#recovery-backups-and-restoration) instead.
