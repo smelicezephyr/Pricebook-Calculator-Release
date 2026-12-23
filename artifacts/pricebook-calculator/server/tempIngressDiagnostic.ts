@@ -1,5 +1,6 @@
 import type { Express, Request, RequestHandler, Response } from "express";
 import { isIP } from "node:net";
+import { getAuth } from "@clerk/express";
 import { requirePlatformOwner, requireRecentSignIn } from "./platformSecurity";
 import {
   DEFAULT_TRUSTED_PROXY_HOPS,
@@ -10,9 +11,9 @@ import {
 } from "./salesInquiries";
 
 /**
- * TEMPORARY DIAGNOSTIC MODULE (Phase 6G.12B)
+ * TEMPORARY DIAGNOSTIC MODULE (Phase 6G.12B / 6G.12B.1)
  *
- * Strictly read-only, fail-closed, time-bounded production ingress topology diagnostic
+ * Strictly read-only, fail-closed, immutable-window production ingress topology diagnostic
  * for canonical Platform Owner empirical verification of X-Forwarded-For and socket peer
  * behavior across production origins prior to Gate A configuration.
  *
@@ -22,6 +23,8 @@ import {
 
 export const TEMP_INGRESS_DIAGNOSTIC_PATH = "/api/platform-admin/diagnostics/ingress-topology" as const;
 export const TEMP_INGRESS_DIAGNOSTIC_MAX_WINDOW_MS = 60 * 60 * 1000; // 60 minutes hard cap
+export const TEMP_INGRESS_DIAGNOSTIC_MAX_AUTH_AGE_SEC = 600; // 10 minutes
+export const TEMP_INGRESS_DIAGNOSTIC_MAX_FVA_MIN = 10; // 10 minutes
 
 // Strict ISO 8601 UTC timestamp format (must explicitly end in Z or +00:00)
 const STRICT_UTC_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|\+00:00)$/;
@@ -32,53 +35,174 @@ export interface TempIngressDiagnosticGateResult {
     | "active"
     | "disabled"
     | "non_production_environment"
+    | "missing_activation"
+    | "invalid_activation"
+    | "activation_in_future"
     | "missing_expiration"
     | "invalid_expiration"
-    | "expired"
-    | "window_too_long";
+    | "expiration_not_after_activation"
+    | "window_too_long"
+    | "expired";
+  activatedAtIso: string | null;
   expiresAtIso: string | null;
 }
 
+/**
+ * Evaluates the immutable, bounded temporary diagnostic activation window.
+ *
+ * Security invariants:
+ * - Requires explicit ENABLE_TEMP_INGRESS_DIAGNOSTIC === "true".
+ * - Requires server-authoritative production environment.
+ * - Requires BOTH TEMP_INGRESS_DIAGNOSTIC_ACTIVATED_AT and TEMP_INGRESS_DIAGNOSTIC_EXPIRES_AT
+ *   in strict ISO 8601 UTC format.
+ * - Total configured window (expiresMs - activatedMs) MUST be > 0 and <= 60 minutes.
+ *   An initially oversized window NEVER becomes valid as time advances.
+ * - Activation timestamp MUST NOT be in the future (activatedMs <= nowMs).
+ * - Current time MUST fall strictly within [activatedMs, expiresMs).
+ * - No automatic renewal or sliding expiration; restarts/new Autoscale instances read the
+ *   exact same immutable timestamps.
+ */
 export function evaluateTempIngressDiagnosticGate(
   env: NodeJS.ProcessEnv = process.env,
   nowMs: number = Date.now(),
 ): TempIngressDiagnosticGateResult {
   if (env.ENABLE_TEMP_INGRESS_DIAGNOSTIC !== "true") {
-    return { active: false, reason: "disabled", expiresAtIso: null };
+    return { active: false, reason: "disabled", activatedAtIso: null, expiresAtIso: null };
   }
 
   if (resolveInquiryEnvironment() !== "production") {
-    return { active: false, reason: "non_production_environment", expiresAtIso: null };
+    return { active: false, reason: "non_production_environment", activatedAtIso: null, expiresAtIso: null };
+  }
+
+  const rawActivated = env.TEMP_INGRESS_DIAGNOSTIC_ACTIVATED_AT?.trim() ?? "";
+  if (!rawActivated) {
+    return { active: false, reason: "missing_activation", activatedAtIso: null, expiresAtIso: null };
+  }
+  if (!STRICT_UTC_ISO_RE.test(rawActivated)) {
+    return { active: false, reason: "invalid_activation", activatedAtIso: null, expiresAtIso: null };
+  }
+  const activatedMs = Date.parse(rawActivated);
+  if (!Number.isFinite(activatedMs)) {
+    return { active: false, reason: "invalid_activation", activatedAtIso: null, expiresAtIso: null };
   }
 
   const rawExpires = env.TEMP_INGRESS_DIAGNOSTIC_EXPIRES_AT?.trim() ?? "";
   if (!rawExpires) {
-    return { active: false, reason: "missing_expiration", expiresAtIso: null };
+    return { active: false, reason: "missing_expiration", activatedAtIso: null, expiresAtIso: null };
   }
-
   if (!STRICT_UTC_ISO_RE.test(rawExpires)) {
-    return { active: false, reason: "invalid_expiration", expiresAtIso: null };
+    return { active: false, reason: "invalid_expiration", activatedAtIso: null, expiresAtIso: null };
   }
-
   const expiresMs = Date.parse(rawExpires);
   if (!Number.isFinite(expiresMs)) {
-    return { active: false, reason: "invalid_expiration", expiresAtIso: null };
+    return { active: false, reason: "invalid_expiration", activatedAtIso: null, expiresAtIso: null };
   }
 
-  const remainingMs = expiresMs - nowMs;
-  if (remainingMs <= 0) {
-    return { active: false, reason: "expired", expiresAtIso: null };
+  // Validate immutable window bounds FIRST so oversized or inverted windows fail permanently
+  const totalWindowMs = expiresMs - activatedMs;
+  if (totalWindowMs <= 0) {
+    return { active: false, reason: "expiration_not_after_activation", activatedAtIso: null, expiresAtIso: null };
+  }
+  if (totalWindowMs > TEMP_INGRESS_DIAGNOSTIC_MAX_WINDOW_MS) {
+    return { active: false, reason: "window_too_long", activatedAtIso: null, expiresAtIso: null };
   }
 
-  if (remainingMs > TEMP_INGRESS_DIAGNOSTIC_MAX_WINDOW_MS) {
-    return { active: false, reason: "window_too_long", expiresAtIso: null };
+  if (activatedMs > nowMs) {
+    return { active: false, reason: "activation_in_future", activatedAtIso: null, expiresAtIso: null };
+  }
+
+  if (nowMs >= expiresMs) {
+    return { active: false, reason: "expired", activatedAtIso: null, expiresAtIso: null };
   }
 
   return {
     active: true,
     reason: "active",
+    activatedAtIso: new Date(activatedMs).toISOString(),
     expiresAtIso: new Date(expiresMs).toISOString(),
   };
+}
+
+export interface DiagnosticRecentSignInResult {
+  allowed: boolean;
+  reason:
+    | "valid_recent_auth"
+    | "missing_claims"
+    | "invalid_fva"
+    | "invalid_auth_time"
+    | "future_auth_time"
+    | "stale_auth"
+    | "conflicting_auth_age"
+    | "missing_freshness_evidence";
+}
+
+/**
+ * Diagnostic-specific strict fresh-authentication verifier (does not alter shared
+ * platformSecurity.requireRecentSignIn).
+ *
+ * Rejects missing claims, malformed/non-numeric claims, future auth_time, stale claims,
+ * negative fva values other than Clerk's documented -1 ("disabled/unavailable"), and any
+ * conflicting authentication-age evidence where one claim is fresh and another is stale/future.
+ */
+export function evaluateDiagnosticRecentSignIn(
+  claims: { fva?: unknown; auth_time?: unknown } | null | undefined,
+  nowMs: number = Date.now(),
+): DiagnosticRecentSignInResult {
+  if (!claims || typeof claims !== "object") {
+    return { allowed: false, reason: "missing_claims" };
+  }
+
+  const nowSec = nowMs / 1000;
+
+  // Evaluate fva if present
+  let fvaState: "absent" | "disabled_sentinel" | "fresh" | "stale" = "absent";
+  if (claims.fva !== undefined && claims.fva !== null) {
+    if (!Array.isArray(claims.fva) || claims.fva.length === 0) {
+      return { allowed: false, reason: "invalid_fva" };
+    }
+    const fvaFirst = claims.fva[0];
+    if (typeof fvaFirst !== "number" || !Number.isFinite(fvaFirst)) {
+      return { allowed: false, reason: "invalid_fva" };
+    }
+    if (fvaFirst === -1) {
+      // Clerk documented sentinel when factor verification age tracking is disabled
+      fvaState = "disabled_sentinel";
+    } else if (fvaFirst < 0) {
+      return { allowed: false, reason: "invalid_fva" };
+    } else if (fvaFirst <= TEMP_INGRESS_DIAGNOSTIC_MAX_FVA_MIN) {
+      fvaState = "fresh";
+    } else {
+      fvaState = "stale";
+    }
+  }
+
+  // Evaluate auth_time if present
+  let authTimeState: "absent" | "fresh" | "stale" = "absent";
+  if (claims.auth_time !== undefined && claims.auth_time !== null) {
+    if (typeof claims.auth_time !== "number" || !Number.isFinite(claims.auth_time)) {
+      return { allowed: false, reason: "invalid_auth_time" };
+    }
+    const ageSec = nowSec - claims.auth_time;
+    if (ageSec < 0) {
+      return { allowed: false, reason: "future_auth_time" };
+    }
+    authTimeState = ageSec <= TEMP_INGRESS_DIAGNOSTIC_MAX_AUTH_AGE_SEC ? "fresh" : "stale";
+  }
+
+  // Reject conflicting freshness evidence (one fresh, the other stale)
+  if ((fvaState === "fresh" && authTimeState === "stale") || (authTimeState === "fresh" && fvaState === "stale")) {
+    return { allowed: false, reason: "conflicting_auth_age" };
+  }
+
+  if (fvaState === "stale" || authTimeState === "stale") {
+    return { allowed: false, reason: "stale_auth" };
+  }
+
+  if (fvaState === "fresh" || authTimeState === "fresh") {
+    return { allowed: true, reason: "valid_recent_auth" };
+  }
+
+  return { allowed: false, reason: "missing_freshness_evidence" };
 }
 
 function normalizeDiagnosticIp(raw: string): string {
@@ -176,6 +300,7 @@ export interface TempIngressDiagnosticOptions {
   nowMs?: () => number;
   ownerMiddleware?: RequestHandler;
   recentSignInMiddleware?: RequestHandler;
+  getSessionClaims?: (req: Request) => { fva?: unknown; auth_time?: unknown } | null | undefined;
 }
 
 export function registerTempIngressDiagnostic(
@@ -186,6 +311,9 @@ export function registerTempIngressDiagnostic(
   const getNowMs = opts.nowMs ?? (() => Date.now());
   const ownerMw = opts.ownerMiddleware ?? requirePlatformOwner;
   const recentMw = opts.recentSignInMiddleware ?? requireRecentSignIn;
+  const extractClaims =
+    opts.getSessionClaims ??
+    ((req: Request) => getAuth(req)?.sessionClaims as { fva?: unknown; auth_time?: unknown } | null | undefined);
 
   const gateMiddleware: RequestHandler = (_req, res, next) => {
     applyAntiCacheHeaders(res);
@@ -193,7 +321,19 @@ export function registerTempIngressDiagnostic(
     if (!gate.active) {
       return res.status(404).json({ message: "Not found." });
     }
+    res.locals.tempIngressDiagnosticActivatedAt = gate.activatedAtIso;
     res.locals.tempIngressDiagnosticExpiresAt = gate.expiresAtIso;
+    next();
+  };
+
+  const strictDiagnosticFreshAuthMw: RequestHandler = (req, res, next) => {
+    const check = evaluateDiagnosticRecentSignIn(extractClaims(req), getNowMs());
+    if (!check.allowed) {
+      return res.status(403).json({
+        code: "reauthentication_required",
+        message: "This temporary diagnostic requires a verified fresh sign-in within 10 minutes.",
+      });
+    }
     next();
   };
 
@@ -202,6 +342,7 @@ export function registerTempIngressDiagnostic(
     gateMiddleware,
     ownerMw,
     recentMw,
+    strictDiagnosticFreshAuthMw,
     (req, res) => {
       applyAntiCacheHeaders(res);
       const env = getEnv();
@@ -252,6 +393,7 @@ export function registerTempIngressDiagnostic(
           resolvedClientIp: currentResolvedIp,
           configError: currentResolverError,
         },
+        diagnosticActivatedAt: res.locals.tempIngressDiagnosticActivatedAt ?? null,
         diagnosticExpiresAt: res.locals.tempIngressDiagnosticExpiresAt ?? null,
       });
     },
