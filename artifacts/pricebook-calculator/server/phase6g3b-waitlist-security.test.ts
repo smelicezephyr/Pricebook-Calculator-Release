@@ -78,6 +78,7 @@ function createTestServer(opts: { trustProxy?: boolean | number } = {}) {
     req.auth = Object.assign(
       () => ({
         tokenType: "session_token",
+        isAuthenticated: Boolean(role),
         userId: role ? "user_test_waitlist" : null,
         sessionId: role ? "sess_test_waitlist" : null,
         sessionClaims: fresh

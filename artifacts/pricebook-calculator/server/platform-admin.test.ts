@@ -28,7 +28,7 @@ test("platform APIs enforce roles, CSRF, confirmations, isolation, and audits", 
     if(role)req.user={id:owner,role:"admin",platformRole:role==="super_admin"?"super_admin":"none",
       appStatus:req.get("X-Test-Suspended")?"suspended":"active"} as Express.User;
     req.isAuthenticated=(()=>!!req.user) as typeof req.isAuthenticated;
-    Object.assign(req,{auth:Object.assign(()=>({userId:"user_TEST_ONLY",sessionId:"sess_TEST_ONLY",tokenType:"session_token",
+    Object.assign(req,{auth:Object.assign(()=>({userId:"user_TEST_ONLY",sessionId:"sess_TEST_ONLY",tokenType:"session_token",isAuthenticated:!!req.user,
       sessionClaims:{fva:[req.get("X-Test-Stale")?90:1,-1]}}),{[Symbol.for("@clerk/express.auth")]:true})});
     next();
   });

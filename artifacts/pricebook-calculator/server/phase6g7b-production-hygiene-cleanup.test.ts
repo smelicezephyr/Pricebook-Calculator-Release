@@ -302,6 +302,7 @@ test("Permanent platform security middleware: fail-closed requireRecentSignIn, p
     req.auth = Object.assign(
       () => ({
         tokenType: "session_token",
+        isAuthenticated: mockState.authenticated,
         userId: mockState.authenticated ? "user_test_owner" : null,
         sessionId: mockState.authenticated ? "sess_test" : null,
         sessionClaims: mockState.sessionClaims ?? null,

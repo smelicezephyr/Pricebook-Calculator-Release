@@ -21,11 +21,22 @@ export interface SafeClerkAuthResult {
 const clerkAuthCache = new WeakMap<Request, SafeClerkAuthResult>();
 
 /**
+ * Clears any stale Clerk-backed identity and derived workspace context from the request
+ * so downstream middleware can never honor or restore unverified owner/admin/workspace access.
+ */
+export function clearStaleClerkIdentity(req: Request): void {
+  req.user = undefined;
+  req.workspace = undefined;
+}
+
+/**
  * Safely reads Clerk authentication state ONCE per request without throwing
  * `TypeError: Cannot read properties of null (reading 'tokenType')` when
  * Clerk's `requestState.toAuth()` returns `null` (e.g., during handshake/session refresh).
  * - Evaluates `req.auth()` at most once per HTTP request (memoized via WeakMap).
- * - Enforces Clerk's `session_token` acceptance semantics (rejects non-session tokens).
+ * - Strictly requires `tokenType === "session_token"`, `isAuthenticated === true`,
+ *   non-pending `sessionStatus`, and a valid non-empty `userId`.
+ * - Rejects missing, undefined, null, malformed, or non-session token types.
  * - Never swallows unexpected SDK errors thrown by `req.auth()`.
  * - Never exposes tokens, cookies, or raw credentials.
  */
@@ -49,6 +60,8 @@ export function getSafeClerkAuth(req: Request): SafeClerkAuthResult {
   const rawAuthObject = (rawAuthFn as () => unknown)() as
     | {
         tokenType?: unknown;
+        isAuthenticated?: unknown;
+        sessionStatus?: unknown;
         userId?: unknown;
         sessionId?: unknown;
         sessionClaims?: unknown;
@@ -67,31 +80,48 @@ export function getSafeClerkAuth(req: Request): SafeClerkAuthResult {
     return nullState;
   }
 
-  // Match @clerk/express getAuth(req) default behavior: only accept session_token auth objects
-  if (rawAuthObject.tokenType !== undefined && rawAuthObject.tokenType !== "session_token") {
-    const nonSession: SafeClerkAuthResult = {
+  if (typeof rawAuthObject !== "object") {
+    const malformed: SafeClerkAuthResult = {
       status: "unauthenticated",
       userId: null,
       sessionId: null,
       sessionClaims: null,
     };
-    clerkAuthCache.set(req, nonSession);
-    return nonSession;
+    clerkAuthCache.set(req, malformed);
+    return malformed;
   }
 
-  const userId = typeof rawAuthObject.userId === "string" && rawAuthObject.userId.length > 0
-    ? rawAuthObject.userId
-    : null;
-  const sessionId = typeof rawAuthObject.sessionId === "string" && rawAuthObject.sessionId.length > 0
-    ? rawAuthObject.sessionId
-    : null;
+  // Strictly require Clerk session_token, explicit isAuthenticated === true, non-pending status, and non-empty userId
+  const tokenTypeValid = rawAuthObject.tokenType === "session_token";
+  const explicitlyAuthenticated = rawAuthObject.isAuthenticated === true;
+  const notPending = rawAuthObject.sessionStatus !== "pending";
+  const userId =
+    typeof rawAuthObject.userId === "string" && rawAuthObject.userId.trim().length > 0
+      ? rawAuthObject.userId
+      : null;
+
+  if (!tokenTypeValid || !explicitlyAuthenticated || !notPending || !userId) {
+    const unauthenticated: SafeClerkAuthResult = {
+      status: "unauthenticated",
+      userId: null,
+      sessionId: null,
+      sessionClaims: null,
+    };
+    clerkAuthCache.set(req, unauthenticated);
+    return unauthenticated;
+  }
+
+  const sessionId =
+    typeof rawAuthObject.sessionId === "string" && rawAuthObject.sessionId.trim().length > 0
+      ? rawAuthObject.sessionId
+      : null;
   const sessionClaims =
     rawAuthObject.sessionClaims && typeof rawAuthObject.sessionClaims === "object"
       ? (rawAuthObject.sessionClaims as Record<string, unknown>)
       : null;
 
   const result: SafeClerkAuthResult = {
-    status: userId ? "authenticated" : "unauthenticated",
+    status: "authenticated",
     userId,
     sessionId,
     sessionClaims,
@@ -209,14 +239,12 @@ export const bridgeClerkUser: RequestHandler = async (req, res, next) => {
   }
 
   const { userId: clerkUserId, sessionId } = clerkAuth;
-  if (!clerkUserId) {
-    // Fail closed: if Clerk middleware is active and reports null/unauthenticated state,
-    // never allow a stale Clerk-backed req.user (or platformRole/isPlatformOwner) to persist.
-    if (
-      (clerkAuth.status === "null_auth_state" || clerkAuth.status === "unauthenticated") &&
-      req.user?.clerkUserId
-    ) {
-      req.user = undefined;
+  if (clerkAuth.status !== "authenticated" || !clerkUserId) {
+    // Fail closed identically across ALL environments: whenever a Clerk-backed req.user
+    // exists and Clerk auth is unavailable, null, pending, invalid, or unauthenticated,
+    // clear the stale identity and any derived workspace context immediately.
+    if (req.user?.clerkUserId) {
+      clearStaleClerkIdentity(req);
     }
     return next();
   }

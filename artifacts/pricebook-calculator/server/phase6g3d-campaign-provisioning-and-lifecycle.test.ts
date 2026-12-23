@@ -280,6 +280,7 @@ test("Phase 6G.9A: HTTP provisioning endpoint enforces canonical owner, CSRF, re
     req.auth = Object.assign(
       () => ({
         tokenType: "session_token",
+        isAuthenticated: mode !== "none",
         userId: mode === "none" ? null : "user_test_6g9a",
         sessionId: mode === "none" ? null : "sess_test_6g9a",
         sessionClaims: fresh

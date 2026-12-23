@@ -21,14 +21,32 @@ type MockClerkMode =
   | "owner_fresh"
   | "owner_stale"
   | "member_fresh"
+  | "suspended_clerk_user"
   | "sdk_error"
-  | "stale_user_with_null_auth";
+  | "stale_owner_with_null_auth"
+  | "missing_auth_stale_owner"
+  | "missing_auth_stale_super_admin"
+  | "missing_auth_stale_workspace_member"
+  | "pending_session_signed_out_shape"
+  | "pending_session_raw_flag"
+  | "undefined_token_type"
+  | "null_token_type"
+  | "non_session_token_type"
+  | "explicit_unauthenticated_with_userid"
+  | "malformed_auth_object"
+  | "mismatched_passport_owner_vs_clerk_member"
+  | "legacy_non_clerk_passport_user";
 
 interface TestFixtures {
   ownerUserId: number;
   ownerClerkId: string;
+  superAdminUserId: number;
+  superAdminClerkId: string;
   memberUserId: number;
   memberClerkId: string;
+  suspendedUserId: number;
+  suspendedClerkId: string;
+  legacyUserId: number;
   workspaceId: number;
 }
 
@@ -51,7 +69,9 @@ async function seedFixtures(): Promise<TestFixtures> {
   );
 
   const ownerClerkId = "user_phase6g12e4b_owner";
+  const superAdminClerkId = "user_phase6g12e4b_superadmin";
   const memberClerkId = "user_phase6g12e4b_member";
+  const suspendedClerkId = "user_phase6g12e4b_suspended";
 
   const { rows: [owner] } = await pool.query<{ id: number }>(
     `INSERT INTO users (email, name, clerk_user_id, platform_role, app_status, role)
@@ -59,12 +79,30 @@ async function seedFixtures(): Promise<TestFixtures> {
      RETURNING id`,
     [ownerClerkId],
   );
+  const { rows: [superAdmin] } = await pool.query<{ id: number }>(
+    `INSERT INTO users (email, name, clerk_user_id, platform_role, app_status, role)
+     VALUES ('superadmin@phase6g12e4b.invalid', 'Secondary Super Admin', $1, 'super_admin', 'active', 'admin')
+     RETURNING id`,
+    [superAdminClerkId],
+  );
   const { rows: [member] } = await pool.query<{ id: number }>(
     `INSERT INTO users (email, name, clerk_user_id, platform_role, app_status, role)
      VALUES ('member@phase6g12e4b.invalid', 'Regular Member', $1, 'none', 'active', 'user')
      RETURNING id`,
     [memberClerkId],
   );
+  const { rows: [suspended] } = await pool.query<{ id: number }>(
+    `INSERT INTO users (email, name, clerk_user_id, platform_role, app_status, role)
+     VALUES ('suspended@phase6g12e4b.invalid', 'Suspended User', $1, 'none', 'suspended', 'user')
+     RETURNING id`,
+    [suspendedClerkId],
+  );
+  const { rows: [legacy] } = await pool.query<{ id: number }>(
+    `INSERT INTO users (email, name, clerk_user_id, google_id, platform_role, app_status, role)
+     VALUES ('legacy@phase6g12e4b.invalid', 'Legacy Passport User', NULL, 'google_legacy_sub_123', 'none', 'active', 'user')
+     RETURNING id`,
+  );
+
   await pool.query(
     `INSERT INTO platform_bootstrap_grants (provider_user_id, user_id) VALUES ($1, $2)`,
     [ownerClerkId, owner.id],
@@ -75,15 +113,20 @@ async function seedFixtures(): Promise<TestFixtures> {
   );
   await pool.query(
     `INSERT INTO workspace_memberships (workspace_id, user_id, role)
-     VALUES ($1, $2, 'owner'), ($1, $3, 'member')`,
-    [ws.id, owner.id, member.id],
+     VALUES ($1, $2, 'owner'), ($1, $3, 'admin'), ($1, $4, 'member'), ($1, $5, 'member'), ($1, $6, 'member')`,
+    [ws.id, owner.id, superAdmin.id, member.id, suspended.id, legacy.id],
   );
 
   return {
     ownerUserId: owner.id,
     ownerClerkId,
+    superAdminUserId: superAdmin.id,
+    superAdminClerkId,
     memberUserId: member.id,
     memberClerkId,
+    suspendedUserId: suspended.id,
+    suspendedClerkId,
+    legacyUserId: legacy.id,
     workspaceId: ws.id,
   };
 }
@@ -110,8 +153,12 @@ function createProductionRepresentativeApp(
     const mode = (req.headers["x-mock-clerk-mode"] as MockClerkMode | undefined) ?? "signed_out";
     const nowSec = Math.floor(Date.now() / 1000);
 
-    if (mode === "stale_user_with_null_auth") {
-      // Simulate stale Passport-hydrated Clerk user left on req.user while Clerk reports null handshake
+    // Pre-hydrate stale Passport-deserialized req.user where testing stale-session fail-closed behavior
+    if (
+      mode === "stale_owner_with_null_auth" ||
+      mode === "missing_auth_stale_owner" ||
+      mode === "mismatched_passport_owner_vs_clerk_member"
+    ) {
       req.user = {
         id: fixtures.ownerUserId,
         clerkUserId: fixtures.ownerClerkId,
@@ -122,41 +169,162 @@ function createProductionRepresentativeApp(
         name: "Canonical Owner",
         role: "admin",
       } as any;
+    } else if (mode === "missing_auth_stale_super_admin") {
+      req.user = {
+        id: fixtures.superAdminUserId,
+        clerkUserId: fixtures.superAdminClerkId,
+        platformRole: "super_admin",
+        isPlatformOwner: false,
+        appStatus: "active",
+        email: "superadmin@phase6g12e4b.invalid",
+        name: "Secondary Super Admin",
+        role: "admin",
+      } as any;
+    } else if (mode === "missing_auth_stale_workspace_member") {
+      req.user = {
+        id: fixtures.memberUserId,
+        clerkUserId: fixtures.memberClerkId,
+        platformRole: "none",
+        isPlatformOwner: false,
+        appStatus: "active",
+        email: "member@phase6g12e4b.invalid",
+        name: "Regular Member",
+        role: "user",
+      } as any;
+      req.workspace = { id: fixtures.workspaceId, name: "Stale Workspace", status: "active" } as any;
+    } else if (mode === "legacy_non_clerk_passport_user") {
+      req.user = {
+        id: fixtures.legacyUserId,
+        clerkUserId: null,
+        googleId: "google_legacy_sub_123",
+        platformRole: "none",
+        appStatus: "active",
+        email: "legacy@phase6g12e4b.invalid",
+        name: "Legacy Passport User",
+        role: "user",
+      } as any;
+    }
+
+    // Intentionally omit req.auth completely for missing_auth_* scenarios!
+    if (
+      mode === "missing_auth_stale_owner" ||
+      mode === "missing_auth_stale_super_admin" ||
+      mode === "missing_auth_stale_workspace_member"
+    ) {
+      return next();
     }
 
     (req as any).auth = () => {
       authEvalCount += 1;
-      if (mode === "null_handshake" || mode === "stale_user_with_null_auth") {
-        return null;
+      switch (mode) {
+        case "null_handshake":
+        case "stale_owner_with_null_auth":
+          return null;
+        case "sdk_error":
+          throw new Error("Simulated unexpected Clerk SDK failure");
+        case "owner_fresh":
+          return {
+            tokenType: "session_token",
+            isAuthenticated: true,
+            sessionStatus: "active",
+            userId: fixtures.ownerClerkId,
+            sessionId: "sess_owner_fresh",
+            sessionClaims: { auth_time: nowSec - 30, fva: [0, 0] },
+          };
+        case "owner_stale":
+          return {
+            tokenType: "session_token",
+            isAuthenticated: true,
+            sessionStatus: "active",
+            userId: fixtures.ownerClerkId,
+            sessionId: "sess_owner_stale",
+            sessionClaims: { auth_time: nowSec - 3600, fva: [60, 60] },
+          };
+        case "member_fresh":
+        case "mismatched_passport_owner_vs_clerk_member":
+          return {
+            tokenType: "session_token",
+            isAuthenticated: true,
+            sessionStatus: "active",
+            userId: fixtures.memberClerkId,
+            sessionId: "sess_member_fresh",
+            sessionClaims: { auth_time: nowSec - 30, fva: [0, 0] },
+          };
+        case "suspended_clerk_user":
+          return {
+            tokenType: "session_token",
+            isAuthenticated: true,
+            sessionStatus: "active",
+            userId: fixtures.suspendedClerkId,
+            sessionId: "sess_suspended",
+            sessionClaims: { auth_time: nowSec - 30, fva: [0, 0] },
+          };
+        case "pending_session_signed_out_shape":
+          // Exact @clerk/backend signedOutAuthObject(void 0, "pending") shape
+          return {
+            tokenType: "session_token",
+            isAuthenticated: false,
+            sessionStatus: "pending",
+            userId: null,
+            sessionId: null,
+            sessionClaims: null,
+          };
+        case "pending_session_raw_flag":
+          // Defense-in-depth: even if a pending object carried userId + isAuthenticated:true
+          return {
+            tokenType: "session_token",
+            isAuthenticated: true,
+            sessionStatus: "pending",
+            userId: fixtures.ownerClerkId,
+            sessionId: "sess_pending_raw",
+            sessionClaims: { auth_time: nowSec - 10 },
+          };
+        case "undefined_token_type":
+          return {
+            tokenType: undefined,
+            isAuthenticated: true,
+            userId: fixtures.ownerClerkId,
+            sessionId: "sess_undef_type",
+            sessionClaims: { auth_time: nowSec - 10 },
+          };
+        case "null_token_type":
+          return {
+            tokenType: null,
+            isAuthenticated: true,
+            userId: fixtures.ownerClerkId,
+            sessionId: "sess_null_type",
+            sessionClaims: { auth_time: nowSec - 10 },
+          };
+        case "non_session_token_type":
+          return {
+            tokenType: "api_key",
+            isAuthenticated: true,
+            userId: fixtures.ownerClerkId,
+            sessionId: null,
+            sessionClaims: null,
+          };
+        case "explicit_unauthenticated_with_userid":
+          return {
+            tokenType: "session_token",
+            isAuthenticated: false,
+            userId: fixtures.ownerClerkId,
+            sessionId: "sess_fake",
+            sessionClaims: { auth_time: nowSec - 10 },
+          };
+        case "malformed_auth_object":
+          return "malformed-not-an-object";
+        case "legacy_non_clerk_passport_user":
+        case "signed_out":
+        default:
+          return {
+            tokenType: "session_token",
+            isAuthenticated: false,
+            sessionStatus: null,
+            userId: null,
+            sessionId: null,
+            sessionClaims: null,
+          };
       }
-      if (mode === "sdk_error") {
-        throw new Error("Simulated unexpected Clerk SDK failure");
-      }
-      if (mode === "owner_fresh") {
-        return {
-          tokenType: "session_token",
-          userId: fixtures.ownerClerkId,
-          sessionId: "sess_owner_fresh",
-          sessionClaims: { auth_time: nowSec - 30, fva: [0, 0] },
-        };
-      }
-      if (mode === "owner_stale") {
-        return {
-          tokenType: "session_token",
-          userId: fixtures.ownerClerkId,
-          sessionId: "sess_owner_stale",
-          sessionClaims: { auth_time: nowSec - 3600, fva: [60, 60] },
-        };
-      }
-      if (mode === "member_fresh") {
-        return {
-          tokenType: "session_token",
-          userId: fixtures.memberClerkId,
-          sessionId: "sess_member_fresh",
-          sessionClaims: { auth_time: nowSec - 30, fva: [0, 0] },
-        };
-      }
-      return { tokenType: "session_token", userId: null, sessionId: null, sessionClaims: null };
     };
     next();
   });
@@ -167,7 +335,6 @@ function createProductionRepresentativeApp(
   registerSalesInquiries(app);
   registerPromotionalCampaignRoutes(app);
 
-  // Public pricing endpoint mirror
   app.get("/api/public/pricing", (_req, res) => {
     res.json({ catalogVersion: "2026-12-commercial-v1", ok: true });
   });
@@ -232,7 +399,7 @@ function createProductionRepresentativeApp(
   };
 }
 
-test("Phase 6G.12E.4B: Production-representative Clerk null-auth handling, fail-closed authz, fresh-auth, explicit /api 404 JSON, and SPA fallback (production_static & development_vite)", async () => {
+test("Phase 6G.12E.4B/4D: Production-representative Clerk fail-closed hardening, strict token validation, explicit /api 404 JSON, and SPA fallback (production_static & development_vite)", async () => {
   const fixtures = await seedFixtures();
 
   for (const fallbackMode of ["production_static", "development_vite"] as const) {
@@ -240,31 +407,43 @@ test("Phase 6G.12E.4B: Production-representative Clerk null-auth handling, fail-
     const base = await srv.listen();
 
     try {
-      // 1. Null Clerk auth state (handshake) MUST NOT return HTTP 500 -> returns clean 401 JSON
-      const nullWaitlist = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
-        headers: { "x-mock-clerk-mode": "null_handshake" },
-      });
-      assert.equal(nullWaitlist.status, 401, `[${fallbackMode}] Null Clerk auth must return 401, never 500`);
-      assert.match(nullWaitlist.headers.get("content-type") ?? "", /application\/json/);
+      // 1. Missing req.auth with stale Clerk-backed Owner, Super Admin, and Workspace identities MUST fail closed -> 401!
+      for (const [mode, path, label] of [
+        ["missing_auth_stale_owner", "/api/platform-admin/waitlist/availability", "missing req.auth + stale Owner"],
+        ["missing_auth_stale_super_admin", "/api/platform-admin/waitlist/availability", "missing req.auth + stale Super Admin"],
+        ["missing_auth_stale_workspace_member", "/api/ping", "missing req.auth + stale Workspace Member"],
+      ] as const) {
+        const res = await fetch(`${base}${path}`, { headers: { "x-mock-clerk-mode": mode } });
+        assert.equal(res.status, 401, `[${fallbackMode}] ${label} must fail closed with 401`);
+        assert.match(res.headers.get("content-type") ?? "", /application\/json/);
+      }
 
-      const nullRetired = await fetch(`${base}/api/platform-admin/diagnostics/ingress-topology`, {
-        headers: { "x-mock-clerk-mode": "null_handshake" },
-      });
-      assert.equal(nullRetired.status, 401);
+      // 2. Null handshake, pending sessions, invalid/missing tokenType, isAuthenticated=false, and malformed auth objects -> 401 (never 500 or 200!)
+      for (const mode of [
+        "null_handshake",
+        "stale_owner_with_null_auth",
+        "pending_session_signed_out_shape",
+        "pending_session_raw_flag",
+        "undefined_token_type",
+        "null_token_type",
+        "non_session_token_type",
+        "explicit_unauthenticated_with_userid",
+        "malformed_auth_object",
+      ] as const) {
+        const res = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+          headers: { "x-mock-clerk-mode": mode },
+        });
+        assert.equal(res.status, 401, `[${fallbackMode}] mode=${mode} must return 401, never 500 or 200`);
+        assert.match(res.headers.get("content-type") ?? "", /application\/json/);
+      }
 
-      // 2. Stale Clerk-backed req.user + null Clerk auth state MUST fail closed (clears req.user -> 401)
-      const staleUserRes = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
-        headers: { "x-mock-clerk-mode": "stale_user_with_null_auth" },
-      });
-      assert.equal(staleUserRes.status, 401, "Stale req.user must never grant access when Clerk auth is null");
-
-      // 3. Unexpected SDK error is NOT silently swallowed (propagates to global error handler -> 500)
+      // 3. Unexpected SDK error is NOT silently swallowed -> propagates to global error handler (500)
       const sdkErrRes = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
         headers: { "x-mock-clerk-mode": "sdk_error" },
       });
       assert.equal(sdkErrRes.status, 500, "Unexpected Clerk SDK errors must not be silently swallowed");
 
-      // 4. Valid authenticated Platform Owner session works AND req.auth() is evaluated at most ONCE per request!
+      // 4. Valid authenticated Platform Owner session works AND req.auth() is evaluated strictly ONCE per request!
       srv.resetAuthEvalCount();
       const ownerAvail = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
         headers: { "x-mock-clerk-mode": "owner_fresh" },
@@ -275,13 +454,33 @@ test("Phase 6G.12E.4B: Production-representative Clerk null-auth handling, fail-
       assert.equal(availJson.canManageWaitlistAvailability, true);
       assert.equal(srv.getAuthEvalCount(), 1, "getSafeClerkAuth must memoize req.auth() per request");
 
-      // 5. Non-owner authenticated user receives HTTP 403 on owner-only routes
-      const memberAvail = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
-        headers: { "x-mock-clerk-mode": "member_fresh" },
+      // 5. Mismatched Passport Owner vs. Clerk Member: Clerk identity wins -> 403 on owner route (never grants stale owner access!)
+      const mismatchRes = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+        headers: { "x-mock-clerk-mode": "mismatched_passport_owner_vs_clerk_member" },
       });
-      assert.equal(memberAvail.status, 403);
+      assert.equal(mismatchRes.status, 403);
 
-      // 6. Fresh-authentication requirement enforced: stale auth_time -> 403 reauthentication_required
+      // 6. Non-owner authenticated user receives HTTP 403 on owner/admin routes, 200 on workspace routes
+      assert.equal(
+        (await fetch(`${base}/api/platform-admin/waitlist/availability`, { headers: { "x-mock-clerk-mode": "member_fresh" } })).status,
+        403,
+      );
+      assert.equal(
+        (await fetch(`${base}/api/ping`, { headers: { "x-mock-clerk-mode": "member_fresh" } })).status,
+        200,
+      );
+
+      // 7. Legitimate non-Clerk Passport user (clerkUserId: null) still works on workspace routes without expanding admin permissions
+      assert.equal(
+        (await fetch(`${base}/api/ping`, { headers: { "x-mock-clerk-mode": "legacy_non_clerk_passport_user" } })).status,
+        200,
+      );
+      assert.equal(
+        (await fetch(`${base}/api/platform-admin/waitlist/availability`, { headers: { "x-mock-clerk-mode": "legacy_non_clerk_passport_user" } })).status,
+        403,
+      );
+
+      // 8. Fresh-authentication & suspension controls remain enforced
       const staleMutate = await fetch(`${base}/api/platform-admin/waitlist/availability`, {
         method: "PATCH",
         headers: {
@@ -300,7 +499,12 @@ test("Phase 6G.12E.4B: Production-representative Clerk null-auth handling, fail-
       assert.equal(staleMutate.status, 403);
       assert.equal((await staleMutate.json()).code, "reauthentication_required");
 
-      // 7. Authenticated Platform Owner hitting retired diagnostic route returns HTTP 404 JSON (NEVER 200 SPA HTML or 500!)
+      const suspendedRes = await fetch(`${base}/api/ping`, {
+        headers: { "x-mock-clerk-mode": "suspended_clerk_user" },
+      });
+      assert.equal(suspendedRes.status, 403);
+
+      // 9. Authenticated Platform Owner hitting retired diagnostic route returns HTTP 404 JSON (NEVER 200 SPA HTML or 500!)
       const retiredAuth = await fetch(`${base}/api/platform-admin/diagnostics/ingress-topology`, {
         headers: { "x-mock-clerk-mode": "owner_fresh" },
       });
@@ -312,7 +516,7 @@ test("Phase 6G.12E.4B: Production-representative Clerk null-auth handling, fail-
         message: "API endpoint not found.",
       });
 
-      // 8. Other unmatched authenticated API routes return HTTP 404 JSON (never SPA HTML)
+      // 10. Other unmatched authenticated API routes return HTTP 404 JSON; unauthenticated retains 401 JSON
       const unknownApi = await fetch(`${base}/api/does-not-exist`, {
         headers: { "x-mock-clerk-mode": "member_fresh" },
       });
@@ -322,14 +526,12 @@ test("Phase 6G.12E.4B: Production-representative Clerk null-auth handling, fail-
         code: "not_found",
         message: "API endpoint not found.",
       });
+      assert.equal(
+        (await fetch(`${base}/api/does-not-exist`, { headers: { "x-mock-clerk-mode": "signed_out" } })).status,
+        401,
+      );
 
-      // 9. Unauthenticated protected unknown API route retains HTTP 401 JSON
-      const unauthUnknown = await fetch(`${base}/api/does-not-exist`, {
-        headers: { "x-mock-clerk-mode": "signed_out" },
-      });
-      assert.equal(unauthUnknown.status, 401);
-
-      // 10. Valid frontend SPA navigation continues returning HTTP 200 HTML
+      // 11. Valid frontend SPA navigation continues returning HTTP 200 HTML
       for (const spaPath of ["/", "/pricing", "/platform-admin"]) {
         const spaRes = await fetch(`${base}${spaPath}`);
         assert.equal(spaRes.status, 200);
@@ -337,9 +539,8 @@ test("Phase 6G.12E.4B: Production-representative Clerk null-auth handling, fail-
         assert.ok(html.includes(`SPA:${fallbackMode}`), `SPA path ${spaPath} must render HTML`);
       }
 
-      // 11. Public pricing & public inquiry routes remain fully functional
-      const pubPricing = await fetch(`${base}/api/public/pricing`);
-      assert.equal(pubPricing.status, 200);
+      // 12. Public pricing & public inquiry routes remain fully functional
+      assert.equal((await fetch(`${base}/api/public/pricing`)).status, 200);
       const closedWaitlistPost = await fetch(`${base}/api/public/inquiries`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.77" },

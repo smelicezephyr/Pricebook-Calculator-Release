@@ -40,7 +40,7 @@ test("owned/member workspace switching isolates settings, permissions, connectio
       const user=await storage.getUserById(owner);
       req.user={...user!,platformRole:req.get("X-Fixture-Admin")==="yes"?"super_admin":"none"} as Express.User;
       req.isAuthenticated=(()=>true) as typeof req.isAuthenticated;
-      const auth=()=>({userId:"user_MOCK_FIXTURE",sessionId:"fixture-session",tokenType:"session_token",sessionClaims:{fva:[0,-1],auth_time:Math.floor(Date.now()/1000)}});
+      const auth=()=>({userId:"user_MOCK_FIXTURE",sessionId:"fixture-session",tokenType:"session_token",isAuthenticated:true,sessionClaims:{fva:[0,-1],auth_time:Math.floor(Date.now()/1000)}});
       Object.defineProperty(auth,Symbol.for("@clerk/express.auth"),{value:true});
       (req as any).auth=auth;next();
     }catch(error){next(error);}

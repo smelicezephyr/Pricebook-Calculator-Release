@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { RequestHandler } from "express";
 import type { PoolClient } from "pg";
 import { pool } from "./db";
-import { getSafeClerkAuth } from "./clerkAuth";
+import { clearStaleClerkIdentity, getSafeClerkAuth } from "./clerkAuth";
 
 declare module "express-session" {
   interface SessionData {
@@ -26,13 +26,14 @@ export const refreshPlatformIdentity: RequestHandler = async (req, _res, next) =
   try {
     if (!req.user) return next();
     const auth = getSafeClerkAuth(req);
-    // Never grant platform access from a stale Clerk-backed req.user when Clerk auth is null/expired/mismatched
+    // Fail closed identically across ALL environments: never grant owner, admin, or workspace
+    // access from a stale Clerk-backed req.user when Clerk auth is unavailable, null, invalid,
+    // pending, expired, or mismatched.
     if (
       req.user.clerkUserId &&
-      auth.status !== "unavailable" &&
-      (!auth.userId || auth.userId !== req.user.clerkUserId)
+      (auth.status !== "authenticated" || auth.userId !== req.user.clerkUserId)
     ) {
-      req.user = undefined;
+      clearStaleClerkIdentity(req);
       return next();
     }
     const bootstrap = process.env.PLATFORM_BOOTSTRAP_CLERK_USER_ID;
