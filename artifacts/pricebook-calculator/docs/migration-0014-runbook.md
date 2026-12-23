@@ -2,75 +2,101 @@
 
 Status: tested on disposable databases only. **Not applied to development or production.** Each persistent step needs
 explicit owner approval. Policy: [database-change-policy.md](database-change-policy.md).
+Future independent recovery design: [independent-suppression-recovery.md](independent-suppression-recovery.md).
 
-## What it adds
-- `sales_inquiries.inquiry_reopened_at`, `marketing_reconsented_at`.
-- `consent_lifecycle_events`, `marketing_reconsent_records` (append-only), `marketing_export_reconciliations`.
-- Six triggers: two append-only guards, "no lifting a suppression without evidence", "withdrawn inquiries cannot change
-  stage", "inquiry withdrawal suppresses marketing", and "email change never carries consent".
-- A one-time backfill: addresses of explicitly withdrawn inquiries that have no suppression record are suppressed.
-- 0012 and 0013 are unchanged. Publishing does **not** copy functions or triggers; apply the file explicitly.
+## Contents and dependencies
+Depends on the base schema and **0013** (its columns, `marketing_consent_suppressions` and both triggers), which in
+turn follows 0012. 0012 and 0013 are not modified. Requires PostgreSQL 11+ (`sha256()`).
 
-## Apply (after 0013)
+- `sales_inquiries`: `inquiry_reopened_at`, `marketing_reconsented_at`, `email_corrected_at`.
+- Tables: `consent_lifecycle_events` and `marketing_reconsent_records` (append-only),
+  `marketing_export_reconciliations`, `marketing_recovery_holds`.
+- Eight triggers: two append-only guards; suppression lifting needs evidence; withdrawn inquiries cannot change stage;
+  inquiry withdrawal suppresses marketing; email change never carries consent; an unconfirmed corrected address cannot
+  be opted in by a submission; original consent evidence cannot be overwritten.
+- One-time backfill: addresses of withdrawn inquiries with no suppression record are suppressed.
+- Last statement: marker function `consent_lifecycle_0014_installed()`. Without it, or with any object missing or
+  trigger disabled, the app treats 0014 as absent and fails closed.
+
+Publishing does **not** copy functions or triggers; apply the file explicitly.
+
+## Apply
 1. Confirm the target and prepare a tested recovery point.
-2. Preflight (read-only): inquiry counts, marketing-consent counts, and
-   `SELECT count(*) FROM sales_inquiries WHERE inquiry_withdrawn_at IS NOT NULL;` (rows the backfill considers).
+2. Preflight (read-only): inquiry counts, marketing-consent counts, suppression and privacy-request counts, and
+   `SELECT count(*) FROM sales_inquiries WHERE inquiry_withdrawn_at IS NOT NULL;`
 3. Development: `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f migrations/0014_phase6g12f5h_consent_lifecycle.sql`
-4. Restart the app. Apply the migration **before** running the new code where possible.
-5. Verify the four earlier triggers and six new ones are enabled, and counts changed only as the preflight predicted.
+4. Restart the app.
+5. Verify the four earlier triggers and eight new ones are enabled, the marker exists, and counts changed only as the
+   preflight predicted.
 
-Production needs 0013 first, then 0014, then Publish. Review every proposed schema change; stop if anything is dropped.
+A failure inside `--single-transaction` leaves nothing behind. Without it, a partial run fails closed; fix the cause
+and rerun the whole file. Production needs 0013, then 0014, then Publish. Stop if Publish proposes dropping anything.
 
-### Behaviour when versions are mixed
-| State | Result |
+| Mixed state | Result |
 | --- | --- |
-| New code, 0014 missing or a trigger disabled | Marketing export, inquiry-withdrawal recording, reopen, correction, reconsent and recovery return 503. Marketing withdrawal and the pipeline block still work with 0013. |
-| 0014 applied, older code | Database rules still hold. Older screens show a generic error on a blocked stage change. Older code does **not** enforce recovery reconciliation on exports. |
+| New code, 0014 missing or partial | Marketing export, inquiry-withdrawal recording, reopen, correction, consent and recovery return 503. Marketing withdrawal and the pipeline block still work with 0013. |
+| 0014 applied, previous code (rollback) | Previous code runs; database rules still apply, including marketing suppression on inquiry withdrawal. A blocked stage change shows a generic error. **Previous code does not enforce recovery verification or owner-only export**: do not export for marketing after a code rollback. |
+
+Never remove 0014 objects as part of a code rollback.
 
 ## Consent decision matrix
 | Event | Marketing | Pipeline | Suppression |
 | --- | --- | --- | --- |
-| Inquiry explicitly withdrawn | Withdrawn for every record of that address (same environment) | Locked | Applied |
-| Marketing withdrawn | Withdrawn for every record of that address | Unchanged | Applied |
-| Marked lost or declined | Unchanged | As set | Unchanged |
-| Reopen | Stays withdrawn | Returns to review | Kept |
-| Duplicate or new public submission | Never restored | Never reopened | Kept |
-| Email correction, old address suppressed | None on new address | Unchanged | Old and new |
-| Email correction, old address not suppressed | None on new address | Unchanged | Old: none. New: keeps any existing one |
-| Verified reconsent | Restored for the verified inquiry only | Unchanged | Lifted for that address |
-| Bounce or complaint suppression | Not affected by any action above | | |
+| Inquiry explicitly withdrawn | Withdrawn for every record of the address | Locked | Applied |
+| Marketing withdrawn | Withdrawn for every record of the address | Unchanged | Applied |
+| Lost or declined | Unchanged | As set | Unchanged |
+| Reopen | Stays withdrawn | Back to review | Kept |
+| Duplicate or new submission, suppressed address | Never restored | Never reopened | Kept |
+| New submission, corrected address awaiting consent | Not granted | New record only | Unchanged |
+| Correction, old address suppressed | None on new address | Unchanged | Old and new |
+| Correction, never suppressed | New address: consent required | Unchanged | Unchanged |
+| Owner-verified reconsent | Restored for that record only | Unchanged | Lifted for that address |
+| Owner-verified fresh consent (corrected address) | Granted for that record only | Unchanged | Unchanged |
+| Bounce or complaint suppression | Never touched by any of these | | |
 
-Authorization for reopen, correction, reconsent, withdrawal and recovery: canonical Platform Owner, CSRF token,
-recent sign-in, and a reason. Marketing-Safe export also requires the Platform Owner and a current reconciliation.
-No action sends email.
+All consent is recorded as `owner_attested` (reconsent and fresh consent) or comes from the public form. Neither is
+recipient-confirmed. **Recipient-confirmed verification is mandatory before any automated marketing is activated.**
+No automated marketing exists and no action here sends email.
+
+## Export authorization
+| Action | Platform Owner | Other Super Admin |
+| --- | --- | --- |
+| Operational report | Yes, marketing column included | Yes, marketing column withheld |
+| Any export filtered by marketing consent | Yes | 403 |
+| Marketing-Safe export | Recent sign-in, CSRF, retained recovery file, newest-file confirmation | 403 |
+| Recovery file, reconcile, declare restore | Recent sign-in and CSRF | 403 |
+
+Operational files are named `operational-not-for-marketing` and are not checked for eligibility. Other Super Admins
+can still see consent status on screen.
 
 ## Recovery: backups and restoration
-A restored database may have lost later withdrawals **and** the records that would show this. The independent reference
-is a **suppression recovery file** the owner downloads and keeps outside the database and this project.
-
-The file holds the environment, time, SHA-256 hashes of suppressed addresses and a checksum. Hashes are pseudonymous
-personal data (a known address can be checked against them): keep the file private. The checksum detects damage, not
-forgery.
+A restored database may have lost later withdrawals **and** the records that would show this. The independent
+reference is a **suppression recovery file** the owner keeps outside the database and this project. It holds SHA-256
+hashes of suppressed addresses, dates and a checksum. Hashes are pseudonymous personal data: keep the file private.
+The checksum detects damage, not forgery.
 
 ### Routine
-After every withdrawal (and before any risky database work) use Export CSV, Marketing-Safe, **Download recovery file**.
-Keep earlier copies. Never commit the file to the project.
+1. First time only: Export CSV, Marketing-Safe, "First-time setup", create the first file, store it, then choose it.
+2. Per page load: choose the newest file once and confirm it is the newest. Export as often as needed. The file is held
+   in memory only.
+3. After new withdrawals, export is refused until you press **Save updated recovery file**. Keep earlier copies.
 
-### After any restore, rollback or database copy
-1. Run no marketing export. **Do not download a new recovery file first**; it would only reflect the restored data.
-2. Re-apply 0013 and 0014 and restart.
-3. Choose your newest retained file, tick "Restore any suppressions missing", and approve reconciliation.
-4. If told the file is out of date, the restored suppressions are kept. Download a new file and reconcile again.
-5. Re-enter, from your own request records, any withdrawal made after your newest file.
+### After a restore, rollback or database copy
+1. **Do not create a first file.** It would only reflect the restored data.
+2. Re-apply 0013 and 0014, restart, and press **Data was restored from a backup** to block exports.
+3. Choose your newest file saved before the problem, restore missing withdrawals, and approve.
+4. Re-enter, from your own request records, any withdrawal made after that file.
+5. Save an updated file.
 
-Export stays blocked while the supplied file lists suppressions the database lacks, the database has suppressions the
-file lacks, or no approval for that exact file exists in the last 30 minutes.
+If an export or file update finds suppressions missing, a hold opens automatically. While it is open, exports, consent
+recording and new files are refused, whatever file is supplied. Only reconciliation closes it, and restoration only ever
+removes consent.
 
 ### Limitations (not full automatic protection)
-- The software cannot detect a restore, and cannot tell your retained file from one freshly downloaded from a restored
-  database. Choosing the newest retained file is an operator control.
-- Withdrawals made after the newest file cannot be recovered from it.
-- Restored suppressions block marketing but do not rebuild withdrawal reasons, inquiry withdrawals or reconsent history.
-- Exports made by other means (SQL console, older builds, operational CSV) are not covered.
-- Closing these gaps needs an independent append-only store outside the database. That needs separate owner approval.
-- A database backup or private dump contains suppression hashes and personal data; `.local/db-backups` is never shared.
+- The software cannot detect a restore unless your file lists something the database lacks.
+- It cannot verify that a supplied file is your newest, or prevent a new history being started on restored data.
+- Withdrawals made after your newest file cannot be recovered from it.
+- The hold lives in the database and a second restore can remove it; the file check still applies.
+- Restored suppressions do not rebuild withdrawal reasons, inquiry withdrawals or consent history.
+- SQL console queries, previous builds and operational reports are outside these controls.
+- `.local/db-backups` contains personal data and suppression hashes and is never shared.

@@ -32,7 +32,7 @@ import {
 import { paGet, paSend, paDownloadCsv, fmtDate, errorText } from "@/lib/platformAdmin";
 import PrivacyFulfillmentDialog from "./PrivacyFulfillmentDialog";
 import ConsentActionDialog, { type ConsentAction } from "./ConsentActionDialog";
-import MarketingRecoveryPanel from "./MarketingRecoveryPanel";
+import MarketingRecoveryPanel, { type RecoveryEvidence } from "./MarketingRecoveryPanel";
 import {
   buildProspectTimelineNewestFirst,
   getInternalNotesNewestFirst,
@@ -85,6 +85,7 @@ interface SalesInquiryRow {
   inquiry_is_withdrawn?: boolean;
   marketing_reconsented_at?: string | null;
   marketing_suppressed?: boolean;
+  marketing_consent_required?: boolean;
   inquiry_withdrawal_effective_at?: string | null;
   inquiry_withdrawn_by_name?: string | null;
   inquiry_withdrawal_reason?: string | null;
@@ -216,6 +217,7 @@ interface InquiriesResponse {
   canManageWaitlistAvailability?: boolean;
   canManagePrivacyFulfillment?: boolean;
   consentLifecycleReady?: boolean;
+  marketingRecoveryRequired?: boolean;
   marketingDisclosureVersion?: string;
   privacySchemaReady?: boolean;
   productionReadiness?: ProductionWaitlistReadiness;
@@ -346,7 +348,7 @@ export default function SalesPartnershipsPanel() {
   const [submittingPrivacyReq, setSubmittingPrivacyReq] = useState(false);
   const [fulfillmentRequest, setFulfillmentRequest] = useState<PrivacyRequestRow | null>(null);
   const [consentAction, setConsentAction] = useState<ConsentAction | null>(null);
-  const [recoveryManifest, setRecoveryManifest] = useState<unknown>(null);
+  const [recoveryEvidence, setRecoveryEvidence] = useState<RecoveryEvidence | null>(null);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
 
   // Global waitlist availability controls (collapsed by default — Section 12)
@@ -563,11 +565,23 @@ export default function SalesPartnershipsPanel() {
   const unavailable = !canManagePrivacyFulfillment
     ? "Only the Platform Owner can use consent actions."
     : !lifecycleReady
-      ? "Consent actions need database migration 0014."
+      ? "Consent actions are unavailable until a pending system update is installed."
       : null;
+  const recoveryRequired = Boolean(q.data?.marketingRecoveryRequired);
+  const consentRequired = Boolean(selected?.marketing_consent_required);
   const reconsentBlocked = unavailable
-    ?? (!selected?.marketing_suppressed ? "Reconsent applies only to a suppressed address."
-      : inquiryWithdrawn ? "Reopen the inquiry before recording reconsent." : null);
+    ?? (recoveryRequired ? "Finish marketing export recovery verification first."
+      : !selected?.marketing_suppressed && !consentRequired ? "Only needed after a withdrawal or an email correction."
+      : inquiryWithdrawn ? "Reopen the inquiry first." : null);
+  const marketingStatus = marketingWithdrawn
+    ? "Withdrawn"
+    : consentRequired
+      ? "Consent required for corrected address"
+      : !selected?.marketing_consent
+        ? "Not Opted In"
+        : selected.marketing_reconsented_at
+          ? "Opted In · Owner-verified"
+          : "Opted In · Public form";
   const reopenBlocked = unavailable ?? (!inquiryWithdrawn ? "Only a withdrawn inquiry can be reopened." : null);
   const selectedPrivacyRequests = selected
     ? (q.data?.privacyRequests ?? []).filter((r) => r.inquiry_id === selected.id)
@@ -634,12 +648,15 @@ export default function SalesPartnershipsPanel() {
     try {
       const { blob, filename } = await paDownloadCsv("/inquiries/export", {
         exportProfile,
-        ...(exportProfile === "marketing" && recoveryManifest ? { recoveryManifest } : {}),
+        ...(exportProfile === "marketing" && recoveryEvidence
+          ? { recoveryManifest: recoveryEvidence.manifest, confirmNewestRecoveryFile: recoveryEvidence.confirmedNewest }
+          : {}),
         type: typeFilter,
         stage: stageFilter,
         plan: planFilter,
         interval: intervalFilter,
-        marketingConsent: marketingFilter,
+        // Only the Platform Owner may narrow any export by marketing consent.
+        marketingConsent: canManagePrivacyFulfillment ? marketingFilter : "all",
         q: search.trim() || undefined,
       });
       const url = URL.createObjectURL(blob);
@@ -654,6 +671,8 @@ export default function SalesPartnershipsPanel() {
       setShowExportPanel(false);
     } catch (e) {
       setExportMessage(errorText(e));
+      // A refusal may have opened a recovery hold.
+      void qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
     } finally {
       setExporting(false);
     }
@@ -709,11 +728,16 @@ export default function SalesPartnershipsPanel() {
           </div>
           {exportProfile === "marketing" && (
             lifecycleReady && canManagePrivacyFulfillment && targetEnv ? (
-              <MarketingRecoveryPanel environment={targetEnv} onManifest={setRecoveryManifest} />
+              <MarketingRecoveryPanel
+                environment={targetEnv}
+                recoveryRequired={Boolean(q.data?.marketingRecoveryRequired)}
+                onEvidence={setRecoveryEvidence}
+                onChanged={() => void qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] })}
+              />
             ) : (
               <p className="text-xs font-medium text-amber-900">
                 {canManagePrivacyFulfillment
-                  ? "Marketing-Safe export is blocked until database migration 0014 is applied."
+                  ? "Marketing-Safe export is unavailable until a pending system update is installed."
                   : "Only the Platform Owner can run a Marketing-Safe export."}
               </p>
             )
@@ -724,14 +748,15 @@ export default function SalesPartnershipsPanel() {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="operational">Operational Review Export (active filters, no hashes/notes)</SelectItem>
+                <SelectItem value="operational">Operational Report (not for marketing use)</SelectItem>
                 <SelectItem value="marketing">Marketing-Safe Export (affirmative marketing consent only)</SelectItem>
               </SelectContent>
             </Select>
             <Button
               type="button"
               size="sm"
-              disabled={exporting || !targetEnv || (exportProfile === "marketing" && !recoveryManifest)}
+              disabled={exporting || !targetEnv || (exportProfile === "marketing" &&
+                (!recoveryEvidence?.confirmedNewest || Boolean(q.data?.marketingRecoveryRequired)))}
               onClick={handleExportCsv}
               className="gap-1.5"
               data-testid="button-confirm-export-csv"
@@ -1355,6 +1380,16 @@ export default function SalesPartnershipsPanel() {
                         Inquiry Withdrawn
                       </span>
                     )}
+                    {consentRequired && (
+                      <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-900" data-testid="badge-consent-required">
+                        Consent Required
+                      </span>
+                    )}
+                    {recoveryRequired && (
+                      <span className="rounded-full border border-rose-300 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-900" data-testid="badge-recovery-required">
+                        Export Recovery Verification Required
+                      </span>
+                    )}
                     {selected.marketing_suppressed && (
                       <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-900" data-testid="badge-marketing-suppressed">
                         Email Suppressed
@@ -1385,11 +1420,7 @@ export default function SalesPartnershipsPanel() {
                   <p><strong>Operational Contact Consent:</strong> {selected.contact_consent ? "Confirmed" : "Not confirmed"}</p>
                   <p>
                     <strong>Marketing Consent:</strong>{" "}
-                    {marketingWithdrawn
-                      ? "Withdrawn"
-                      : selected.marketing_consent
-                        ? "Opted in"
-                        : "Not opted in"}
+                    <span data-testid="marketing-status">{marketingStatus}</span>
                   </p>
                   <p><strong>Original Consent Timestamp:</strong> {selected.consent_recorded_at ? fmtDate(selected.consent_recorded_at) : "Not Recorded"}</p>
                   <p><strong>Disclosure Version:</strong> {selected.disclosure_version ?? "Not Recorded"}</p>
@@ -1408,7 +1439,7 @@ export default function SalesPartnershipsPanel() {
                 </div>
 
                 {/* Owner-Only Marketing Consent Withdrawal Action */}
-                {canManagePrivacyFulfillment && selected.marketing_consent && !marketingWithdrawn && (
+                {canManagePrivacyFulfillment && (selected.marketing_consent || consentRequired) && !marketingWithdrawn && (
                   <div className="border-t border-border/60 pt-2 space-y-1.5">
                     <div className="flex flex-col sm:flex-row gap-1.5">
                       <Input
@@ -1534,7 +1565,7 @@ export default function SalesPartnershipsPanel() {
 
                 {selected.marketing_reconsented_at && !marketingWithdrawn && (
                   <p className="border-t border-border/60 pt-2 text-emerald-900">
-                    <strong>Verified Reconsent:</strong> {fmtDate(selected.marketing_reconsented_at)} (earlier withdrawal kept in history)
+                    <strong>Owner-verified consent:</strong> {fmtDate(selected.marketing_reconsented_at)} (not recipient-confirmed; earlier history kept)
                   </p>
                 )}
                 {selected.inquiry_reopened_at && !inquiryWithdrawn && (
@@ -1547,7 +1578,7 @@ export default function SalesPartnershipsPanel() {
                       Reopen Inquiry
                     </Button>
                     <Button type="button" size="sm" variant="outline" className="h-7 text-xs" disabled={Boolean(reconsentBlocked)} onClick={() => setConsentAction("marketing-reconsent")} data-testid="button-reconsent">
-                      Verified Reconsent
+                      {consentRequired ? "Record Fresh Consent" : "Verified Reconsent"}
                     </Button>
                     <Button type="button" size="sm" variant="outline" className="h-7 text-xs" disabled={Boolean(unavailable)} onClick={() => setConsentAction("correct-email")} data-testid="button-correct-email">
                       Correct Email
@@ -1558,7 +1589,7 @@ export default function SalesPartnershipsPanel() {
                   ) : (
                     <>
                       {reopenBlocked && <p className="text-[11px] text-muted-foreground">Reopen: {reopenBlocked}</p>}
-                      {reconsentBlocked && <p className="text-[11px] text-muted-foreground">Reconsent: {reconsentBlocked}</p>}
+                      {reconsentBlocked && <p className="text-[11px] text-muted-foreground">Consent: {reconsentBlocked}</p>}
                     </>
                   )}
                 </div>
@@ -1567,6 +1598,7 @@ export default function SalesPartnershipsPanel() {
                   <ConsentActionDialog
                     key={`${consentAction}-${selected.id}`}
                     action={consentAction}
+                    freshConsent={consentRequired}
                     inquiry={selected}
                     disclosureVersion={q.data?.marketingDisclosureVersion ?? ""}
                     onClose={() => setConsentAction(null)}

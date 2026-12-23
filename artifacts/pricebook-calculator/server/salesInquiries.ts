@@ -12,7 +12,8 @@ import {
   getConsentLifecycleReady,
   isInquiryCurrentlyWithdrawn,
   lockSuppressionKeys,
-  marketingExportBlocker,
+  checkMarketingExport,
+  getOpenRecoveryHold,
   recordLifecycleEvent,
   registerConsentLifecycle,
 } from "./consentLifecycle";
@@ -295,6 +296,7 @@ function formatCsvInterval(raw: unknown): string {
 export function buildInquiriesCsv(
   rows: Array<Record<string, unknown>>,
   profile: "operational" | "marketing",
+  options: { includeMarketingConsent?: boolean } = {},
 ): string {
   const headers =
     profile === "marketing"
@@ -313,6 +315,7 @@ export function buildInquiriesCsv(
           "ServiceTitan Tenants",
           "Operational Consent",
           "Marketing Consent",
+          "Consent Verification",
           "Consent Recorded At (UTC)",
           "Disclosure Version",
           "Submitted At (UTC)",
@@ -334,7 +337,7 @@ export function buildInquiriesCsv(
           "Additional Pro Tenants",
           "Requirements",
           "Operational Consent",
-          "Marketing Consent",
+          "Marketing Consent Record (NOT export eligibility)",
           "Consent Recorded At (UTC)",
           "Disclosure Version",
           "Duplicate Count",
@@ -374,6 +377,7 @@ export function buildInquiriesCsv(
             r.tenant_count_label ?? "",
             r.contact_consent ? "Yes" : "No",
             r.marketing_consent ? "Yes" : "No",
+            r.marketing_reconsented_at ? "Owner-attested" : "Public form (not recipient-confirmed)",
             formatCsvIsoUtc(r.consent_recorded_at),
             r.disclosure_version ?? "",
             formatCsvIsoUtc(r.created_at),
@@ -395,7 +399,7 @@ export function buildInquiriesCsv(
             r.additional_pro_tenants ?? 0,
             r.requirements ?? "",
             r.contact_consent ? "Yes" : "No",
-            r.marketing_consent ? "Yes" : "No",
+            options.includeMarketingConsent ? (r.marketing_consent ? "Yes" : "No") : "Platform Owner only",
             formatCsvIsoUtc(r.consent_recorded_at),
             r.disclosure_version ?? "",
             r.duplicate_submission_count ?? 0,
@@ -2797,7 +2801,7 @@ export function registerSalesInquiries(app: Express) {
       const privacySchema = await getProspectPrivacySchema();
       const privacySchemaReady = privacySchema.state === "complete";
       const consentLifecycleReady = await getConsentLifecycleReady();
-      const lifecycleCols = consentLifecycleReady ? ", inquiry_reopened_at, marketing_reconsented_at" : "";
+      const lifecycleCols = consentLifecycleReady ? ", inquiry_reopened_at, marketing_reconsented_at, email_corrected_at" : "";
       const privacySelectCols = privacySchema.storageReady
         ? `, original_marketing_consent, marketing_consent_withdrawn_at,
                      marketing_consent_withdrawn_by_user_id, marketing_consent_withdrawn_by_name,
@@ -2902,12 +2906,25 @@ export function registerSalesInquiries(app: Express) {
             )).rows.map((r) => r.email_hash)
           : [],
       );
+      // Addresses that were corrected and still await their own affirmative consent.
+      const awaitingConsentHashes = new Set<string>(
+        consentLifecycleReady
+          ? (await pool.query(
+              `SELECT business_email FROM sales_inquiries
+                WHERE environment = $1 AND email_corrected_at IS NOT NULL AND marketing_reconsented_at IS NULL`,
+              [environment],
+            )).rows.map((r) => marketingSuppressionEmailHash(r.business_email))
+          : [],
+      );
       const enrichedInquiries = rowsRes.rows.map((raw) => {
         const withdrawn = isInquiryCurrentlyWithdrawn(raw);
         const row = {
           ...raw,
           inquiry_is_withdrawn: withdrawn,
           marketing_suppressed: suppressedHashes.has(marketingSuppressionEmailHash(raw.business_email)),
+          marketing_consent_required: raw.marketing_consent !== true &&
+            !suppressedHashes.has(marketingSuppressionEmailHash(raw.business_email)) &&
+            awaitingConsentHashes.has(marketingSuppressionEmailHash(raw.business_email)),
         };
         if (row.inquiry_type === "founding_customer") {
           const stage = normalizeFoundingStage(row.qualification_status, row.status);
@@ -2935,6 +2952,7 @@ export function registerSalesInquiries(app: Express) {
         canManagePrivacyFulfillment: isOwner,
         privacySchemaReady,
         consentLifecycleReady,
+        marketingRecoveryRequired: consentLifecycleReady ? Boolean(await getOpenRecoveryHold(pool, environment)) : false,
         marketingDisclosureVersion: PUBLIC_WAITLIST_DISCLOSURE_VERSION,
         provisionalRetentionPolicy: PROVISIONAL_RETENTION_POLICY,
         productionReadiness: evaluateProductionWaitlistReadiness(),
@@ -3297,6 +3315,7 @@ export function registerSalesInquiries(app: Express) {
           marketingConsent: z.union([z.string(), z.boolean()]).optional(),
           q: z.string().max(100).optional(),
           recoveryManifest: z.unknown().optional(),
+          confirmNewestRecoveryFile: z.boolean().optional(),
         })
         .strict();
       const parsed = schema.safeParse(req.body ?? {});
@@ -3305,6 +3324,18 @@ export function registerSalesInquiries(app: Express) {
       }
 
       const d = parsed.data;
+      const isOwner = req.user?.isPlatformOwner === true;
+      // Marketing eligibility is owner-only, whichever parameter asks for it.
+      if (d.exportProfile === "marketing" || (d.marketingConsent !== undefined && d.marketingConsent !== "all")) {
+        let allowed = false;
+        requirePlatformOwner(req, res, () => { allowed = true; });
+        if (!allowed) return;
+      }
+      if (d.exportProfile === "marketing") {
+        let fresh = false;
+        requireRecentSignIn(req, res, () => { fresh = true; });
+        if (!fresh) return;
+      }
       const { clause, params, normalizedScope } = buildInquiryFilterClause(environment, {
         type: d.type === "all" ? undefined : d.type,
         status: d.status === "all" ? undefined : d.status,
@@ -3326,8 +3357,8 @@ export function registerSalesInquiries(app: Express) {
           message: "Marketing-Safe export is blocked because the prospect privacy schema is partially applied (tables, columns, or database triggers are missing). Apply migration 0013 in full before exporting.",
         });
       }
-      // Marketing exports fail closed: full schema, the Platform Owner, an independently held
-      // recovery file, and a recent reconciliation approval are all required.
+      // Marketing exports fail closed: full schema and the owner's independently retained recovery file.
+      let recoveryDigest: string | undefined;
       if (d.exportProfile === "marketing") {
         if (!(await getConsentLifecycleReady())) {
           return res.status(503).json({
@@ -3335,11 +3366,10 @@ export function registerSalesInquiries(app: Express) {
             message: "Marketing-Safe export is blocked until migrations 0013 and 0014 are applied in full.",
           });
         }
-        if (!req.user?.isPlatformOwner) {
-          return res.status(403).json({ code: "platform_owner_required", message: "Only the Platform Owner can run a Marketing-Safe export." });
-        }
-        const blocker = await marketingExportBlocker(environment, d.recoveryManifest);
-        if (blocker) return res.status(409).json(blocker);
+        const check = await checkMarketingExport(environment, d.recoveryManifest, d.confirmNewestRecoveryFile === true,
+          { id: req.user?.id ?? null, name: req.user?.name ?? req.user?.email ?? "Platform Owner" });
+        if ("refusal" in check) return res.status(409).json(check.refusal);
+        recoveryDigest = check.digest;
       }
       const effectiveClause =
         d.exportProfile === "marketing"
@@ -3364,7 +3394,8 @@ export function registerSalesInquiries(app: Express) {
                 annual_revenue_range, interested_plan_id, preferred_interval,
                 tenant_count_label, additional_pro_tenants, requirements,
                 contact_consent, marketing_consent, consent_recorded_at, disclosure_version,
-                duplicate_submission_count, last_duplicate_at, created_at, updated_at
+                duplicate_submission_count, last_duplicate_at, created_at, updated_at${
+                  d.exportProfile === "marketing" ? ", marketing_reconsented_at" : ""}
            FROM sales_inquiries
            ${effectiveClause}
           ORDER BY created_at DESC
@@ -3389,7 +3420,7 @@ export function registerSalesInquiries(app: Express) {
         }
       }
 
-      const csv = buildInquiriesCsv(rows, d.exportProfile);
+      const csv = buildInquiriesCsv(rows, d.exportProfile, { includeMarketingConsent: isOwner });
 
       // Record export activity in permanent platform_audit_logs WITHOUT storing any exported PII
       await pool.query(
@@ -3404,11 +3435,12 @@ export function registerSalesInquiries(app: Express) {
             exportProfile: d.exportProfile,
             scope: auditedScope,
             exportedCount: rows.length,
+            ...(recoveryDigest ? { recoveryFileDigestPrefix: recoveryDigest.slice(0, 12) } : {}),
           }),
         ],
       );
 
-      const filename = `pricebook-calc-inquiries-${environment}-${d.exportProfile}-${new Date().toISOString().slice(0, 10)}.csv`;
+      const filename = `pricebook-calc-inquiries-${environment}-${d.exportProfile === "operational" ? "operational-not-for-marketing" : d.exportProfile}-${new Date().toISOString().slice(0, 10)}.csv`;
       res.setHeader("Content-Type", "text/csv; charset=utf-8");
       res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
       return res.status(200).send(csv);

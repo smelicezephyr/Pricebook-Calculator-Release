@@ -31,8 +31,16 @@ const COPY: Record<ConsentAction, { title: string; description: string; confirm:
   },
 };
 
+const FRESH_CONSENT_COPY = {
+  title: "Record Fresh Consent",
+  description: "Consent did not move to the corrected address. Only a new request from the prospect counts. No email is sent.",
+  confirm: "The prospect asked to receive email marketing at this address. This is not my preference.",
+  submit: "Record consent",
+  done: "Owner-verified consent recorded for the corrected address. No marketing email was sent.",
+};
+
 const METHODS = [
-  ["email_reply_verified", "Verified email reply"],
+  ["email_reply_verified", "I checked an email reply"],
   ["owner_direct_verification", "Direct owner verification"],
 ] as const;
 const CHANNELS = [
@@ -45,12 +53,14 @@ interface Props {
   action: ConsentAction;
   inquiry: { id: number; business_email: string };
   disclosureVersion: string;
+  /** Corrected address that has never had its own consent. */
+  freshConsent?: boolean;
   onClose: () => void;
   onDone: (message: string) => void;
 }
 
-export default function ConsentActionDialog({ action, inquiry, disclosureVersion, onClose, onDone }: Props) {
-  const copy = COPY[action];
+export default function ConsentActionDialog({ action, inquiry, disclosureVersion, freshConsent, onClose, onDone }: Props) {
+  const copy = action === "marketing-reconsent" && freshConsent ? FRESH_CONSENT_COPY : COPY[action];
   const [email, setEmail] = useState("");
   const [method, setMethod] = useState("");
   const [channel, setChannel] = useState("");
@@ -111,6 +121,12 @@ export default function ConsentActionDialog({ action, inquiry, disclosureVersion
           <DialogDescription>{copy.description}</DialogDescription>
         </DialogHeader>
         <div className="space-y-3 text-xs">
+          {action === "marketing-reconsent" && (
+            <p className="rounded-md border border-amber-300 bg-amber-50 p-2 text-amber-900" data-testid="owner-attested-notice">
+              This is <strong>owner-verified</strong> consent: you are attesting to it. The recipient has not confirmed it
+              themselves. Recipient confirmation is required before any automated marketing can be turned on.
+            </p>
+          )}
           {action !== "reopen" && (
             <label className="block space-y-1 font-medium">
               {action === "correct-email" ? "Corrected email address" : `Verified address (type ${inquiry.business_email})`}
@@ -120,7 +136,7 @@ export default function ConsentActionDialog({ action, inquiry, disclosureVersion
           {action === "marketing-reconsent" && (
             <>
               <label className="block space-y-1 font-medium">
-                When the prospect asked
+                When the prospect actually asked
                 <Input type="datetime-local" className="h-9 text-xs" value={requestedAt} onChange={(e) => setRequestedAt(e.target.value)} data-testid="input-requested-at" />
               </label>
               {choice("How they asked", channel, setChannel, CHANNELS, "select-request-channel")}

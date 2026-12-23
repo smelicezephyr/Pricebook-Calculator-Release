@@ -603,7 +603,7 @@ test("Phase 6G.12F.5A — Migration 0013 pre-migration upgrade, idempotent reapp
 
   try {
     // 1. Simulate pre-0013 schema inside this disposable test DB (0014 depends on 0013, so remove it first)
-    for (const t of ["withdrawn_pipeline_guard", "withdrawal_suppresses", "email_change_protection"]) {
+    for (const t of ["withdrawn_pipeline_guard", "withdrawal_suppresses", "email_change_protection", "original_consent_evidence"]) {
       await pool.query(`DROP TRIGGER IF EXISTS trg_sales_inquiries_${t} ON sales_inquiries`);
     }
     await pool.query(`DROP TRIGGER IF EXISTS trg_sales_inquiries_marketing_suppression ON sales_inquiries`);

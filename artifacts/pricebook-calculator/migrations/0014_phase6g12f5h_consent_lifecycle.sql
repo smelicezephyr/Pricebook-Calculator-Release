@@ -7,6 +7,8 @@ ALTER TABLE sales_inquiries
   ADD COLUMN IF NOT EXISTS inquiry_reopened_at timestamp with time zone;
 ALTER TABLE sales_inquiries
   ADD COLUMN IF NOT EXISTS marketing_reconsented_at timestamp with time zone;
+ALTER TABLE sales_inquiries
+  ADD COLUMN IF NOT EXISTS email_corrected_at timestamp with time zone;
 
 -- 2. Append-only, privacy-minimized lifecycle evidence (no plaintext email; no FKs so history is never rewritten).
 CREATE TABLE IF NOT EXISTS consent_lifecycle_events (
@@ -34,6 +36,10 @@ CREATE TABLE IF NOT EXISTS marketing_reconsent_records (
   request_channel text NOT NULL CHECK (request_channel IN ('email_from_address', 'signed_written_request')),
   request_reference text NOT NULL,
   consent_scope text NOT NULL CHECK (consent_scope = 'email_marketing'),
+  consent_event text NOT NULL CHECK (consent_event IN ('reconsent_after_withdrawal', 'fresh_consent_corrected_address')),
+  -- The application only writes 'owner_attested'. Recipient confirmation is not implemented.
+  verification_level text NOT NULL DEFAULT 'owner_attested'
+    CHECK (verification_level IN ('owner_attested', 'recipient_confirmed')),
   actor_user_id integer,
   actor_name text,
   created_at timestamp with time zone NOT NULL DEFAULT now()
@@ -51,6 +57,18 @@ CREATE TABLE IF NOT EXISTS marketing_export_reconciliations (
   actor_name text,
   reason text NOT NULL,
   approved_at timestamp with time zone NOT NULL DEFAULT now()
+);
+
+-- A detected or declared restore discrepancy. An open hold blocks marketing exports until the owner reconciles.
+-- This is an additional latch only: a later restore can remove it, so the owner's recovery file is still required.
+CREATE TABLE IF NOT EXISTS marketing_recovery_holds (
+  id serial PRIMARY KEY,
+  environment text NOT NULL CHECK (environment IN ('development', 'production')),
+  source text NOT NULL CHECK (source IN ('missing_suppressions', 'owner_declared_restore')),
+  missing_hashes jsonb NOT NULL DEFAULT '[]'::jsonb,
+  detected_at timestamp with time zone NOT NULL DEFAULT now(),
+  resolved_at timestamp with time zone,
+  resolved_by_user_id integer
 );
 
 CREATE OR REPLACE FUNCTION protect_consent_evidence()
@@ -180,6 +198,7 @@ BEGIN
   NEW.original_marketing_consent := COALESCE(NEW.original_marketing_consent, OLD.marketing_consent);
   NEW.marketing_consent := FALSE;
   NEW.marketing_reconsented_at := NULL;
+  NEW.email_corrected_at := now();
   IF v_new_suppressed THEN
     NEW.marketing_consent_withdrawn_at := COALESCE(NEW.marketing_consent_withdrawn_at, now());
   END IF;
@@ -191,7 +210,49 @@ CREATE TRIGGER trg_sales_inquiries_email_change_protection
   BEFORE UPDATE OF business_email ON sales_inquiries
   FOR EACH ROW EXECUTE FUNCTION protect_marketing_on_email_change();
 
--- 7. Apply the new rule to inquiries already explicitly withdrawn under 0013.
+-- 7. While a corrected address awaits fresh consent, a new submission cannot make it marketable.
+--    Runs after the 0013 suppression trigger (name order), which already holds the address lock.
+CREATE OR REPLACE FUNCTION withhold_consent_for_unconfirmed_corrected_address()
+RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  v_norm text := lower(btrim(NEW.business_email, E' \t\n\r\f\x0B'));
+BEGIN
+  IF NEW.marketing_consent IS TRUE
+     AND EXISTS (SELECT 1 FROM sales_inquiries
+                  WHERE environment = NEW.environment AND lower(btrim(business_email)) = v_norm
+                    AND email_corrected_at IS NOT NULL AND marketing_reconsented_at IS NULL)
+     AND NOT EXISTS (SELECT 1 FROM sales_inquiries
+                      WHERE environment = NEW.environment AND lower(btrim(business_email)) = v_norm
+                        AND marketing_consent IS TRUE) THEN
+    NEW.original_marketing_consent := COALESCE(NEW.original_marketing_consent, NEW.marketing_consent);
+    NEW.marketing_consent := FALSE;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_sales_inquiries_pending_address_consent ON sales_inquiries;
+CREATE TRIGGER trg_sales_inquiries_pending_address_consent
+  BEFORE INSERT ON sales_inquiries
+  FOR EACH ROW EXECUTE FUNCTION withhold_consent_for_unconfirmed_corrected_address();
+
+-- 8. Original consent evidence can be filled once, never overwritten.
+CREATE OR REPLACE FUNCTION preserve_original_consent_evidence()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF (OLD.original_marketing_consent IS NOT NULL AND NEW.original_marketing_consent IS DISTINCT FROM OLD.original_marketing_consent)
+     OR (OLD.consent_recorded_at IS NOT NULL AND NEW.consent_recorded_at IS DISTINCT FROM OLD.consent_recorded_at)
+     OR (OLD.disclosure_version IS NOT NULL AND NEW.disclosure_version IS DISTINCT FROM OLD.disclosure_version) THEN
+    RAISE EXCEPTION 'consent_evidence_immutable: original consent evidence cannot be overwritten';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_sales_inquiries_original_consent_evidence ON sales_inquiries;
+CREATE TRIGGER trg_sales_inquiries_original_consent_evidence
+  BEFORE UPDATE OF original_marketing_consent, consent_recorded_at, disclosure_version ON sales_inquiries
+  FOR EACH ROW EXECUTE FUNCTION preserve_original_consent_evidence();
+
+-- 9. Apply the new rule to inquiries already explicitly withdrawn under 0013.
 --    Timestamps record when suppression was applied; no historical consent evidence is changed.
 --    Addresses that already have any suppression record are left untouched (safe to rerun).
 DO $$
@@ -213,3 +274,7 @@ BEGIN
   END LOOP;
 END;
 $$;
+
+-- 10. Completion marker. Keep LAST: without it the application treats 0014 as partial and fails closed.
+CREATE OR REPLACE FUNCTION consent_lifecycle_0014_installed()
+RETURNS integer LANGUAGE sql AS 'SELECT 1';

@@ -303,75 +303,245 @@ test("reconsent needs a new verified prospect request and preserves withdrawal a
   });
 });
 
-test("marketing export is blocked until reconciliation, and a simulated restore is caught and repaired", async () => {
-  await withApp(async ({ admin, base, headers }) => {
-    const email = "restore@example.invalid";
-    const id = await seed(email);
-    await seed("still-opted-in@example.invalid");
-    const exportWith = (body: string | object) =>
-      fetch(`${base}/api/platform-admin/inquiries/export`, { method: "POST", headers: headers(), body: typeof body === "string" ? body : JSON.stringify(body) });
-    assert.equal((await exportWith({ exportProfile: "marketing" })).status, 409);
-    await admin(`inquiries/${id}/withdraw-marketing-consent`, { reason: "Opt out" });
-    const manifest = await (await admin("marketing-recovery/manifest", {})).json();
-    assert.equal(JSON.stringify(manifest).includes("@"), false);
-    assert.equal((await exportWith({ exportProfile: "marketing", recoveryManifest: manifest })).status, 409, "no approval yet");
-    const reconcile = (over: object = {}) =>
-      admin("marketing-recovery/reconcile", { manifest, reason: "Reconcile", confirmReconciliation: true, ...over });
-    assert.equal((await admin("marketing-recovery/reconcile", { manifest, reason: "Reconcile", confirmReconciliation: true }, { "x-test-role": "admin2" })).status, 403);
-    assert.equal((await reconcile({ manifest: { ...manifest, entries: [] } })).status, 400, "tampered file");
-    assert.equal((await reconcile()).status, 200);
-    assert.equal((await exportWith({ exportProfile: "marketing", recoveryManifest: manifest })).status, 200);
+const exporter = (api: Api) => (body: string | object, extra: Record<string, string> = {}) =>
+  fetch(`${api.base}/api/platform-admin/inquiries/export`, {
+    method: "POST", headers: api.headers(extra), body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+const marketing = (recoveryManifest: unknown, over: object = {}) =>
+  ({ exportProfile: "marketing", recoveryManifest, confirmNewestRecoveryFile: true, ...over });
+const firstFile = async (api: Api) =>
+  (await api.admin("marketing-recovery/manifest", { startNewHistory: true, reason: "First file" })).json();
+const code = async (res: Response) => (await res.json()).code;
+/** Simulates a restore to before a withdrawal: the database itself now believes all is well. */
+async function loseSuppression(email: string, id: number) {
+  await pool.query(`ALTER TABLE marketing_consent_suppressions DISABLE TRIGGER trg_marketing_consent_suppressions_no_delete`);
+  await pool.query(`DELETE FROM marketing_consent_suppressions WHERE email_hash = $1`, [marketingSuppressionEmailHash(email)]);
+  await pool.query(`ALTER TABLE marketing_consent_suppressions ENABLE TRIGGER trg_marketing_consent_suppressions_no_delete`);
+  await pool.query(`UPDATE sales_inquiries SET marketing_consent = TRUE, marketing_consent_withdrawn_at = NULL WHERE id = $1`, [id]);
+}
 
-    // Simulate a restore to before the withdrawal: the database itself now believes all is well.
-    await pool.query(`ALTER TABLE marketing_consent_suppressions DISABLE TRIGGER trg_marketing_consent_suppressions_no_delete`);
-    await pool.query(`DELETE FROM marketing_consent_suppressions WHERE email_hash = $1`, [marketingSuppressionEmailHash(email)]);
-    await pool.query(`ALTER TABLE marketing_consent_suppressions ENABLE TRIGGER trg_marketing_consent_suppressions_no_delete`);
-    await pool.query(`UPDATE sales_inquiries SET marketing_consent = TRUE, marketing_consent_withdrawn_at = NULL WHERE id = $1`, [id]);
+test("marketing eligibility is Platform Owner only, through every export parameter", async () => {
+  await withApp(async (api) => {
+    await seed("owner-only@example.invalid");
+    const run = exporter(api);
+    const manifest = await firstFile(api);
+    const other = { "x-test-role": "admin2" };
+    for (const body of [
+      marketing(manifest), { exportProfile: "marketing" }, { marketingConsent: "true" }, { marketingConsent: true },
+      { exportProfile: "operational", marketingConsent: "opted_in" }, { marketingConsent: "false" },
+    ]) assert.equal((await run(body, other)).status, 403, JSON.stringify(body));
+    assert.equal((await api.admin("marketing-recovery/manifest", { startNewHistory: true, reason: "Not owner" }, other)).status, 403);
+    assert.equal((await run(marketing(manifest), { "x-test-stale-auth": "1" })).status, 403);
+    assert.equal((await run(marketing(manifest), { "x-platform-csrf": "no" })).status, 403);
 
-    const blocked = await exportWith({ exportProfile: "marketing", recoveryManifest: manifest });
-    assert.equal(blocked.status, 409);
-    assert.equal((await blocked.json()).code, "reconciliation_required");
-    assert.equal((await reconcile()).status, 409, "restoring is an explicit choice");
-    assert.equal((await reconcile({ restoreMissing: true })).status, 200);
-    assert.equal((await get(id)).marketing_consent, false);
-    const csv = await (await exportWith({ exportProfile: "marketing", recoveryManifest: manifest })).text();
-    assert.equal(csv.includes(email), false);
-    assert.ok(csv.includes("still-opted-in@example.invalid"));
+    const operational = await run({ exportProfile: "operational" }, other);
+    assert.equal(operational.status, 200);
+    assert.match(operational.headers.get("content-disposition") ?? "", /operational-not-for-marketing/);
+    const csv = await operational.text();
+    assert.ok(csv.includes("Marketing Consent Record (NOT export eligibility)"));
+    assert.ok(csv.includes("Platform Owner only"));
 
-    const other = await seed("later-optout@example.invalid");
-    await admin(`inquiries/${other}/withdraw-marketing-consent`, { reason: "Later opt out" });
-    assert.equal((await (await exportWith({ exportProfile: "marketing", recoveryManifest: manifest })).json()).code, "recovery_manifest_outdated");
-    assert.equal((await exportWith(await marketingExportBody(base, headers()))).status, 200);
-    const { rows } = await pool.query(`SELECT 1 FROM platform_audit_logs WHERE action = 'marketing_recovery.reconciliation_approved'`);
-    assert.ok(rows.length >= 3);
+    const owned = await (await run(marketing(manifest))).text();
+    assert.ok(owned.includes("Public form (not recipient-confirmed)"));
   });
 });
 
-test("migration 0014 applies to 0013-era data, reruns safely, and incomplete installs fail closed", async () => {
-  await withApp(async ({ admin, base, headers }) => {
-    const sql = fs.readFileSync(path.resolve(process.cwd(), "migrations/0014_phase6g12f5h_consent_lifecycle.sql"), "utf8");
+test("routine export reuses one retained file; missing independent evidence fails closed", async () => {
+  await withApp(async (api) => {
+    const email = "routine@example.invalid";
+    const id = await seed(email);
+    await seed("still-in@example.invalid");
+    const run = exporter(api);
+    assert.equal(await code(await run({ exportProfile: "marketing" })), "recovery_evidence_required");
+    assert.equal((await api.admin("marketing-recovery/manifest", {})).status, 400, "a new history is never implicit");
+    const manifest = await firstFile(api);
+    assert.equal(JSON.stringify(manifest).includes("@"), false);
+    assert.equal(await code(await run(marketing(manifest, { confirmNewestRecoveryFile: false }))), "recovery_confirmation_required");
+    assert.equal(await code(await run(marketing({ ...manifest, historyStartedAt: "2020-01-01T00:00:00.000Z" }))), "recovery_manifest_invalid");
+    for (let n = 0; n < 2; n++) assert.equal((await run(marketing(manifest))).status, 200, "no repeated approval step");
+
+    await api.admin(`inquiries/${id}/withdraw-marketing-consent`, { reason: "Opt out" });
+    assert.equal(await code(await run(marketing(manifest))), "recovery_manifest_outdated");
+    const next = await (await api.admin("marketing-recovery/manifest", { previousManifest: manifest })).json();
+    assert.equal(next.historyStartedAt, manifest.historyStartedAt);
+    assert.equal(next.entries.length, manifest.entries.length + 1);
+    const csv = await (await run(marketing(next))).text();
+    assert.equal(csv.includes(email), false);
+    assert.ok(csv.includes("still-in@example.invalid"));
+  });
+});
+
+test("a simulated restore latches a hold that a newly generated file cannot bypass", async () => {
+  await withApp(async (api) => {
+    const email = "restore@example.invalid";
+    const id = await seed(email);
+    await seed("still-opted-in@example.invalid");
+    const run = exporter(api);
+    await api.admin(`inquiries/${id}/withdraw-marketing-consent`, { reason: "Opt out" });
+    const retained = await firstFile(api);
+    await loseSuppression(email, id);
+
+    assert.equal(await code(await run(marketing(retained))), "recovery_reconciliation_required");
+    const fresh = await api.admin("marketing-recovery/manifest", { startNewHistory: true, reason: "Try a new file" });
+    assert.equal(fresh.status, 409, "a restored database cannot certify itself while held");
+    assert.equal((await api.admin(`inquiries/${id}/marketing-reconsent`, reconsentBody(email))).status, 409);
+    const reconcile = (over: object = {}) => api.admin("marketing-recovery/reconcile",
+      { manifest: retained, reason: "Reconcile", confirmReconciliation: true, restoreMissing: true, ...over });
+    assert.equal((await reconcile({ restoreMissing: false })).status, 409);
+    assert.equal((await reconcile({ confirmReconciliation: false })).status, 400);
+    assert.equal((await reconcile({ manifest: { ...retained, entries: [] } })).status, 400, "tampered file");
+    assert.equal((await api.admin("marketing-recovery/reconcile", { manifest: retained, reason: "Reconcile", confirmReconciliation: true }, { "x-test-role": "admin2" })).status, 403);
+    assert.equal(await code(await run(marketing(retained))), "recovery_reconciliation_required");
+
+    assert.equal((await reconcile()).status, 200);
+    assert.equal((await get(id)).marketing_consent, false);
+    const csv = await (await run(marketing(retained))).text();
+    assert.equal(csv.includes(email), false);
+    assert.ok(csv.includes("still-opted-in@example.invalid"));
+    const { rows } = await pool.query(`SELECT details::text FROM platform_audit_logs WHERE action LIKE 'marketing_recovery.%'`);
+    assert.ok(rows.length >= 3);
+    assert.equal(rows.some((r) => r.details.includes("@")), false);
+  });
+});
+
+test("a declared restore blocks exports even when the database looks complete", async () => {
+  await withApp(async (api) => {
+    await seed("declared@example.invalid");
+    const run = exporter(api);
+    const manifest = await firstFile(api);
+    assert.equal((await api.admin("marketing-recovery/declare-restore", { reason: "Restored a backup", confirmRestore: true })).status, 200);
+    assert.equal(await code(await run(marketing(manifest))), "recovery_reconciliation_required");
+    assert.equal((await api.admin("marketing-recovery/reconcile", { manifest, reason: "Checked", confirmReconciliation: true })).status, 200);
+    assert.equal((await run(marketing(manifest))).status, 200);
+    setInquiryEnvironmentForTests("production");
+    assert.equal(await code(await run(marketing(manifest))), "recovery_manifest_invalid", "files are environment bound");
+  });
+});
+
+test("a corrected, never-suppressed address needs its own consent; submissions cannot grant it", async () => {
+  await withApp(async (api) => {
+    const { admin, submit } = api;
+    const oldEmail = "typo@example.invalid";
+    const email = "fixed@example.invalid";
+    const id = await seed(oldEmail);
+    const before = await get(id);
+    const requestedBefore = new Date().toISOString();
+    await pool.query(`INSERT INTO notification_suppression_list (recipient_hash, reason) VALUES ($1, 'bounce')`, [marketingSuppressionEmailHash(email)]);
+    const record = (body: object, extra = {}) => admin(`inquiries/${id}/marketing-reconsent`, body, extra);
+    assert.equal((await record(reconsentBody(oldEmail))).status, 409, "no consent event needed before correction");
+    assert.equal((await admin(`inquiries/${id}/correct-email`, {
+      newEmail: email, verificationMethod: "email_reply_verified", reason: "Typo fix", confirmCorrection: true,
+    })).status, 200);
+    assert.equal(await suppression(email), undefined);
+
+    await resetInquiryRateLimitsForTests();
+    assert.equal((await submit(email, "Another Company")).status, 202);
+    assert.equal((await submit(email, "Synthetic Co")).status, 202);
+    const { rows } = await pool.query(`SELECT marketing_consent FROM sales_inquiries WHERE business_email = $1`, [email]);
+    assert.ok(rows.length >= 2 && rows.every((r) => r.marketing_consent === false));
+
+    assert.equal((await record(reconsentBody(email), { "x-test-role": "admin2" })).status, 403);
+    assert.equal((await record(reconsentBody(email, { requestedAt: requestedBefore }))).status, 409, "request predates the correction");
+    assert.equal((await record(reconsentBody(email, { confirmProspectRequested: false }))).status, 400);
+    assert.equal((await record(reconsentBody(email, { verificationLevel: "recipient_confirmed" }))).status, 400);
+    assert.equal((await record(reconsentBody(email))).status, 200);
+
+    const after = await get(id);
+    assert.equal(after.marketing_consent, true);
+    assert.deepEqual(after.consent_recorded_at, before.consent_recorded_at);
+    assert.equal(after.disclosure_version, "synthetic-v0");
+    assert.equal(after.original_marketing_consent, true);
+    const { rows: [evidence] } = await pool.query(`SELECT * FROM marketing_reconsent_records WHERE inquiry_id = $1`, [id]);
+    assert.equal(evidence.consent_event, "fresh_consent_corrected_address");
+    assert.equal(evidence.verification_level, "owner_attested");
+    assert.equal((await pool.query(`SELECT 1 FROM notification_suppression_list WHERE recipient_hash = $1`, [marketingSuppressionEmailHash(email)])).rowCount, 1);
+    await assert.rejects(() => pool.query(`UPDATE marketing_reconsent_records SET verification_level = 'recipient_confirmed'`), /consent_evidence_immutable/);
+    for (const change of ["original_marketing_consent = FALSE", "consent_recorded_at = now()", "disclosure_version = 'rewritten'"]) {
+      await assert.rejects(() => pool.query(`UPDATE sales_inquiries SET ${change} WHERE id = $1`, [id]), /consent_evidence_immutable/);
+    }
+    const csv = await (await exporter(api)(marketing(await firstFile(api)))).text();
+    assert.ok(csv.includes("Owner-attested"));
+  });
+});
+
+test("concurrent withdrawal, correction and consent requests always leave a withdrawal in force", async () => {
+  await withApp(async ({ admin }) => {
+    for (let n = 0; n < 4; n++) {
+      const email = `race-${n}@example.invalid`;
+      const next = `race-new-${n}@example.invalid`;
+      const id = await seed(email);
+      await admin(`inquiries/${id}/withdraw-marketing-consent`, { reason: "Opt out" });
+      const results = await Promise.all([
+        admin(`inquiries/${id}/record-inquiry-withdrawal`, withdrawBody),
+        admin(`inquiries/${id}/correct-email`, { newEmail: next, verificationMethod: "email_reply_verified", reason: "Race fix", confirmCorrection: true }),
+        admin(`inquiries/${id}/marketing-reconsent`, reconsentBody(email)),
+      ]);
+      for (const r of results) assert.ok([200, 409].includes(r.status), `status ${r.status}`);
+      const row = await get(id);
+      assert.equal(row.marketing_consent, false);
+      assert.ok((await suppression(row.business_email)).reconsented_at === null);
+    }
+  });
+});
+
+const MIGRATION = () => fs.readFileSync(path.resolve(process.cwd(), "migrations/0014_phase6g12f5h_consent_lifecycle.sql"), "utf8");
+/** Returns a disposable database to its 0013 shape. */
+async function uninstall0014() {
+  for (const t of ["withdrawn_pipeline_guard", "withdrawal_suppresses", "email_change_protection", "pending_address_consent", "original_consent_evidence"]) {
+    await pool.query(`DROP TRIGGER IF EXISTS trg_sales_inquiries_${t} ON sales_inquiries`);
+  }
+  await pool.query(`DROP TRIGGER IF EXISTS trg_marketing_suppression_requires_reconsent ON marketing_consent_suppressions`);
+  await pool.query(`DROP TABLE consent_lifecycle_events, marketing_reconsent_records, marketing_export_reconciliations, marketing_recovery_holds`);
+  await pool.query(`ALTER TABLE sales_inquiries DROP COLUMN inquiry_reopened_at, DROP COLUMN marketing_reconsented_at, DROP COLUMN email_corrected_at`);
+  await pool.query(`DROP FUNCTION consent_lifecycle_0014_installed()`);
+}
+
+test("0014 upgrades 0013 history, rolls back cleanly on failure, reruns safely, and partial installs fail closed", async () => {
+  await withApp(async (api) => {
+    const { admin } = api;
+    await uninstall0014();
     const email = "era-0013@example.invalid";
-    await pool.query(`ALTER TABLE sales_inquiries DISABLE TRIGGER trg_sales_inquiries_withdrawal_suppresses`);
     const id = await seed(email);
     await pool.query(`UPDATE sales_inquiries SET inquiry_withdrawn_at = now() - interval '1 day' WHERE id = $1`, [id]);
+    const opted = await seed("history-out@example.invalid");
+    await admin(`inquiries/${opted}/withdraw-marketing-consent`, { reason: "Before 0014" });
+    assert.equal((await admin(`inquiries/${opted}/privacy-requests`, { requestType: "access", reason: "Historical request" })).status, 201);
+    const snapshot = async () => ({
+      inquiry: (await pool.query(`SELECT marketing_consent, original_marketing_consent, consent_recorded_at, disclosure_version, marketing_consent_withdrawn_at FROM sales_inquiries WHERE id = $1`, [opted])).rows,
+      suppression: (await pool.query(`SELECT * FROM marketing_consent_suppressions WHERE source_inquiry_id = $1`, [opted])).rows,
+      requests: (await pool.query(`SELECT * FROM prospect_privacy_requests ORDER BY id`)).rows,
+      audit: (await pool.query(`SELECT * FROM sales_inquiry_audit WHERE inquiry_id = $1 ORDER BY id`, [opted])).rows,
+    });
+    const history = await snapshot();
 
-    const exported = await fetch(`${base}/api/platform-admin/inquiries/export`, { method: "POST", headers: headers(), body: JSON.stringify({ exportProfile: "marketing" }) });
-    assert.equal(exported.status, 503);
+    const run = exporter(api);
+    assert.equal((await run({ exportProfile: "marketing" })).status, 503);
     assert.equal((await admin(`inquiries/${id}/reopen`, { reason: "Partial schema", confirmReopen: true })).status, 503);
-    assert.equal((await admin(`inquiries/${id}`, { status: "won" }, {}, "PATCH")).status, 409, "still locked while partial");
 
-    await pool.query(sql);
+    await assert.rejects(() => pool.query(`${MIGRATION()}\n;SELECT 1/0;`), /division by zero/);
+    assert.equal((await pool.query(`SELECT to_regclass('consent_lifecycle_events') AS t`)).rows[0].t, null, "one transaction leaves nothing");
+    // A statement-by-statement run that stopped before the end has no completion marker.
+    await pool.query(MIGRATION().split("-- 10. Completion marker")[0]);
+    assert.equal(await getConsentLifecycleReady(), false);
+    assert.equal((await run({ exportProfile: "marketing" })).status, 503);
+
+    await pool.query(MIGRATION());
     assert.equal(await getConsentLifecycleReady(), true);
     const after = await get(id);
     assert.equal(after.marketing_consent, false);
     assert.equal(after.original_marketing_consent, true);
-    assert.equal(after.disclosure_version, "synthetic-v0");
+    assert.deepEqual(await snapshot(), history);
     const first = await suppression(email);
-    await pool.query(sql);
+    await pool.query(MIGRATION());
     assert.deepEqual(await suppression(email), first);
+    await pool.query(`ALTER TABLE sales_inquiries DISABLE TRIGGER trg_sales_inquiries_pending_address_consent`);
+    assert.equal((await run({ exportProfile: "marketing" })).status, 503, "a disabled trigger fails closed");
+    await pool.query(`ALTER TABLE sales_inquiries ENABLE TRIGGER trg_sales_inquiries_pending_address_consent`);
+
     const { rows } = await pool.query(
       `SELECT tgname FROM pg_trigger WHERE tgname IN ('trg_platform_audit_logs_immutable','trg_billing_audit_logs_immutable',
          'trg_sales_inquiries_marketing_suppression','trg_marketing_consent_suppressions_no_delete') AND tgenabled = 'O'`);
     assert.equal(rows.length, 4);
+    await assert.rejects(() => pool.query(`DELETE FROM platform_audit_logs`));
   });
 });
