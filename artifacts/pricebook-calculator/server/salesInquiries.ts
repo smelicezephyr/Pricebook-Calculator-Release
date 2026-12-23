@@ -28,19 +28,50 @@ export const PRIVACY_REQUEST_STATUSES = [
 ] as const;
 export type PrivacyRequestStatus = (typeof PRIVACY_REQUEST_STATUSES)[number];
 
-export async function hasProspectPrivacySchema(): Promise<boolean> {
-  const { rows } = await pool.query<{ ok: boolean }>(
-    `SELECT (
-       to_regclass('public.prospect_privacy_requests') IS NOT NULL
-       AND EXISTS (
+export type ProspectPrivacySchemaState = "complete" | "partial" | "absent";
+
+export function marketingSuppressionEmailHash(rawEmail: string): string {
+  const normalized = rawEmail.trim().toLowerCase();
+  return createHash("sha256").update(normalized, "utf8").digest("hex");
+}
+
+export async function getProspectPrivacySchemaState(): Promise<ProspectPrivacySchemaState> {
+  const { rows } = await pool.query<{
+    has_requests_table: boolean;
+    has_suppressions_table: boolean;
+    has_withdrawn_col: boolean;
+    has_evidence_col: boolean;
+  }>(
+    `SELECT
+       (to_regclass('public.prospect_privacy_requests') IS NOT NULL) AS has_requests_table,
+       (to_regclass('public.marketing_consent_suppressions') IS NOT NULL) AS has_suppressions_table,
+       EXISTS (
          SELECT 1 FROM information_schema.columns
           WHERE table_schema = 'public'
             AND table_name = 'sales_inquiries'
             AND column_name = 'marketing_consent_withdrawn_at'
-       )
-     ) AS ok`,
+       ) AS has_withdrawn_col,
+       EXISTS (
+         SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'prospect_privacy_requests'
+            AND column_name = 'fulfillment_evidence'
+       ) AS has_evidence_col`,
   );
-  return Boolean(rows[0]?.ok);
+  const r = rows[0];
+  if (!r) return "absent";
+  const count =
+    Number(r.has_requests_table) +
+    Number(r.has_suppressions_table) +
+    Number(r.has_withdrawn_col) +
+    Number(r.has_evidence_col);
+  if (count === 4) return "complete";
+  if (count === 0) return "absent";
+  return "partial";
+}
+
+export async function hasProspectPrivacySchema(): Promise<boolean> {
+  return (await getProspectPrivacySchemaState()) === "complete";
 }
 
 export const INQUIRY_STATUSES = [
@@ -2188,59 +2219,155 @@ export function registerSalesInquiries(app: Express) {
           maxHourly: rateCfg.globalMaxHourly,
           nowMs,
           persistInquiry: async (txClient) => {
-            const { rows: [row] } = await txClient.query<{ id: number; inserted: boolean }>(
-              `INSERT INTO sales_inquiries (
-                 environment, inquiry_type, status, first_name, last_name, business_email,
-                 company_name, job_title, company_website, tenant_count_label,
-                 current_client_tenants, anticipated_client_tenants, estimated_monthly_cents,
-                 annual_revenue_range, requirements, interested_plan_id, preferred_interval,
-                 additional_pro_tenants, contact_consent, marketing_consent,
-                 consent_recorded_at, disclosure_version,
-                 campaign_id, campaign_version_id, dedup_hash, source_ip_hash
-               )
-               VALUES (
-                 $1, $2, 'new', $3, $4, $5,
-                 $6, $7, $8, $9,
-                 $10, $11, $12,
-                 $13, $14, $15, $16,
-                 $17, $18, $19,
-                 now(), $20,
-                 $21, $22, $23, $24
-               )
-               -- Duplicate submissions ONLY increment duplicate counters; they NEVER overwrite
-               -- original consent evidence, disclosure_version, or silently restore withdrawn marketing_consent.
-               ON CONFLICT (environment, dedup_hash)
-               DO UPDATE SET
-                 duplicate_submission_count = sales_inquiries.duplicate_submission_count + 1,
-                 last_duplicate_at = now()
-               RETURNING id, (xmax = 0) AS inserted`,
-              [
-                environment,
-                data.inquiryType,
-                data.firstName,
-                data.lastName,
-                emailNorm,
-                data.companyName,
-                isEnterprise || isFounding ? (data.jobTitle || null) : null,
-                isPartner ? (data.companyWebsite || null) : null,
-                isEnterprise || isFounding ? data.tenantCountLabel : null,
-                isPartner ? data.currentClientTenants : null,
-                isPartner ? (data.anticipatedClientTenants ?? null) : null,
-                estimatedMonthlyCents,
-                isEnterprise || isFounding ? (data.annualRevenueRange || null) : null,
-                data.requirements || "Founding Customer waitlist inquiry",
-                isFounding ? data.interestedPlanId : null,
-                isFounding ? data.preferredInterval : null,
-                isFounding && data.interestedPlanId === "pro" ? data.additionalProTenants : 0,
-                isFounding ? true : Boolean(data.contactConsent),
-                Boolean(data.marketingConsent),
-                PUBLIC_WAITLIST_DISCLOSURE_VERSION,
-                campaignId,
-                campaignVersionId,
-                dedupHash,
-                ipScopeKey,
-              ],
-            );
+            const privacySchemaState = await getProspectPrivacySchemaState();
+            const emailHash = marketingSuppressionEmailHash(emailNorm);
+            let activeSuppression: {
+              suppressed_at: string;
+              actor_user_id: number | null;
+              actor_name: string | null;
+            } | null = null;
+
+            if (privacySchemaState === "complete") {
+              // Serialize concurrent public submission and admin marketing withdrawal for the same (environment, normalized email)
+              await txClient.query(
+                `SELECT pg_advisory_xact_lock(hashtext($1))`,
+                [`marketing_suppression:${environment}:${emailHash}`],
+              );
+              const supRes = await txClient.query<{
+                suppressed_at: string;
+                actor_user_id: number | null;
+                actor_name: string | null;
+              }>(
+                `SELECT suppressed_at, actor_user_id, actor_name
+                   FROM marketing_consent_suppressions
+                  WHERE environment = $1
+                    AND email_hash = $2
+                    AND reconsented_at IS NULL
+                  LIMIT 1`,
+                [environment, emailHash],
+              );
+              activeSuppression = supRes.rows[0] ?? null;
+            }
+
+            const submittedMarketingConsent = Boolean(data.marketingConsent);
+            const effectiveMarketingConsent = activeSuppression ? false : submittedMarketingConsent;
+
+            const { rows: [row] } = privacySchemaState === "complete"
+              ? await txClient.query<{ id: number; inserted: boolean }>(
+                  `INSERT INTO sales_inquiries (
+                     environment, inquiry_type, status, first_name, last_name, business_email,
+                     company_name, job_title, company_website, tenant_count_label,
+                     current_client_tenants, anticipated_client_tenants, estimated_monthly_cents,
+                     annual_revenue_range, requirements, interested_plan_id, preferred_interval,
+                     additional_pro_tenants, contact_consent, marketing_consent, original_marketing_consent,
+                     marketing_consent_withdrawn_at, marketing_consent_withdrawn_by_user_id,
+                     marketing_consent_withdrawn_by_name, marketing_consent_withdrawal_reason,
+                     consent_recorded_at, disclosure_version,
+                     campaign_id, campaign_version_id, dedup_hash, source_ip_hash
+                   )
+                   VALUES (
+                     $1, $2, 'new', $3, $4, $5,
+                     $6, $7, $8, $9,
+                     $10, $11, $12,
+                     $13, $14, $15, $16,
+                     $17, $18, $19, $20,
+                     $21, $22,
+                     $23, $24,
+                     now(), $25,
+                     $26, $27, $28, $29
+                   )
+                   -- Duplicate submissions ONLY increment duplicate counters; they NEVER overwrite
+                   -- original consent evidence, disclosure_version, or silently restore withdrawn marketing_consent.
+                   ON CONFLICT (environment, dedup_hash)
+                   DO UPDATE SET
+                     duplicate_submission_count = sales_inquiries.duplicate_submission_count + 1,
+                     last_duplicate_at = now()
+                   RETURNING id, (xmax = 0) AS inserted`,
+                  [
+                    environment,
+                    data.inquiryType,
+                    data.firstName,
+                    data.lastName,
+                    emailNorm,
+                    data.companyName,
+                    isEnterprise || isFounding ? (data.jobTitle || null) : null,
+                    isPartner ? (data.companyWebsite || null) : null,
+                    isEnterprise || isFounding ? data.tenantCountLabel : null,
+                    isPartner ? data.currentClientTenants : null,
+                    isPartner ? (data.anticipatedClientTenants ?? null) : null,
+                    estimatedMonthlyCents,
+                    isEnterprise || isFounding ? (data.annualRevenueRange || null) : null,
+                    data.requirements || "Founding Customer waitlist inquiry",
+                    isFounding ? data.interestedPlanId : null,
+                    isFounding ? data.preferredInterval : null,
+                    isFounding && data.interestedPlanId === "pro" ? data.additionalProTenants : 0,
+                    isFounding ? true : Boolean(data.contactConsent),
+                    effectiveMarketingConsent,
+                    submittedMarketingConsent,
+                    activeSuppression ? activeSuppression.suppressed_at : null,
+                    activeSuppression ? activeSuppression.actor_user_id : null,
+                    activeSuppression ? activeSuppression.actor_name : null,
+                    activeSuppression ? "Suppressed by active environment marketing withdrawal" : null,
+                    PUBLIC_WAITLIST_DISCLOSURE_VERSION,
+                    campaignId,
+                    campaignVersionId,
+                    dedupHash,
+                    ipScopeKey,
+                  ],
+                )
+              : await txClient.query<{ id: number; inserted: boolean }>(
+                  `INSERT INTO sales_inquiries (
+                     environment, inquiry_type, status, first_name, last_name, business_email,
+                     company_name, job_title, company_website, tenant_count_label,
+                     current_client_tenants, anticipated_client_tenants, estimated_monthly_cents,
+                     annual_revenue_range, requirements, interested_plan_id, preferred_interval,
+                     additional_pro_tenants, contact_consent, marketing_consent,
+                     consent_recorded_at, disclosure_version,
+                     campaign_id, campaign_version_id, dedup_hash, source_ip_hash
+                   )
+                   VALUES (
+                     $1, $2, 'new', $3, $4, $5,
+                     $6, $7, $8, $9,
+                     $10, $11, $12,
+                     $13, $14, $15, $16,
+                     $17, $18, $19,
+                     now(), $20,
+                     $21, $22, $23, $24
+                   )
+                   -- Duplicate submissions ONLY increment duplicate counters; they NEVER overwrite
+                   -- original consent evidence, disclosure_version, or silently restore withdrawn marketing_consent.
+                   ON CONFLICT (environment, dedup_hash)
+                   DO UPDATE SET
+                     duplicate_submission_count = sales_inquiries.duplicate_submission_count + 1,
+                     last_duplicate_at = now()
+                   RETURNING id, (xmax = 0) AS inserted`,
+                  [
+                    environment,
+                    data.inquiryType,
+                    data.firstName,
+                    data.lastName,
+                    emailNorm,
+                    data.companyName,
+                    isEnterprise || isFounding ? (data.jobTitle || null) : null,
+                    isPartner ? (data.companyWebsite || null) : null,
+                    isEnterprise || isFounding ? data.tenantCountLabel : null,
+                    isPartner ? data.currentClientTenants : null,
+                    isPartner ? (data.anticipatedClientTenants ?? null) : null,
+                    estimatedMonthlyCents,
+                    isEnterprise || isFounding ? (data.annualRevenueRange || null) : null,
+                    data.requirements || "Founding Customer waitlist inquiry",
+                    isFounding ? data.interestedPlanId : null,
+                    isFounding ? data.preferredInterval : null,
+                    isFounding && data.interestedPlanId === "pro" ? data.additionalProTenants : 0,
+                    isFounding ? true : Boolean(data.contactConsent),
+                    submittedMarketingConsent,
+                    PUBLIC_WAITLIST_DISCLOSURE_VERSION,
+                    campaignId,
+                    campaignVersionId,
+                    dedupHash,
+                    ipScopeKey,
+                  ],
+                );
             return row;
           },
         });
@@ -2678,7 +2805,8 @@ export function registerSalesInquiries(app: Express) {
           privacySchemaReady
             ? pool.query(
                 `SELECT id, inquiry_id, environment, request_type, status, requested_at,
-                        completed_at, actor_user_id, actor_name, reason, created_at, updated_at
+                        completed_at, actor_user_id, actor_name, reason, fulfillment_evidence,
+                        created_at, updated_at
                    FROM prospect_privacy_requests
                   WHERE environment = $1
                   ORDER BY created_at DESC, id DESC
@@ -3093,13 +3221,20 @@ export function registerSalesInquiries(app: Express) {
         q: d.q,
       });
 
-      // Unconditional server-side consent enforcement for Marketing-Safe exports (Phase 6G.11C Section 5 & Phase 6G.12F.5):
-      // ONLY records with explicit affirmative marketing_consent IS TRUE and no recorded marketing withdrawal may be exported.
-      // Conflicting filters (e.g. marketingConsent=false) intersect rather than broaden the set (returning 0 rows).
-      const privacySchemaReady = await hasProspectPrivacySchema();
+      // Unconditional server-side consent & cross-inquiry suppression enforcement for Marketing-Safe exports
+      // (Phase 6G.11C Section 5, Phase 6G.12F.5, Phase 6G.12F.5A):
+      // - Fail closed (503) if the privacy schema is only partially applied so known withdrawals are never silently ignored.
+      // - Enforce BOTH row-level flags AND environment-scoped marketing_consent_suppressions at export time.
+      const privacySchemaState = await getProspectPrivacySchemaState();
+      if (d.exportProfile === "marketing" && privacySchemaState === "partial") {
+        return res.status(503).json({
+          code: "privacy_schema_partial",
+          message: "Marketing-Safe export is blocked because the prospect privacy schema is partially applied. Complete migration 0013 before exporting.",
+        });
+      }
       const effectiveClause =
         d.exportProfile === "marketing"
-          ? privacySchemaReady
+          ? privacySchemaState === "complete"
             ? `${clause} AND marketing_consent IS TRUE AND marketing_consent_withdrawn_at IS NULL`
             : `${clause} AND marketing_consent IS TRUE`
           : clause;
@@ -3114,7 +3249,7 @@ export function registerSalesInquiries(app: Express) {
             }
           : normalizedScope;
 
-      const { rows } = await pool.query(
+      const { rows: rawRows } = await pool.query(
         `SELECT id, environment, inquiry_type, status, qualification_status,
                 first_name, last_name, business_email, company_name, job_title,
                 annual_revenue_range, interested_plan_id, preferred_interval,
@@ -3127,6 +3262,23 @@ export function registerSalesInquiries(app: Express) {
           LIMIT 2000`,
         params,
       );
+
+      let rows = rawRows;
+      if (d.exportProfile === "marketing" && privacySchemaState === "complete" && rawRows.length > 0) {
+        const { rows: supRows } = await pool.query<{ email_hash: string }>(
+          `SELECT email_hash
+             FROM marketing_consent_suppressions
+            WHERE environment = $1
+              AND reconsented_at IS NULL`,
+          [environment],
+        );
+        if (supRows.length > 0) {
+          const suppressedHashes = new Set(supRows.map((s) => s.email_hash));
+          rows = rawRows.filter(
+            (r) => !suppressedHashes.has(marketingSuppressionEmailHash(String(r.business_email ?? ""))),
+          );
+        }
+      }
 
       const csv = buildInquiriesCsv(rows, d.exportProfile);
 
@@ -3194,7 +3346,7 @@ export function registerSalesInquiries(app: Express) {
         try {
           await client.query("BEGIN");
           const { rows: [existing] } = await client.query(
-            `SELECT id, environment, inquiry_type, status, qualification_status,
+            `SELECT id, environment, inquiry_type, status, qualification_status, business_email,
                     contact_consent, marketing_consent, original_marketing_consent,
                     consent_recorded_at, disclosure_version,
                     marketing_consent_withdrawn_at, marketing_consent_withdrawn_by_user_id,
@@ -3210,65 +3362,156 @@ export function registerSalesInquiries(app: Express) {
             return res.status(404).json({ code: "inquiry_not_found", message: "Inquiry not found in this environment." });
           }
 
-          // Idempotent repeat withdrawal: preserve original withdrawal timestamp & actor without duplicate audit entries
-          if (existing.marketing_consent_withdrawn_at && existing.marketing_consent === false) {
-            await client.query("COMMIT");
-            return res.status(200).json({ alreadyWithdrawn: true, inquiry: existing });
-          }
+          const emailNorm = normalizeInquiryEmail(existing.business_email);
+          const emailHash = marketingSuppressionEmailHash(emailNorm);
+
+          // Serialize concurrent public submission and admin marketing withdrawal for this (environment, normalized email)
+          await client.query(
+            `SELECT pg_advisory_xact_lock(hashtext($1))`,
+            [`marketing_suppression:${environment}:${emailHash}`],
+          );
 
           const actorName = req.user?.name ?? req.user?.email ?? "Platform Owner";
-          const { rows: [updated] } = await client.query(
+
+          // Insert or preserve existing environment-scoped suppression record (separate from transactional bounce suppression)
+          const { rows: [insertedSup] } = await client.query<{
+            id: number;
+            suppressed_at: string;
+            actor_user_id: number | null;
+            actor_name: string | null;
+            reason: string;
+          }>(
+            `INSERT INTO marketing_consent_suppressions
+               (environment, email_hash, suppressed_at, actor_user_id, actor_name, reason, source_inquiry_id)
+             VALUES ($1, $2, now(), $3, $4, $5, $6)
+             ON CONFLICT (environment, email_hash) DO NOTHING
+             RETURNING id, suppressed_at, actor_user_id, actor_name, reason`,
+            [environment, emailHash, req.user?.id ?? null, actorName, parsed.data.reason, id],
+          );
+
+          let suppressionRow = insertedSup;
+          let suppressionExisted = false;
+          if (!suppressionRow) {
+            suppressionExisted = true;
+            const { rows: [existingSup] } = await client.query<{
+              id: number;
+              suppressed_at: string;
+              actor_user_id: number | null;
+              actor_name: string | null;
+              reason: string;
+              reconsented_at: string | null;
+            }>(
+              `SELECT id, suppressed_at, actor_user_id, actor_name, reason, reconsented_at
+                 FROM marketing_consent_suppressions
+                WHERE environment = $1 AND email_hash = $2
+                  FOR UPDATE`,
+              [environment, emailHash],
+            );
+            // If previously reconsented via a verified process, re-suppress cleanly
+            if (existingSup.reconsented_at) {
+              const { rows: [resuppressed] } = await client.query(
+                `UPDATE marketing_consent_suppressions
+                    SET suppressed_at = now(),
+                        actor_user_id = $3,
+                        actor_name = $4,
+                        reason = $5,
+                        source_inquiry_id = $6,
+                        reconsented_at = NULL,
+                        updated_at = now()
+                  WHERE environment = $1 AND email_hash = $2
+                  RETURNING id, suppressed_at, actor_user_id, actor_name, reason`,
+                [environment, emailHash, req.user?.id ?? null, actorName, parsed.data.reason, id],
+              );
+              suppressionRow = resuppressed;
+              suppressionExisted = false;
+            } else {
+              suppressionRow = existingSup;
+            }
+          }
+
+          // Suppress ALL matching inquiries (Founding Customer, Enterprise, Consultant Partner, any company name)
+          // sharing the normalized email within the SAME environment, preserving each record's original consent evidence.
+          const { rows: updatedRows } = await client.query(
             `UPDATE sales_inquiries
                 SET original_marketing_consent = COALESCE(original_marketing_consent, marketing_consent),
                     marketing_consent = FALSE,
-                    marketing_consent_withdrawn_at = now(),
-                    marketing_consent_withdrawn_by_user_id = $3,
-                    marketing_consent_withdrawn_by_name = $4,
-                    marketing_consent_withdrawal_reason = $5,
+                    marketing_consent_withdrawn_at = COALESCE(marketing_consent_withdrawn_at, $3),
+                    marketing_consent_withdrawn_by_user_id = COALESCE(marketing_consent_withdrawn_by_user_id, $4),
+                    marketing_consent_withdrawn_by_name = COALESCE(marketing_consent_withdrawn_by_name, $5),
+                    marketing_consent_withdrawal_reason = COALESCE(marketing_consent_withdrawal_reason, $6),
                     updated_at = now()
-              WHERE id = $1 AND environment = $2
-              RETURNING id, environment, inquiry_type, status, qualification_status,
-                        contact_consent, marketing_consent, original_marketing_consent,
-                        consent_recorded_at, disclosure_version,
-                        marketing_consent_withdrawn_at, marketing_consent_withdrawn_by_user_id,
-                        marketing_consent_withdrawn_by_name, marketing_consent_withdrawal_reason,
-                        updated_at`,
-            [id, environment, req.user?.id ?? null, actorName, parsed.data.reason],
-          );
-
-          await client.query(
-            `INSERT INTO sales_inquiry_audit
-               (inquiry_id, environment, actor_user_id, actor_name, previous_status, new_status, note)
-             VALUES ($1, $2, $3, $4, $5, 'marketing_consent_withdrawn', $6)`,
+              WHERE environment = $1
+                AND LOWER(BTRIM(business_email)) = $2
+                AND (marketing_consent IS TRUE OR marketing_consent_withdrawn_at IS NULL)
+              RETURNING id, inquiry_type, marketing_consent`,
             [
-              id,
               environment,
-              req.user?.id ?? null,
-              actorName,
-              existing.marketing_consent ? "marketing_opted_in" : "marketing_not_opted_in",
-              parsed.data.reason,
+              emailNorm,
+              suppressionRow.suppressed_at,
+              suppressionRow.actor_user_id,
+              suppressionRow.actor_name,
+              suppressionRow.reason,
             ],
           );
 
-          // Privacy-minimized permanent platform audit record (zero PII)
-          await client.query(
-            `INSERT INTO platform_audit_logs
-               (actor_user_id, action, workspace_id, target_user_id, reason, details, outcome)
-             VALUES ($1, 'prospect.marketing_consent_withdrawn', NULL, NULL, $2, $3::json, 'success')`,
-            [
-              req.user?.id ?? null,
-              parsed.data.reason,
-              JSON.stringify({
-                inquiryId: id,
-                environment,
-                inquiryType: existing.inquiry_type,
-                previousMarketingConsent: Boolean(existing.marketing_consent),
-              }),
-            ],
+          const { rows: [updatedTarget] } = await client.query(
+            `SELECT id, environment, inquiry_type, status, qualification_status,
+                    contact_consent, marketing_consent, original_marketing_consent,
+                    consent_recorded_at, disclosure_version,
+                    marketing_consent_withdrawn_at, marketing_consent_withdrawn_by_user_id,
+                    marketing_consent_withdrawn_by_name, marketing_consent_withdrawal_reason,
+                    updated_at
+               FROM sales_inquiries
+              WHERE id = $1 AND environment = $2`,
+            [id, environment],
           );
+
+          const alreadyWithdrawn = suppressionExisted && updatedRows.length === 0;
+          if (!alreadyWithdrawn) {
+            for (const affected of updatedRows) {
+              await client.query(
+                `INSERT INTO sales_inquiry_audit
+                   (inquiry_id, environment, actor_user_id, actor_name, previous_status, new_status, note)
+                 VALUES ($1, $2, $3, $4, $5, 'marketing_consent_withdrawn', $6)`,
+                [
+                  affected.id,
+                  environment,
+                  req.user?.id ?? null,
+                  actorName,
+                  affected.id === id
+                    ? (existing.marketing_consent ? "marketing_opted_in" : "marketing_not_opted_in")
+                    : "cross_inquiry_email_suppression",
+                  parsed.data.reason,
+                ],
+              );
+            }
+
+            // Privacy-minimized permanent platform audit record (zero plaintext email/PII)
+            await client.query(
+              `INSERT INTO platform_audit_logs
+                 (actor_user_id, action, workspace_id, target_user_id, reason, details, outcome)
+               VALUES ($1, 'prospect.marketing_consent_withdrawn', NULL, NULL, $2, $3::json, 'success')`,
+              [
+                req.user?.id ?? null,
+                parsed.data.reason,
+                JSON.stringify({
+                  inquiryId: id,
+                  environment,
+                  inquiryType: existing.inquiry_type,
+                  emailHashPrefix: emailHash.slice(0, 12),
+                  suppressedInquiryCount: updatedRows.length,
+                  suppressedInquiryIds: updatedRows.map((r) => r.id),
+                }),
+              ],
+            );
+          }
 
           await client.query("COMMIT");
-          return res.status(200).json({ alreadyWithdrawn: false, inquiry: updated });
+          return res.status(200).json({
+            alreadyWithdrawn,
+            suppressedInquiryCount: updatedRows.length,
+            inquiry: updatedTarget,
+          });
         } catch (txErr) {
           await client.query("ROLLBACK").catch(() => {});
           throw txErr;
@@ -3412,10 +3655,37 @@ export function registerSalesInquiries(app: Express) {
         if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(requestId) || requestId <= 0) {
           return res.status(400).json({ message: "Invalid inquiry or privacy request ID." });
         }
+        const ALLOWED_CORRECTION_FIELDS = [
+          "first_name",
+          "last_name",
+          "business_email",
+          "company_name",
+          "job_title",
+          "company_website",
+          "tenant_count_label",
+          "interested_plan_id",
+          "preferred_interval",
+          "requirements",
+        ] as const;
+        const fulfillmentEvidenceSchema = z
+          .object({
+            verificationMethod: z.enum([
+              "email_reply_verified",
+              "owner_direct_verification",
+              "authenticated_admin_review",
+            ]).optional(),
+            deliveryChannel: z.enum(["verified_email", "secure_export", "direct_owner_response"]).optional(),
+            correctedFields: z.array(z.enum(ALLOWED_CORRECTION_FIELDS)).min(1).max(10).optional(),
+            manualFulfillmentVerified: z.boolean().optional(),
+            manualReferenceId: z.string().trim().regex(/^[A-Za-z0-9._-]{4,80}$/, "Manual reference ID must be 4–80 alphanumeric, dot, dash, or underscore characters.").optional(),
+          })
+          .strict();
         const schema = z
           .object({
             status: z.enum(PRIVACY_REQUEST_STATUSES),
             reason: z.string().trim().min(5, "Provide a privacy-minimized reason (at least 5 characters).").max(500),
+            confirmManualFulfillment: z.boolean().optional(),
+            fulfillmentEvidence: fulfillmentEvidenceSchema.optional(),
           })
           .strict();
         const parsed = schema.safeParse(req.body ?? {});
@@ -3427,15 +3697,122 @@ export function registerSalesInquiries(app: Express) {
         try {
           await client.query("BEGIN");
           const { rows: [existing] } = await client.query(
-            `SELECT id, inquiry_id, environment, request_type, status, requested_at, completed_at
-               FROM prospect_privacy_requests
-              WHERE id = $1 AND inquiry_id = $2 AND environment = $3
-                FOR UPDATE`,
+            `SELECT r.id, r.inquiry_id, r.environment, r.request_type, r.status, r.requested_at, r.completed_at,
+                    i.inquiry_type, i.status AS inquiry_status, i.qualification_status, i.business_email,
+                    i.marketing_consent, i.marketing_consent_withdrawn_at
+               FROM prospect_privacy_requests r
+               JOIN sales_inquiries i ON i.id = r.inquiry_id AND i.environment = r.environment
+              WHERE r.id = $1 AND r.inquiry_id = $2 AND r.environment = $3
+                FOR UPDATE OF r`,
             [requestId, id, environment],
           );
           if (!existing) {
             await client.query("ROLLBACK");
             return res.status(404).json({ code: "privacy_request_not_found", message: "Privacy request not found in this environment." });
+          }
+
+          let verifiedEvidence: Record<string, unknown> | null = null;
+          if (parsed.data.status === "completed") {
+            const ev = parsed.data.fulfillmentEvidence;
+            if (existing.request_type === "marketing_withdrawal") {
+              const emailNorm = normalizeInquiryEmail(existing.business_email);
+              const emailHash = marketingSuppressionEmailHash(emailNorm);
+              const { rows: [sup] } = await client.query<{ id: number; suppressed_at: string }>(
+                `SELECT id, suppressed_at
+                   FROM marketing_consent_suppressions
+                  WHERE environment = $1 AND email_hash = $2 AND reconsented_at IS NULL
+                  LIMIT 1`,
+                [environment, emailHash],
+              );
+              const { rows: [unsuppressed] } = await client.query<{ cnt: number }>(
+                `SELECT COUNT(*)::int AS cnt
+                   FROM sales_inquiries
+                  WHERE environment = $1
+                    AND LOWER(BTRIM(business_email)) = $2
+                    AND (marketing_consent IS TRUE OR marketing_consent_withdrawn_at IS NULL)`,
+                [environment, emailNorm],
+              );
+              if (!sup || Number(unsuppressed?.cnt ?? 0) > 0) {
+                await client.query("ROLLBACK");
+                return res.status(409).json({
+                  code: "fulfillment_precondition_unmet",
+                  message: "Cannot mark marketing withdrawal completed until active cross-inquiry marketing suppression is recorded for this email in this environment.",
+                });
+              }
+              verifiedEvidence = {
+                verifiedType: "marketing_withdrawal",
+                suppressionRecordId: sup.id,
+                suppressedAt: sup.suppressed_at,
+                emailHashPrefix: emailHash.slice(0, 12),
+                verificationMethod: ev?.verificationMethod ?? "authenticated_admin_review",
+              };
+            } else if (existing.request_type === "inquiry_withdrawal") {
+              const isWithdrawn =
+                existing.inquiry_type === "founding_customer"
+                  ? normalizeFoundingStage(existing.qualification_status, existing.inquiry_status) === "withdrawn"
+                  : existing.inquiry_status === "lost";
+              if (!isWithdrawn) {
+                await client.query("ROLLBACK");
+                return res.status(409).json({
+                  code: "fulfillment_precondition_unmet",
+                  message:
+                    existing.inquiry_type === "founding_customer"
+                      ? "Cannot mark inquiry withdrawal completed until the Founding Customer inquiry stage is set to Withdrawn."
+                      : "Cannot mark inquiry withdrawal completed until the inquiry status is set to Lost/Withdrawn.",
+                });
+              }
+              verifiedEvidence = {
+                verifiedType: "inquiry_withdrawal",
+                verifiedInquiryState:
+                  existing.inquiry_type === "founding_customer" ? "withdrawn" : existing.inquiry_status,
+                verificationMethod: ev?.verificationMethod ?? "authenticated_admin_review",
+              };
+            } else if (existing.request_type === "correction") {
+              if (!ev?.correctedFields?.length || !ev?.verificationMethod) {
+                await client.query("ROLLBACK");
+                return res.status(409).json({
+                  code: "fulfillment_evidence_required",
+                  message: "Completing a correction request requires verificationMethod and allowlisted correctedFields (field names only, never raw personal values).",
+                });
+              }
+              verifiedEvidence = {
+                verifiedType: "correction",
+                correctedFields: [...new Set(ev.correctedFields)],
+                verificationMethod: ev.verificationMethod,
+              };
+            } else if (existing.request_type === "access") {
+              if (!ev?.deliveryChannel || !ev?.verificationMethod) {
+                await client.query("ROLLBACK");
+                return res.status(409).json({
+                  code: "fulfillment_evidence_required",
+                  message: "Completing an access request requires verificationMethod and deliveryChannel.",
+                });
+              }
+              verifiedEvidence = {
+                verifiedType: "access",
+                deliveryChannel: ev.deliveryChannel,
+                verificationMethod: ev.verificationMethod,
+              };
+            } else if (existing.request_type === "personal_data_deletion") {
+              if (
+                parsed.data.confirmManualFulfillment !== true ||
+                ev?.manualFulfillmentVerified !== true ||
+                !ev?.manualReferenceId ||
+                !ev?.verificationMethod
+              ) {
+                await client.query("ROLLBACK");
+                return res.status(409).json({
+                  code: "erasure_not_implemented_manual_verification_required",
+                  message: "Automated personal data deletion is not yet implemented. Completing a deletion request requires explicit canonical Platform Owner attestation of an independently verified manual fulfillment (confirmManualFulfillment, manualFulfillmentVerified, manualReferenceId, and verificationMethod).",
+                });
+              }
+              verifiedEvidence = {
+                verifiedType: "personal_data_deletion",
+                manualFulfillmentVerified: true,
+                manualReferenceId: ev.manualReferenceId,
+                verificationMethod: ev.verificationMethod,
+              };
+            }
           }
 
           const actorName = req.user?.name ?? req.user?.email ?? "Platform Owner";
@@ -3446,11 +3823,22 @@ export function registerSalesInquiries(app: Express) {
                     actor_user_id = $5,
                     actor_name = $6,
                     reason = $7,
+                    fulfillment_evidence = CASE WHEN $4 = 'completed' THEN $8::jsonb ELSE NULL END,
                     updated_at = now()
               WHERE id = $1 AND inquiry_id = $2 AND environment = $3
               RETURNING id, inquiry_id, environment, request_type, status, requested_at,
-                        completed_at, actor_user_id, actor_name, reason, created_at, updated_at`,
-            [requestId, id, environment, parsed.data.status, req.user?.id ?? null, actorName, parsed.data.reason],
+                        completed_at, actor_user_id, actor_name, reason, fulfillment_evidence,
+                        created_at, updated_at`,
+            [
+              requestId,
+              id,
+              environment,
+              parsed.data.status,
+              req.user?.id ?? null,
+              actorName,
+              parsed.data.reason,
+              verifiedEvidence ? JSON.stringify(verifiedEvidence) : null,
+            ],
           );
 
           await client.query(
@@ -3481,6 +3869,7 @@ export function registerSalesInquiries(app: Express) {
                 requestType: existing.request_type,
                 previousStatus: existing.status,
                 newStatus: parsed.data.status,
+                fulfillmentEvidence: verifiedEvidence,
               }),
             ],
           );
