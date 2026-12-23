@@ -7,7 +7,6 @@ import { billingAudit } from "./billingState";
 import { getAuth } from "@clerk/express";
 import { platformCsrf, requirePlatformOwner, requireRecentSignIn, requireSuperAdmin } from "./platformSecurity";
 import { scheduleNotification } from "./notificationService";
-import { registerTempIngressDiagnostic } from "./tempIngressDiagnostic";
 
 export const INQUIRY_STATUSES = [
   "new",
@@ -299,6 +298,7 @@ export type InquiryEnvironment = "development" | "production";
 
 export const PUBLIC_WAITLIST_DISCLOSURE_VERSION = "2026-04-prelaunch-v1" as const;
 export const PRODUCTION_WAITLIST_OPEN_PHRASE = "OPEN PRODUCTION PUBLIC WAITLIST" as const;
+export const PRODUCTION_CANONICAL_INQUIRY_HOST = "pricebook-calc.com" as const;
 
 export interface ProductionWaitlistReadiness {
   ready: boolean;
@@ -306,17 +306,40 @@ export interface ProductionWaitlistReadiness {
 }
 
 /**
+ * Validates dedicated production HMAC secret material (at least 256 bits / 32 bytes of entropy).
+ * Rejects missing, malformed, short, or low-entropy placeholder values.
+ */
+export function isValidProductionRateLimitSecret(raw: string | undefined): boolean {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return false;
+  // Reject obvious low-entropy / repeated-character placeholders
+  const uniqueChars = new Set(trimmed).size;
+  if (uniqueChars < 10) return false;
+  // Hex encoding: >= 64 hex chars = 32 bytes (256 bits)
+  if (/^[0-9a-f]+$/i.test(trimmed)) {
+    return trimmed.length >= 64;
+  }
+  // Base64 / base64url encoding: >= 43 chars = >= 32 decoded bytes (256 bits)
+  if (/^[A-Za-z0-9+/_-]+={0,2}$/.test(trimmed)) {
+    const normalized = trimmed.replace(/-/g, "+").replace(/_/g, "/");
+    const byteLen = Buffer.from(normalized, "base64").byteLength;
+    return byteLen >= MIN_PRODUCTION_RATE_LIMIT_SECRET_BYTES;
+  }
+  // General UTF-8 high-entropy secret: >= 32 bytes
+  return Buffer.byteLength(trimmed, "utf8") >= MIN_PRODUCTION_RATE_LIMIT_SECRET_BYTES;
+}
+
+/**
  * Server-authoritative Gate A readiness check for opening the PRODUCTION public waitlist.
- * Fails closed whenever dedicated rate-limit secret, explicit proxy hop configuration,
+ * Fails closed whenever dedicated 256-bit rate-limit secret, explicit proxy hop configuration,
  * or explicit production privacy/notification readiness verification is unresolved.
  */
 export function evaluateProductionWaitlistReadiness(
   env: NodeJS.ProcessEnv = process.env,
 ): ProductionWaitlistReadiness {
   const blockers: string[] = [];
-  const dedicatedSecret = env.PUBLIC_INQUIRY_RATE_LIMIT_SECRET?.trim() ?? "";
-  if (dedicatedSecret.length < MIN_RATE_LIMIT_SECRET_BYTES) {
-    blockers.push("Dedicated PUBLIC_INQUIRY_RATE_LIMIT_SECRET is not configured.");
+  if (!isValidProductionRateLimitSecret(env.PUBLIC_INQUIRY_RATE_LIMIT_SECRET)) {
+    blockers.push("Dedicated PUBLIC_INQUIRY_RATE_LIMIT_SECRET (>= 256 bits of entropy) is not configured.");
   }
   const proxyHopsRaw = env.PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS?.trim() ?? "";
   if (!/^\d+$/.test(proxyHopsRaw) || Number(proxyHopsRaw) < 1 || Number(proxyHopsRaw) > 5) {
@@ -331,10 +354,14 @@ export function evaluateProductionWaitlistReadiness(
 }
 export const PUBLIC_INQUIRY_MAX_BODY_BYTES = 16 * 1024; // 16 KB
 export const DEFAULT_RATE_WINDOW_SECONDS = 15 * 60; // 15 minutes
+export const GLOBAL_HOURLY_WINDOW_SECONDS = 60 * 60; // 60 minutes
 export const DEFAULT_RATE_MAX_PER_IP = 5;
 export const DEFAULT_RATE_MAX_PER_EMAIL = 3;
+export const DEFAULT_GLOBAL_RATE_MAX_15M = 30;
+export const DEFAULT_GLOBAL_RATE_MAX_HOURLY = 90;
 export const DEFAULT_TRUSTED_PROXY_HOPS = 1;
 export const MIN_RATE_LIMIT_SECRET_BYTES = 16;
+export const MIN_PRODUCTION_RATE_LIMIT_SECRET_BYTES = 32; // 256 bits
 
 /**
  * Explicit allowlist of promotional campaign lifecycle states eligible to expose
@@ -666,7 +693,9 @@ let rateLimitOverridesForTests: {
   windowSeconds?: number;
   maxPerIp?: number;
   maxPerEmail?: number;
-  trustedProxyHops?: number;
+  globalMax15m?: number;
+  globalMaxHourly?: number;
+  trustedProxyHops?: number | null;
 } | null = null;
 
 export function setInquiryRateLimitClockForTests(fn: (() => number) | null) {
@@ -678,10 +707,41 @@ export function setInquiryRateLimitConfigForTests(
     windowSeconds?: number;
     maxPerIp?: number;
     maxPerEmail?: number;
-    trustedProxyHops?: number;
+    globalMax15m?: number;
+    globalMaxHourly?: number;
+    trustedProxyHops?: number | null;
   } | null,
 ) {
   rateLimitOverridesForTests = cfg;
+}
+
+let rateLimitEnvForTests: NodeJS.ProcessEnv | null = null;
+export function setRateLimitEnvForTests(env: NodeJS.ProcessEnv | null) {
+  rateLimitEnvForTests = env;
+}
+
+let durableRateBucketOverrideForTests:
+  | ((params: {
+      scopeKey: string;
+      environment: InquiryEnvironment;
+      maxHits: number;
+      windowSeconds: number;
+      nowMs: number;
+    }) => Promise<{ allowed: boolean; retryAfterSeconds: number }>)
+  | null = null;
+
+export function setDurableRateBucketOverrideForTests(
+  fn:
+    | ((params: {
+        scopeKey: string;
+        environment: InquiryEnvironment;
+        maxHits: number;
+        windowSeconds: number;
+        nowMs: number;
+      }) => Promise<{ allowed: boolean; retryAfterSeconds: number }>)
+    | null,
+) {
+  durableRateBucketOverrideForTests = fn;
 }
 
 export async function resetInquiryRateLimitsForTests() {
@@ -708,7 +768,10 @@ function parseBoundedIntConfig(
   return n;
 }
 
-export function getRateLimitConfig(env: NodeJS.ProcessEnv = process.env) {
+export function getRateLimitConfig(
+  env: NodeJS.ProcessEnv = rateLimitEnvForTests ?? process.env,
+  environment: InquiryEnvironment = resolveInquiryEnvironment(),
+) {
   const windowSeconds =
     rateLimitOverridesForTests?.windowSeconds ??
     parseBoundedIntConfig(
@@ -736,20 +799,74 @@ export function getRateLimitConfig(env: NodeJS.ProcessEnv = process.env) {
       1,
       50,
     );
-  const trustedProxyHops =
-    rateLimitOverridesForTests?.trustedProxyHops ??
+  const globalMax15m =
+    rateLimitOverridesForTests?.globalMax15m ??
     parseBoundedIntConfig(
+      "PUBLIC_INQUIRY_GLOBAL_MAX_15M",
+      env.PUBLIC_INQUIRY_GLOBAL_MAX_15M,
+      DEFAULT_GLOBAL_RATE_MAX_15M,
+      1,
+      500,
+    );
+  const globalMaxHourly =
+    rateLimitOverridesForTests?.globalMaxHourly ??
+    parseBoundedIntConfig(
+      "PUBLIC_INQUIRY_GLOBAL_MAX_HOURLY",
+      env.PUBLIC_INQUIRY_GLOBAL_MAX_HOURLY,
+      DEFAULT_GLOBAL_RATE_MAX_HOURLY,
+      1,
+      2000,
+    );
+
+  // In production, NEVER silently fall back to an assumed trusted proxy hop count.
+  // Absent production configuration yields null (explicitly unconfigured).
+  let trustedProxyHops: number | null;
+  if (rateLimitOverridesForTests?.trustedProxyHops !== undefined) {
+    trustedProxyHops = rateLimitOverridesForTests.trustedProxyHops;
+  } else if (environment === "production") {
+    const rawHops = env.PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS;
+    if (rawHops === undefined || rawHops.trim() === "") {
+      trustedProxyHops = null;
+    } else {
+      trustedProxyHops = parseBoundedIntConfig(
+        "PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS",
+        rawHops,
+        DEFAULT_TRUSTED_PROXY_HOPS,
+        0,
+        5,
+      );
+    }
+  } else {
+    trustedProxyHops = parseBoundedIntConfig(
       "PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS",
       env.PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS,
       DEFAULT_TRUSTED_PROXY_HOPS,
       0,
       5,
     );
-  return { windowSeconds, maxPerIp, maxPerEmail, trustedProxyHops };
+  }
+
+  return { windowSeconds, maxPerIp, maxPerEmail, globalMax15m, globalMaxHourly, trustedProxyHops };
 }
 
-export function resolveRateLimitHmacSecret(env: NodeJS.ProcessEnv = process.env): string {
+export function resolveRateLimitHmacSecret(
+  env: NodeJS.ProcessEnv = rateLimitEnvForTests ?? process.env,
+  environment: InquiryEnvironment = resolveInquiryEnvironment(),
+): string {
   const dedicated = env.PUBLIC_INQUIRY_RATE_LIMIT_SECRET;
+
+  // Production: strictly require a dedicated >= 256-bit PUBLIC_INQUIRY_RATE_LIMIT_SECRET.
+  // Eliminate SESSION_SECRET fallback completely in production.
+  if (environment === "production") {
+    if (!isValidProductionRateLimitSecret(dedicated)) {
+      throw new RateLimitConfigError(
+        "Production public inquiry rate limiting requires a dedicated PUBLIC_INQUIRY_RATE_LIMIT_SECRET with at least 256 bits of entropy.",
+      );
+    }
+    return dedicated!.trim();
+  }
+
+  // Development & isolated tests: use dedicated secret if present, else retain SESSION_SECRET fallback
   if (dedicated !== undefined && dedicated.trim() !== "") {
     if (dedicated.trim().length < MIN_RATE_LIMIT_SECRET_BYTES) {
       throw new RateLimitConfigError(
@@ -768,11 +885,12 @@ export function resolveRateLimitHmacSecret(env: NodeJS.ProcessEnv = process.env)
 }
 
 export function privacyHash(
-  scope: "ip" | "target",
+  scope: "ip" | "target" | "global",
   value: string,
-  env: NodeJS.ProcessEnv = process.env,
+  env: NodeJS.ProcessEnv = rateLimitEnvForTests ?? process.env,
+  environment: InquiryEnvironment = resolveInquiryEnvironment(),
 ): string {
-  const key = resolveRateLimitHmacSecret(env);
+  const key = resolveRateLimitHmacSecret(env, environment);
   return createHmac("sha256", key).update(`${scope}:${value}`).digest("hex");
 }
 
@@ -783,13 +901,150 @@ function hashDedup(environment: InquiryEnvironment, inquiryType: string, emailNo
     .digest("hex");
 }
 
+function parseIpv6ToHextets(raw: string): number[] | null {
+  const cleaned = raw.trim().toLowerCase();
+  // Strip optional zone id (e.g. %eth0)
+  const noZone = cleaned.split("%")[0];
+  if (!noZone || isIP(noZone) !== 6) return null;
+
+  // Handle embedded IPv4 tail (e.g. ::ffff:192.0.2.128)
+  const lastColon = noZone.lastIndexOf(":");
+  let working = noZone;
+  if (lastColon !== -1 && noZone.slice(lastColon + 1).includes(".")) {
+    const v4Part = noZone.slice(lastColon + 1);
+    if (isIP(v4Part) !== 4) return null;
+    const octets = v4Part.split(".").map(Number);
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    working = `${noZone.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const sides = working.split("::");
+  if (sides.length > 2) return null;
+  const left = sides[0] ? sides[0].split(":").filter(Boolean) : [];
+  const right = sides.length === 2 && sides[1] ? sides[1].split(":").filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (sides.length === 1 && missing !== 0) return null;
+  if (sides.length === 2 && missing < 1) return null;
+
+  const full = [...left, ...Array(Math.max(0, missing)).fill("0"), ...right];
+  if (full.length !== 8) return null;
+  const nums = full.map((h) => parseInt(h, 16));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 0xffff)) return null;
+  return nums;
+}
+
 function normalizeIpAddress(raw: string): string {
   const trimmed = raw.trim();
-  if (trimmed.startsWith("::ffff:")) {
+  if (!trimmed) return "";
+  if (trimmed.toLowerCase().startsWith("::ffff:")) {
     const v4 = trimmed.slice(7);
-    if (isIP(v4) === 4) return v4;
+    if (isIP(v4) === 4) {
+      return v4.split(".").map((o) => String(Number(o))).join(".");
+    }
+  }
+  const family = isIP(trimmed);
+  if (family === 4) {
+    return trimmed.split(".").map((o) => String(Number(o))).join(".");
+  }
+  if (family === 6) {
+    const hextets = parseIpv6ToHextets(trimmed);
+    if (hextets) {
+      // Unwrap IPv4-mapped IPv6 in hex form (0:0:0:0:0:ffff:xxxx:xxxx)
+      if (
+        hextets[0] === 0 &&
+        hextets[1] === 0 &&
+        hextets[2] === 0 &&
+        hextets[3] === 0 &&
+        hextets[4] === 0 &&
+        hextets[5] === 0xffff
+      ) {
+        return `${hextets[6] >> 8}.${hextets[6] & 0xff}.${hextets[7] >> 8}.${hextets[7] & 0xff}`;
+      }
+      return hextets.map((h) => h.toString(16)).join(":");
+    }
   }
   return trimmed;
+}
+
+/**
+ * Normalizes equivalent IPv4 and IPv6 representations for privacy-preserving rate-limit bucketing.
+ * - IPv4 and IPv4-mapped IPv6 (dotted or hex) normalize to canonical dotted-quad IPv4.
+ * - IPv6 normalizes to canonical /64 prefix (e.g., "2001:db8:0:1::/64") so privacy-extension
+ *   interface-ID rotation within a /64 subnet cannot bypass per-IP rate limiting.
+ * - Returns null for malformed or invalid inputs.
+ */
+export function normalizeClientIpForRateLimit(raw: string | undefined | null): string | null {
+  if (!raw || typeof raw !== "string") return null;
+  const normalized = normalizeIpAddress(raw);
+  const family = isIP(normalized);
+  if (family === 4) return normalized;
+  if (family === 6) {
+    const hextets = parseIpv6ToHextets(normalized);
+    if (!hextets) return null;
+    // Canonical /64 prefix (first 4 hextets, lowercase, no leading zeros)
+    const prefix4 = hextets.slice(0, 4).map((h) => h.toString(16)).join(":");
+    return `${prefix4}::/64`;
+  }
+  return null;
+}
+
+/**
+ * Normalizes a Host header token (strips optional :port, lowercases, rejects comma lists/whitespace).
+ */
+function normalizeHostnameHeader(raw: string | string[] | undefined): string | null {
+  if (raw === undefined) return null;
+  const str = Array.isArray(raw) ? (raw.length === 1 ? raw[0] : "") : raw;
+  const trimmed = str.trim().toLowerCase();
+  if (!trimmed || trimmed.includes(",") || /\s/.test(trimmed) || trimmed.includes("/")) {
+    return null;
+  }
+  // Reject IPv6 bracketed hosts or malformed colons
+  if (trimmed.startsWith("[")) return null;
+  const colonIdx = trimmed.indexOf(":");
+  const hostOnly = colonIdx === -1 ? trimmed : trimmed.slice(0, colonIdx);
+  if (colonIdx !== -1) {
+    const portPart = trimmed.slice(colonIdx + 1);
+    if (!/^\d{1,5}$/.test(portPart)) return null;
+  }
+  if (!/^[a-z0-9.-]+$/.test(hostOnly) || hostOnly.startsWith(".") || hostOnly.endsWith(".")) {
+    return null;
+  }
+  return hostOnly;
+}
+
+/**
+ * Enforces canonical production hostname (pricebook-calc.com) for POST /api/public/inquiries.
+ * - Does NOT blindly trust X-Forwarded-Host to promote a non-canonical Host header.
+ * - Rejects missing, malformed, or non-canonical hosts (www.pricebook-calc.com,
+ *   pricebook-calc.replit.app, notify.pricebook-calc.com, etc.) in production.
+ * - Preserves legitimate development workflows (localhost, 127.0.0.1, *.replit.dev, etc.).
+ */
+export function validateCanonicalInquiryHost(
+  req: Pick<Request, "headers">,
+  environment: InquiryEnvironment = resolveInquiryEnvironment(),
+): { allowed: boolean; reason: string } {
+  if (environment !== "production") {
+    return { allowed: true, reason: "development_environment" };
+  }
+
+  const hostNorm = normalizeHostnameHeader(req.headers.host);
+  if (!hostNorm) {
+    return { allowed: false, reason: "missing_or_invalid_host" };
+  }
+  if (hostNorm !== PRODUCTION_CANONICAL_INQUIRY_HOST) {
+    return { allowed: false, reason: "noncanonical_host" };
+  }
+
+  // Never trust X-Forwarded-Host to allow a request; if present and contradicting Host, reject
+  if (req.headers["x-forwarded-host"] !== undefined) {
+    const xfhNorm = normalizeHostnameHeader(req.headers["x-forwarded-host"]);
+    if (!xfhNorm || xfhNorm !== PRODUCTION_CANONICAL_INQUIRY_HOST) {
+      return { allowed: false, reason: "noncanonical_forwarded_host" };
+    }
+  }
+
+  return { allowed: true, reason: "canonical_host" };
 }
 
 /**
@@ -814,52 +1069,211 @@ export function isTrustedProxyPeerAddress(rawIp: string | undefined): boolean {
     return false;
   }
   if (family === 6) {
-    const lower = ip.toLowerCase();
-    if (lower === "::1") return true;
-    if (lower.startsWith("fe80:")) return true; // link-local
-    if (lower.startsWith("fc") || lower.startsWith("fd")) return true; // ULA fc00::/7
+    const hextets = parseIpv6ToHextets(ip);
+    if (!hextets) return false;
+    // ::1 loopback
+    if (hextets.slice(0, 7).every((h) => h === 0) && hextets[7] === 1) return true;
+    // fe80::/10 link-local
+    if ((hextets[0] & 0xffc0) === 0xfe80) return true;
+    // fc00::/7 ULA
+    if ((hextets[0] & 0xfe00) === 0xfc00) return true;
     return false;
   }
   return false;
 }
 
+export type ClientIpResolutionStatus =
+  | "verified_direct"
+  | "verified_forwarded"
+  | "unconfigured_proxy_hops"
+  | "invalid_proxy_hops"
+  | "malformed_forwarded_header"
+  | "untrusted_or_ambiguous_ip"
+  | "unavailable_socket_ip";
+
+export interface ClientIpResolutionAssessment {
+  resolvedIp: string | null;
+  rateLimitBucketKeyInput: string | null;
+  status: ClientIpResolutionStatus;
+  xffEntryCount: number;
+}
+
+// Bounded, privacy-safe operational diagnostic emitter (never logs raw IPs or XFF contents)
+let lastIpDiagWarnAtMs = 0;
+const IP_DIAG_WARN_MIN_INTERVAL_MS = 60_000;
+function emitBoundedIpResolutionDiagnostic(
+  environment: InquiryEnvironment,
+  assessment: ClientIpResolutionAssessment,
+) {
+  const now = Date.now();
+  if (now - lastIpDiagWarnAtMs < IP_DIAG_WARN_MIN_INTERVAL_MS) return;
+  lastIpDiagWarnAtMs = now;
+  console.warn(
+    `[SalesInquiries] Client IP resolution degraded (env=${environment}, status=${assessment.status}, xffEntries=${assessment.xffEntryCount}); falling back to global and per-email limits.`,
+  );
+}
+
 /**
- * Spoof-resistant client IP resolution:
- * - Only trusts X-Forwarded-For when Express trust proxy is enabled, trustedProxyHops >= 1,
- *   AND the immediate TCP peer (req.socket.remoteAddress) is a trusted internal/loopback proxy.
- * - If a client connects directly from a public IP (bypassing any proxy), X-Forwarded-For is
- *   ignored completely and req.socket.remoteAddress is used.
- * - When behind `hops` trusted proxies, selects the entry `hops` from the right in
- *   X-Forwarded-For, ignoring attacker-prepended leftmost values.
+ * Hardened client IP assessment (secondary control behind durable global & per-email limits):
+ * - In production, NEVER falls back implicitly to an assumed trusted proxy hop count.
+ * - Rejects unresolved, malformed, or internal/proxy-peer addresses as verified client identities.
+ * - Normalizes equivalent IPv4 and IPv6 addresses and buckets IPv6 at /64 prefix granularity.
+ * - Preserves direct public-IP resolution when not behind a local/internal proxy peer.
+ */
+export function assessTrustedClientIp(
+  req: Request,
+  trustedProxyHops?: number | null,
+  environment: InquiryEnvironment = resolveInquiryEnvironment(),
+): ClientIpResolutionAssessment {
+  const socketIp = normalizeIpAddress(req.socket?.remoteAddress || "");
+  const expressTrustProxy = req.app?.get?.("trust proxy");
+  const xffHeader = req.headers["x-forwarded-for"];
+  const xffRaw = Array.isArray(xffHeader) ? xffHeader.join(",") : xffHeader;
+  const rawTokens = typeof xffRaw === "string" && xffRaw.trim().length > 0 ? xffRaw.split(",") : [];
+
+  // Direct public socket peer (not an internal proxy): ignore X-Forwarded-For completely
+  if (socketIp && isIP(socketIp) !== 0 && !isTrustedProxyPeerAddress(socketIp)) {
+    const bucketKey = normalizeClientIpForRateLimit(socketIp);
+    return {
+      resolvedIp: socketIp,
+      rateLimitBucketKeyInput: bucketKey,
+      status: "verified_direct",
+      xffEntryCount: rawTokens.length,
+    };
+  }
+
+  // Behind an internal proxy peer (e.g. 127.0.0.1)
+  const hops =
+    trustedProxyHops !== undefined
+      ? trustedProxyHops
+      : environment === "production"
+        ? null
+        : typeof expressTrustProxy === "number" && Number.isInteger(expressTrustProxy) && expressTrustProxy >= 0
+          ? expressTrustProxy
+          : DEFAULT_TRUSTED_PROXY_HOPS;
+
+  if (hops === null) {
+    return {
+      resolvedIp: null,
+      rateLimitBucketKeyInput: null,
+      status: "unconfigured_proxy_hops",
+      xffEntryCount: rawTokens.length,
+    };
+  }
+
+  if (!Number.isInteger(hops) || hops < 0 || hops > 5) {
+    return {
+      resolvedIp: null,
+      rateLimitBucketKeyInput: null,
+      status: "invalid_proxy_hops",
+      xffEntryCount: rawTokens.length,
+    };
+  }
+
+  if (hops === 0 || !expressTrustProxy) {
+    if (!socketIp || isIP(socketIp) === 0) {
+      return {
+        resolvedIp: null,
+        rateLimitBucketKeyInput: null,
+        status: "unavailable_socket_ip",
+        xffEntryCount: rawTokens.length,
+      };
+    }
+    if (environment === "production" && isTrustedProxyPeerAddress(socketIp)) {
+      return {
+        resolvedIp: null,
+        rateLimitBucketKeyInput: null,
+        status: "untrusted_or_ambiguous_ip",
+        xffEntryCount: rawTokens.length,
+      };
+    }
+    return {
+      resolvedIp: socketIp,
+      rateLimitBucketKeyInput: normalizeClientIpForRateLimit(socketIp),
+      status: "verified_direct",
+      xffEntryCount: rawTokens.length,
+    };
+  }
+
+  // Behind trusted proxy peer with explicit hops >= 1
+  if (rawTokens.length === 0) {
+    if (environment === "production") {
+      return {
+        resolvedIp: null,
+        rateLimitBucketKeyInput: null,
+        status: "malformed_forwarded_header",
+        xffEntryCount: 0,
+      };
+    }
+    // Development fallback when local request has no X-Forwarded-For
+    const bucketKey = normalizeClientIpForRateLimit(socketIp);
+    return {
+      resolvedIp: socketIp || null,
+      rateLimitBucketKeyInput: bucketKey,
+      status: socketIp ? "verified_direct" : "unavailable_socket_ip",
+      xffEntryCount: 0,
+    };
+  }
+
+  // Inspect rightmost `hops` entries strictly without silently shifting past malformed entries
+  if (rawTokens.length < hops) {
+    return {
+      resolvedIp: null,
+      rateLimitBucketKeyInput: null,
+      status: "malformed_forwarded_header",
+      xffEntryCount: rawTokens.length,
+    };
+  }
+
+  const candidateRaw = rawTokens[rawTokens.length - hops]?.trim() ?? "";
+  const candidateNorm = normalizeIpAddress(candidateRaw);
+  if (!candidateNorm || isIP(candidateNorm) === 0) {
+    return {
+      resolvedIp: null,
+      rateLimitBucketKeyInput: null,
+      status: "malformed_forwarded_header",
+      xffEntryCount: rawTokens.length,
+    };
+  }
+
+  // Never accept an internal/private/loopback/CGNAT peer address as a verified public client IP
+  if (environment === "production" && isTrustedProxyPeerAddress(candidateNorm)) {
+    return {
+      resolvedIp: null,
+      rateLimitBucketKeyInput: null,
+      status: "untrusted_or_ambiguous_ip",
+      xffEntryCount: rawTokens.length,
+    };
+  }
+
+  const bucketKey = normalizeClientIpForRateLimit(candidateNorm);
+  if (!bucketKey) {
+    return {
+      resolvedIp: null,
+      rateLimitBucketKeyInput: null,
+      status: "malformed_forwarded_header",
+      xffEntryCount: rawTokens.length,
+    };
+  }
+
+  return {
+    resolvedIp: candidateNorm,
+    rateLimitBucketKeyInput: bucketKey,
+    status: "verified_forwarded",
+    xffEntryCount: rawTokens.length,
+  };
+}
+
+/**
+ * Spoof-resistant client IP resolution (preserves compatibility for unit tests;
+ * delegates to hardened assessTrustedClientIp).
  */
 export function resolveTrustedClientIp(
   req: Request,
   trustedProxyHops?: number,
 ): string {
-  const socketIp = normalizeIpAddress(req.socket?.remoteAddress || "");
-  const expressTrustProxy = req.app?.get?.("trust proxy");
-  const hops =
-    trustedProxyHops ??
-    (typeof expressTrustProxy === "number" && Number.isInteger(expressTrustProxy) && expressTrustProxy >= 0
-      ? expressTrustProxy
-      : DEFAULT_TRUSTED_PROXY_HOPS);
-
-  if (expressTrustProxy && hops >= 1 && isTrustedProxyPeerAddress(socketIp)) {
-    const xffHeader = req.headers["x-forwarded-for"];
-    const xffRaw = Array.isArray(xffHeader) ? xffHeader.join(",") : xffHeader;
-    if (typeof xffRaw === "string" && xffRaw.trim().length > 0) {
-      const parts = xffRaw
-        .split(",")
-        .map((p) => normalizeIpAddress(p))
-        .filter((p) => p.length > 0 && isIP(p) !== 0);
-      if (parts.length > 0) {
-        const idx = Math.max(0, parts.length - hops);
-        return parts[idx];
-      }
-    }
-  }
-
-  return socketIp || "unknown";
+  const assessment = assessTrustedClientIp(req, trustedProxyHops, resolveInquiryEnvironment());
+  return assessment.resolvedIp ?? "unknown";
 }
 
 /**
@@ -936,6 +1350,9 @@ async function consumeDurableRateBucket(params: {
   windowSeconds: number;
   nowMs: number;
 }): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+  if (durableRateBucketOverrideForTests) {
+    return durableRateBucketOverrideForTests(params);
+  }
   const windowMs = params.windowSeconds * 1000;
   const bucketStartMs = Math.floor(params.nowMs / windowMs) * windowMs;
   const windowStart = new Date(bucketStartMs);
@@ -994,9 +1411,6 @@ function acknowledgmentForType(inquiryType: "founding_customer" | "enterprise" |
 }
 
 export function registerSalesInquiries(app: Express) {
-  // Temporary Phase 6G.12B read-only canonical-owner production ingress diagnostic (fail-closed 404 by default)
-  registerTempIngressDiagnostic(app);
-
   // Public signed-out inquiry capture (Founding Customer Waitlist, Enterprise & Consultant Partner)
   // NEVER creates accounts, workspaces, tenants, allocations, subscriptions, Stripe objects, or real emails.
   app.post("/api/public/inquiries", async (req, res) => {
@@ -1052,7 +1466,17 @@ export function registerSalesInquiries(app: Express) {
         }
       }
 
-      // 3. Validate inquiry type and fields strictly server-side
+      // 3. Canonical host enforcement in production (rejects non-canonical origins without redirect or DB side effects)
+      const environment = resolveInquiryEnvironment();
+      const hostCheck = validateCanonicalInquiryHost(req, environment);
+      if (!hostCheck.allowed) {
+        return res.status(403).json({
+          code: "canonical_host_required",
+          message: `Public inquiries must be submitted via https://${PRODUCTION_CANONICAL_INQUIRY_HOST}.`,
+        });
+      }
+
+      // 4. Validate inquiry type and fields strictly server-side
       const rawType = (req.body as Record<string, unknown>).inquiryType;
       if (rawType !== "founding_customer" && rawType !== "enterprise" && rawType !== "consultant_partner") {
         return res.status(400).json({
@@ -1061,8 +1485,7 @@ export function registerSalesInquiries(app: Express) {
         });
       }
 
-      // 4. Enforce independent public waitlist & campaign precedence server-side for Founding Customer requests
-      const environment = resolveInquiryEnvironment();
+      // 5. Enforce independent public waitlist & campaign precedence server-side for Founding Customer requests
       if (rawType === "founding_customer") {
         const availability = await evaluateFoundingWaitlistAvailability();
         if (!availability.foundingWaitlistOpen) {
@@ -1083,27 +1506,88 @@ export function registerSalesInquiries(app: Express) {
       const data = parsed.data;
       const publicAck = acknowledgmentForType(data.inquiryType);
 
-      // 5. Durable multi-instance rate limiting (IP hash + target email hash, spoof-resistant)
+      // 6. Validate rate-limit configuration & dedicated secret (production fails closed with 503 if unconfigured)
       const nowMs = rateLimitNowFn();
-      const rateCfg = getRateLimitConfig();
-      const trustedIp = resolveTrustedClientIp(req, rateCfg.trustedProxyHops);
-      const ipScopeKey = privacyHash("ip", trustedIp);
-      const ipRate = await consumeDurableRateBucket({
-        scopeKey: ipScopeKey,
-        environment,
-        maxHits: rateCfg.maxPerIp,
-        windowSeconds: rateCfg.windowSeconds,
-        nowMs,
-      });
-      if (!ipRate.allowed) {
-        res.setHeader("Retry-After", String(ipRate.retryAfterSeconds));
-        return res.status(429).json({
-          code: "rate_limited",
-          message: "Too many requests right now. Please wait a few minutes and try again.",
+      const rateCfg = getRateLimitConfig(rateLimitEnvForTests ?? process.env, environment);
+      // Pre-validate HMAC secret before consuming buckets so missing production secret fails closed cleanly
+      resolveRateLimitHmacSecret(rateLimitEnvForTests ?? process.env, environment);
+
+      // 7. Primary durable global inquiry rate limits (15-minute & hourly, independent of IP/email/browser)
+      const activeEnv = rateLimitEnvForTests ?? process.env;
+      const global15mScopeKey = privacyHash("global", "15m", activeEnv, environment);
+      const globalHourlyScopeKey = privacyHash("global", "60m", activeEnv, environment);
+      let global15mRate: { allowed: boolean; retryAfterSeconds: number };
+      let globalHourlyRate: { allowed: boolean; retryAfterSeconds: number };
+      try {
+        global15mRate = await consumeDurableRateBucket({
+          scopeKey: global15mScopeKey,
+          environment,
+          maxHits: rateCfg.globalMax15m,
+          windowSeconds: DEFAULT_RATE_WINDOW_SECONDS,
+          nowMs,
+        });
+        if (!global15mRate.allowed) {
+          res.setHeader("Retry-After", String(global15mRate.retryAfterSeconds));
+          return res.status(429).json({
+            code: "rate_limited",
+            message: "Too many requests right now. Please wait a few minutes and try again.",
+          });
+        }
+
+        globalHourlyRate = await consumeDurableRateBucket({
+          scopeKey: globalHourlyScopeKey,
+          environment,
+          maxHits: rateCfg.globalMaxHourly,
+          windowSeconds: GLOBAL_HOURLY_WINDOW_SECONDS,
+          nowMs,
+        });
+        if (!globalHourlyRate.allowed) {
+          res.setHeader("Retry-After", String(globalHourlyRate.retryAfterSeconds));
+          return res.status(429).json({
+            code: "rate_limited",
+            message: "Too many requests right now. Please wait a few minutes and try again.",
+          });
+        }
+      } catch {
+        res.setHeader("Retry-After", "60");
+        return res.status(503).json({
+          code: "rate_limit_unavailable",
+          message: "Public inquiries are temporarily unavailable. Please try again shortly.",
         });
       }
 
-      // 6. Accessibility-safe honeypot check: return identical neutral acknowledgment without creating records
+      // 8. Secondary per-IP rate limiting (hardened IPv4/IPv6 /64 normalization; never disables global or per-email limits)
+      const ipAssessment = assessTrustedClientIp(req, rateCfg.trustedProxyHops, environment);
+      let ipScopeKey: string | null = null;
+      if (ipAssessment.rateLimitBucketKeyInput) {
+        ipScopeKey = privacyHash("ip", ipAssessment.rateLimitBucketKeyInput, rateLimitEnvForTests ?? process.env, environment);
+        try {
+          const ipRate = await consumeDurableRateBucket({
+            scopeKey: ipScopeKey,
+            environment,
+            maxHits: rateCfg.maxPerIp,
+            windowSeconds: rateCfg.windowSeconds,
+            nowMs,
+          });
+          if (!ipRate.allowed) {
+            res.setHeader("Retry-After", String(ipRate.retryAfterSeconds));
+            return res.status(429).json({
+              code: "rate_limited",
+              message: "Too many requests right now. Please wait a few minutes and try again.",
+            });
+          }
+        } catch {
+          res.setHeader("Retry-After", "60");
+          return res.status(503).json({
+            code: "rate_limit_unavailable",
+            message: "Public inquiries are temporarily unavailable. Please try again shortly.",
+          });
+        }
+      } else {
+        emitBoundedIpResolutionDiagnostic(environment, ipAssessment);
+      }
+
+      // 9. Accessibility-safe honeypot check: return identical neutral acknowledgment without creating records
       if (data.websiteTrap && data.websiteTrap.trim().length > 0) {
         return res.status(202).json({
           accepted: true,
@@ -1111,20 +1595,34 @@ export function registerSalesInquiries(app: Express) {
         });
       }
 
+      // 10. Durable per-target-email rate limit (3 per 15 minutes)
       const emailNorm = data.businessEmail; // already trimmed + lowercased by schema transform
-      const targetScopeKey = privacyHash("target", `${data.inquiryType}:${emailNorm}`);
-      const targetRate = await consumeDurableRateBucket({
-        scopeKey: targetScopeKey,
+      const targetScopeKey = privacyHash(
+        "target",
+        `${data.inquiryType}:${emailNorm}`,
+        rateLimitEnvForTests ?? process.env,
         environment,
-        maxHits: rateCfg.maxPerEmail,
-        windowSeconds: rateCfg.windowSeconds,
-        nowMs,
-      });
-      if (!targetRate.allowed) {
-        res.setHeader("Retry-After", String(targetRate.retryAfterSeconds));
-        return res.status(429).json({
-          code: "rate_limited",
-          message: "Too many requests right now. Please wait a few minutes and try again.",
+      );
+      try {
+        const targetRate = await consumeDurableRateBucket({
+          scopeKey: targetScopeKey,
+          environment,
+          maxHits: rateCfg.maxPerEmail,
+          windowSeconds: rateCfg.windowSeconds,
+          nowMs,
+        });
+        if (!targetRate.allowed) {
+          res.setHeader("Retry-After", String(targetRate.retryAfterSeconds));
+          return res.status(429).json({
+            code: "rate_limited",
+            message: "Too many requests right now. Please wait a few minutes and try again.",
+          });
+        }
+      } catch {
+        res.setHeader("Retry-After", "60");
+        return res.status(503).json({
+          code: "rate_limit_unavailable",
+          message: "Public inquiries are temporarily unavailable. Please try again shortly.",
         });
       }
 

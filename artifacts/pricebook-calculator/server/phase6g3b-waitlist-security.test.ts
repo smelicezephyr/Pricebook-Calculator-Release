@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import http from "node:http";
 import { readFileSync } from "node:fs";
 import express from "express";
 import { pool } from "./db";
@@ -11,11 +12,18 @@ import {
   PUBLIC_INQUIRY_MAX_BODY_BYTES,
   PUBLIC_WAITLIST_DISCLOSURE_VERSION,
   RateLimitConfigError,
+  assessTrustedClientIp,
   csvSafeCell,
   evaluateFoundingWaitlistAvailability,
   evaluateProductionWaitlistReadiness,
   getRateLimitConfig,
+  isValidProductionRateLimitSecret,
+  normalizeClientIpForRateLimit,
   normalizeFoundingStage,
+  resolveRateLimitHmacSecret,
+  setDurableRateBucketOverrideForTests,
+  setRateLimitEnvForTests,
+  validateCanonicalInquiryHost,
   privacyHash,
   publicInquiryBodyMiddleware,
   registerSalesInquiries,
@@ -601,6 +609,47 @@ test("6G3B-16..18. Durable multi-instance rate limiting, window expiration, and 
   }
 });
 
+function postWithExactHost(
+  baseUrl: string,
+  path: string,
+  hostHeader: string,
+  bodyObj: Record<string, unknown>,
+  extraHeaders: Record<string, string> = {},
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; json: any }> {
+  const u = new URL(baseUrl);
+  const payload = JSON.stringify(bodyObj);
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: u.hostname,
+        port: Number(u.port),
+        path,
+        method: "POST",
+        headers: {
+          Host: hostHeader,
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(payload),
+          ...extraHeaders,
+        },
+      },
+      (res) => {
+        let chunks = "";
+        res.on("data", (d) => (chunks += d));
+        res.on("end", () => {
+          let parsed: any = null;
+          try {
+            parsed = JSON.parse(chunks);
+          } catch {}
+          resolve({ status: res.statusCode ?? 0, headers: res.headers, json: parsed });
+        });
+      },
+    );
+    req.on("error", reject);
+    req.write(payload);
+    req.end();
+  });
+}
+
 test("6G3B-20..21. Development and production environment isolation & environment-scoped admin queries", async () => {
   await resetWaitlistFixtures();
   await pool.query("UPDATE billing_launch_state SET public_waitlist_open = true WHERE id = 1");
@@ -619,14 +668,19 @@ test("6G3B-20..21. Development and production environment isolation & environmen
     });
     assert.equal(devRes.status, 202);
 
-    // Submit same contact in production -> must NOT collide with development row
+    // Submit same contact in production (canonical host + dedicated 256-bit secret) -> must NOT collide with development row
     setInquiryEnvironmentForTests("production");
-    const prodRes = await fetch(`${base}/api/public/inquiries`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(validFoundingPayload({ businessEmail: "shared@iso-hvac.example.invalid", companyName: "Iso HVAC" })),
+    setRateLimitEnvForTests({
+      PUBLIC_INQUIRY_RATE_LIMIT_SECRET: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
     });
+    const prodRes = await postWithExactHost(
+      base,
+      "/api/public/inquiries",
+      "pricebook-calc.com",
+      validFoundingPayload({ businessEmail: "shared@iso-hvac.example.invalid", companyName: "Iso HVAC" }),
+    );
     assert.equal(prodRes.status, 202);
+    setRateLimitEnvForTests(null);
 
     // Admin query in production sees ONLY production row
     const prodAdminRes = await fetch(`${base}/api/platform-admin/inquiries`, {
@@ -1748,6 +1802,312 @@ test("Phase 6G.11C: Unconditional Marketing-Safe CSV consent enforcement, ISO 86
     );
     assert.deepEqual(tieTimeline.map((e) => e.key), ["audit:102", "audit:101", "initial:99"]);
   } finally {
+    setInquiryEnvironmentForTests(null);
+    await srv.close();
+  }
+});
+
+test("Phase 6G.12D: Permanent diagnostic retirement, durable global 15m/hourly limits, concurrent enforcement, canonical host enforcement, IPv4/IPv6 /64 hardening, dedicated 256-bit prod secret, and fail-safe DB outage handling", async () => {
+  await resetWaitlistFixtures();
+  const srv = createTestServer({ trustProxy: true });
+  const base = await srv.listen();
+
+  const STRONG_PROD_SECRET = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"; // 64 hex chars = 256 bits
+  const adminHeaders = () => ({
+    "content-type": "application/json",
+    origin: base,
+    "x-test-role": "owner",
+    "x-platform-csrf": "test-csrf-token",
+  });
+
+  try {
+    // 1. Permanent diagnostic retirement: returns 404 even when obsolete env vars are present
+    const prevEnable = process.env.ENABLE_TEMP_INGRESS_DIAGNOSTIC;
+    const prevAct = process.env.TEMP_INGRESS_DIAGNOSTIC_ACTIVATED_AT;
+    const prevExp = process.env.TEMP_INGRESS_DIAGNOSTIC_EXPIRES_AT;
+    try {
+      process.env.ENABLE_TEMP_INGRESS_DIAGNOSTIC = "true";
+      process.env.TEMP_INGRESS_DIAGNOSTIC_ACTIVATED_AT = new Date(Date.now() - 60_000).toISOString();
+      process.env.TEMP_INGRESS_DIAGNOSTIC_EXPIRES_AT = new Date(Date.now() + 600_000).toISOString();
+      const diagRes = await fetch(`${base}/api/platform-admin/diagnostics/ingress-topology`, {
+        headers: { "x-test-role": "owner" },
+      });
+      assert.equal(diagRes.status, 404, "Retired temporary diagnostic route must permanently return 404");
+    } finally {
+      if (prevEnable === undefined) delete process.env.ENABLE_TEMP_INGRESS_DIAGNOSTIC; else process.env.ENABLE_TEMP_INGRESS_DIAGNOSTIC = prevEnable;
+      if (prevAct === undefined) delete process.env.TEMP_INGRESS_DIAGNOSTIC_ACTIVATED_AT; else process.env.TEMP_INGRESS_DIAGNOSTIC_ACTIVATED_AT = prevAct;
+      if (prevExp === undefined) delete process.env.TEMP_INGRESS_DIAGNOSTIC_EXPIRES_AT; else process.env.TEMP_INGRESS_DIAGNOSTIC_EXPIRES_AT = prevExp;
+    }
+
+    // 2. IPv4 & IPv6 /64 canonicalization and invalid/ambiguous client IP handling
+    assert.equal(normalizeClientIpForRateLimit("203.0.113.42"), "203.0.113.42");
+    assert.equal(normalizeClientIpForRateLimit("::ffff:203.0.113.42"), "203.0.113.42");
+    assert.equal(normalizeClientIpForRateLimit("::ffff:cb00:712a"), "203.0.113.42");
+    assert.equal(
+      normalizeClientIpForRateLimit("2001:0db8:0000:0001:abcd:1234:5678:9abc"),
+      "2001:db8:0:1::/64",
+    );
+    assert.equal(
+      normalizeClientIpForRateLimit("2001:DB8:0:1::beef"),
+      "2001:db8:0:1::/64",
+      "Different IPv6 interface IDs in the same /64 must normalize identically",
+    );
+    assert.equal(normalizeClientIpForRateLimit("not-an-ip"), null);
+
+    // Production with unconfigured proxy hops MUST NOT implicitly fall back to 1
+    setInquiryEnvironmentForTests("production");
+    assert.equal(getRateLimitConfig({}, "production").trustedProxyHops, null);
+    const unconfAssessment = assessTrustedClientIp(
+      {
+        socket: { remoteAddress: "127.0.0.1" },
+        headers: { "x-forwarded-for": "203.0.113.42" },
+        app: { get: () => 1 },
+      } as any,
+      null,
+      "production",
+    );
+    assert.equal(unconfAssessment.resolvedIp, null);
+    assert.equal(unconfAssessment.status, "unconfigured_proxy_hops");
+
+    // Production rejects internal/private peer IP as verified client identity
+    const internalCandidate = assessTrustedClientIp(
+      {
+        socket: { remoteAddress: "127.0.0.1" },
+        headers: { "x-forwarded-for": "203.0.113.42, 10.0.0.5" },
+        app: { get: () => 1 },
+      } as any,
+      1,
+      "production",
+    );
+    assert.equal(internalCandidate.resolvedIp, null);
+    assert.equal(internalCandidate.status, "untrusted_or_ambiguous_ip");
+
+    // 3. Dedicated >= 256-bit production secret enforcement (NO SESSION_SECRET fallback in prod)
+    assert.equal(isValidProductionRateLimitSecret(undefined), false);
+    assert.equal(isValidProductionRateLimitSecret("short-16-char-sec"), false);
+    assert.equal(isValidProductionRateLimitSecret("a".repeat(64)), false, "Low-entropy placeholder must be rejected");
+    assert.equal(isValidProductionRateLimitSecret(STRONG_PROD_SECRET), true);
+    assert.throws(
+      () => resolveRateLimitHmacSecret({ SESSION_SECRET: STRONG_PROD_SECRET }, "production"),
+      RateLimitConfigError,
+      "Production must NEVER fall back to SESSION_SECRET",
+    );
+    assert.equal(
+      resolveRateLimitHmacSecret({ PUBLIC_INQUIRY_RATE_LIMIT_SECRET: STRONG_PROD_SECRET }, "production"),
+      STRONG_PROD_SECRET,
+    );
+    // Development preserves SESSION_SECRET fallback
+    assert.equal(
+      resolveRateLimitHmacSecret({ SESSION_SECRET: "dev-session-secret-123456" }, "development"),
+      "dev-session-secret-123456",
+    );
+    assert.equal(
+      evaluateProductionWaitlistReadiness({
+        PUBLIC_INQUIRY_RATE_LIMIT_SECRET: "too-short-16chars",
+        PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS: "4",
+        PRODUCTION_WAITLIST_READINESS_VERIFIED: "true",
+      }).ready,
+      false,
+    );
+
+    // 4. Canonical host validation (production accepts ONLY pricebook-calc.com; dev allows local hosts)
+    assert.equal(validateCanonicalInquiryHost({ headers: { host: "pricebook-calc.com" } }, "production").allowed, true);
+    assert.equal(validateCanonicalInquiryHost({ headers: { host: "pricebook-calc.com:443" } }, "production").allowed, true);
+    for (const badHost of [
+      "www.pricebook-calc.com",
+      "pricebook-calc.replit.app",
+      "notify.pricebook-calc.com",
+      "",
+      "evil.example.com",
+      "pricebook-calc.com, evil.example.com",
+    ]) {
+      assert.equal(
+        validateCanonicalInquiryHost({ headers: { host: badHost } }, "production").allowed,
+        false,
+        `Non-canonical host '${badHost}' must be rejected in production`,
+      );
+    }
+    // X-Forwarded-Host cannot promote a non-canonical Host header
+    assert.equal(
+      validateCanonicalInquiryHost(
+        { headers: { host: "pricebook-calc.replit.app", "x-forwarded-host": "pricebook-calc.com" } },
+        "production",
+      ).allowed,
+      false,
+    );
+    // Contradictory X-Forwarded-Host rejected
+    assert.equal(
+      validateCanonicalInquiryHost(
+        { headers: { host: "pricebook-calc.com", "x-forwarded-host": "www.pricebook-calc.com" } },
+        "production",
+      ).allowed,
+      false,
+    );
+    // HTTP test: non-canonical production host returns 403 canonical_host_required with ZERO DB side effects
+    const nonCanonRes = await postWithExactHost(
+      base,
+      "/api/public/inquiries",
+      "www.pricebook-calc.com",
+      validFoundingPayload({ inquiryType: "enterprise", businessEmail: "noncanon@example.invalid" }),
+    );
+    assert.equal(nonCanonRes.status, 403);
+    assert.equal(nonCanonRes.json.code, "canonical_host_required");
+
+    // HTTP test: missing dedicated production secret fails closed with 503 inquiry_rate_limit_misconfigured
+    setRateLimitEnvForTests({ SESSION_SECRET: STRONG_PROD_SECRET }); // missing PUBLIC_INQUIRY_RATE_LIMIT_SECRET
+    const missingSecRes = await postWithExactHost(
+      base,
+      "/api/public/inquiries",
+      "pricebook-calc.com",
+      {
+        inquiryType: "enterprise",
+        firstName: "Jane",
+        lastName: "Ops",
+        businessEmail: "secfail@example.invalid",
+        companyName: "Sec Fail HVAC",
+        tenantCountLabel: "5–10 locations",
+        requirements: "Testing missing prod secret fail-closed",
+        contactConsent: true,
+        marketingConsent: false,
+      },
+    );
+    assert.equal(missingSecRes.status, 503);
+    assert.equal(missingSecRes.json.code, "inquiry_rate_limit_misconfigured");
+
+    // Confirm zero inquiries/outbox rows created from rejected production requests
+    const { rows: [prodCount] } = await pool.query(
+      `SELECT count(*)::int AS cnt FROM sales_inquiries WHERE environment = 'production'`,
+    );
+    assert.equal(prodCount.cnt, 0);
+
+    // 5. Durable global 15-minute & hourly limits across independent IPs & emails + concurrent enforcement
+    setRateLimitEnvForTests(null);
+    setInquiryEnvironmentForTests("development");
+    assert.equal(
+      (await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+        method: "PATCH",
+        headers: adminHeaders(),
+        body: JSON.stringify({
+          publicWaitlistOpen: true,
+          expectedEnvironment: "development",
+          reason: "Phase 6G.12D global rate-limit regression test",
+          confirmChange: true,
+        }),
+      })).status,
+      200,
+    );
+
+    const t0 = Date.parse("2026-12-23T18:00:00.000Z");
+    setInquiryRateLimitClockForTests(() => t0);
+    setInquiryRateLimitConfigForTests({ globalMax15m: 3, globalMaxHourly: 5, maxPerIp: 5, maxPerEmail: 3 });
+
+    // Send 5 concurrent requests from 5 DISTINCT IPs and 5 DISTINCT emails -> exactly 3 accepted, 2 rejected (429 + Retry-After)
+    const concurrentResults = await Promise.all(
+      [1, 2, 3, 4, 5].map((n) =>
+        fetch(`${base}/api/public/inquiries`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-forwarded-for": `198.51.100.${100 + n}` },
+          body: JSON.stringify(
+            validFoundingPayload({
+              businessEmail: `global15m-${n}@example.invalid`,
+              companyName: `Global 15m Co ${n}`,
+            }),
+          ),
+        }),
+      ),
+    );
+    const accepted15m = concurrentResults.filter((r) => r.status === 202);
+    const limited15m = concurrentResults.filter((r) => r.status === 429);
+    assert.equal(accepted15m.length, 3, "Atomic concurrent enforcement must allow exactly globalMax15m=3");
+    assert.equal(limited15m.length, 2, "Remaining concurrent requests must receive HTTP 429");
+    assert.ok(Number(limited15m[0].headers.get("retry-after")) >= 1);
+
+    // Advance 16 minutes (new 15m bucket, SAME hourly bucket!) -> 2 more allowed (total 5/hr), 3rd blocked by hourly ceiling!
+    setInquiryRateLimitClockForTests(() => t0 + 16 * 60 * 1000);
+    for (const n of [6, 7]) {
+      const r = await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": `198.51.100.${100 + n}` },
+        body: JSON.stringify(
+          validFoundingPayload({
+            businessEmail: `globalhr-${n}@example.invalid`,
+            companyName: `Global Hourly Co ${n}`,
+          }),
+        ),
+      });
+      assert.equal(r.status, 202);
+    }
+    const hourlyBlocked = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.199" },
+      body: JSON.stringify(
+        validFoundingPayload({
+          businessEmail: "globalhr-8@example.invalid",
+          companyName: "Global Hourly Blocked Co",
+        }),
+      ),
+    });
+    assert.equal(hourlyBlocked.status, 429, "Hourly global ceiling must reject 6th inquiry within the same hour");
+    assert.ok(Number(hourlyBlocked.headers.get("retry-after")) >= 1);
+
+    // 6. Environment isolation: production global buckets are isolated from exhausted development global buckets
+    setInquiryEnvironmentForTests("production");
+    setRateLimitEnvForTests({ PUBLIC_INQUIRY_RATE_LIMIT_SECRET: STRONG_PROD_SECRET });
+    const prodIsolated = await postWithExactHost(
+      base,
+      "/api/public/inquiries",
+      "pricebook-calc.com",
+      {
+        inquiryType: "enterprise",
+        firstName: "Iso",
+        lastName: "Prod",
+        businessEmail: "iso-prod@example.invalid",
+        companyName: "Prod Isolation HVAC",
+        tenantCountLabel: "5–10 locations",
+        requirements: "Verifying env-isolated global bucket",
+        contactConsent: true,
+        marketingConsent: false,
+      },
+    );
+    assert.equal(prodIsolated.status, 202, "Exhausted dev global bucket must not block isolated production bucket");
+    // Unconfigured proxy hops in production stored NULL source_ip_hash rather than fabricating a fake client IP
+    const { rows: [prodRow] } = await pool.query(
+      `SELECT source_ip_hash FROM sales_inquiries WHERE environment = 'production' AND business_email = 'iso-prod@example.invalid'`,
+    );
+    assert.equal(prodRow.source_ip_hash, null);
+
+    // 7. Durable rate-limit infrastructure failure fails closed (503 + Retry-After, zero inquiry side effects)
+    setDurableRateBucketOverrideForTests(async () => {
+      throw new Error("Simulated PostgreSQL outage");
+    });
+    const dbDownRes = await postWithExactHost(
+      base,
+      "/api/public/inquiries",
+      "pricebook-calc.com",
+      {
+        inquiryType: "enterprise",
+        firstName: "Outage",
+        lastName: "Check",
+        businessEmail: "outage@example.invalid",
+        companyName: "Outage HVAC",
+        tenantCountLabel: "5–10 locations",
+        requirements: "Testing fail-safe 503",
+        contactConsent: true,
+        marketingConsent: false,
+      },
+    );
+    assert.equal(dbDownRes.status, 503);
+    assert.equal(dbDownRes.json.code, "rate_limit_unavailable");
+    assert.equal(dbDownRes.headers["retry-after"], "60");
+    const { rows: [outageRow] } = await pool.query(
+      `SELECT count(*)::int AS cnt FROM sales_inquiries WHERE business_email = 'outage@example.invalid'`,
+    );
+    assert.equal(outageRow.cnt, 0, "Failed rate-limit check must never create an inquiry record");
+  } finally {
+    setDurableRateBucketOverrideForTests(null);
+    setRateLimitEnvForTests(null);
+    setInquiryRateLimitConfigForTests(null);
+    setInquiryRateLimitClockForTests(null);
     setInquiryEnvironmentForTests(null);
     await srv.close();
   }
