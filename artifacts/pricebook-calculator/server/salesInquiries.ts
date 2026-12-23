@@ -747,7 +747,30 @@ export function setDurableRateBucketOverrideForTests(
   durableRateBucketOverrideForTests = fn;
 }
 
+let inquiryPersistenceFailureHookForTests: (() => Promise<void>) | null = null;
+export function setInquiryPersistenceFailureHookForTests(fn: (() => Promise<void>) | null) {
+  inquiryPersistenceFailureHookForTests = fn;
+}
+
+const RATE_LIMIT_CLEANUP_MIN_INTERVAL_MS = 60_000;
+const lastCleanupAtByEnv: Record<InquiryEnvironment, number> = {
+  development: 0,
+  production: 0,
+};
+let rateLimitCleanupExecutionsForTests = 0;
+
+export function resetRateLimitCleanupStateForTests() {
+  lastCleanupAtByEnv.development = 0;
+  lastCleanupAtByEnv.production = 0;
+  rateLimitCleanupExecutionsForTests = 0;
+}
+
+export function getRateLimitCleanupExecutionsForTests(): number {
+  return rateLimitCleanupExecutionsForTests;
+}
+
 export async function resetInquiryRateLimitsForTests() {
+  resetRateLimitCleanupStateForTests();
   await pool.query("DELETE FROM public_inquiry_rate_limits").catch(() => {});
 }
 
@@ -1389,6 +1412,22 @@ export function publicInquiryBodyMiddleware() {
   };
 }
 
+async function maybeCleanupExpiredRateBuckets(environment: InquiryEnvironment, nowMs: number): Promise<void> {
+  const lastAt = lastCleanupAtByEnv[environment] ?? 0;
+  if (nowMs - lastAt < RATE_LIMIT_CLEANUP_MIN_INTERVAL_MS && lastAt <= nowMs) {
+    return;
+  }
+  lastCleanupAtByEnv[environment] = nowMs;
+  rateLimitCleanupExecutionsForTests += 1;
+  await pool
+    .query(
+      `DELETE FROM public_inquiry_rate_limits
+       WHERE environment = $1 AND expires_at <= $2`,
+      [environment, new Date(nowMs)],
+    )
+    .catch(() => {});
+}
+
 async function consumeDurableRateBucket(params: {
   scopeKey: string;
   environment: InquiryEnvironment;
@@ -1405,41 +1444,63 @@ async function consumeDurableRateBucket(params: {
   const expiresAt = new Date(bucketStartMs + windowMs);
   const nowDate = new Date(params.nowMs);
 
-  // Opportunistic bounded retention cleanup of expired buckets
-  await pool
-    .query(`DELETE FROM public_inquiry_rate_limits WHERE expires_at <= $1`, [nowDate])
-    .catch(() => {});
-
-  const { rows: [row] } = await pool.query<{ hit_count: number }>(
-    `INSERT INTO public_inquiry_rate_limits (scope_key, environment, window_start, expires_at, hit_count, updated_at)
-     VALUES ($1, $2, $3, $4, 1, $5)
-     ON CONFLICT (scope_key, environment, window_start)
-     DO UPDATE SET hit_count = public_inquiry_rate_limits.hit_count + 1, updated_at = $5
-     RETURNING hit_count`,
-    [params.scopeKey, params.environment, windowStart, expiresAt, nowDate],
+  // Atomic saturated-cap upsert: once hit_count reaches maxHits, DO UPDATE's WHERE predicate
+  // matches 0 rows -> ZERO heap update and ZERO counter growth on repeated over-limit attempts.
+  const { rows: [row] } = await pool.query<{ hit_count: number; allowed: boolean }>(
+    `WITH attempted AS (
+       INSERT INTO public_inquiry_rate_limits (scope_key, environment, window_start, expires_at, hit_count, updated_at)
+       VALUES ($1, $2, $3, $4, 1, $5)
+       ON CONFLICT (scope_key, environment, window_start)
+       DO UPDATE
+         SET hit_count = public_inquiry_rate_limits.hit_count + 1,
+             updated_at = $5
+         WHERE public_inquiry_rate_limits.hit_count < $6
+       RETURNING hit_count, (hit_count <= $6) AS allowed
+     )
+     SELECT hit_count, allowed FROM attempted
+     UNION ALL
+     SELECT hit_count, false AS allowed
+     FROM public_inquiry_rate_limits
+     WHERE scope_key = $1 AND environment = $2 AND window_start = $3
+       AND NOT EXISTS (SELECT 1 FROM attempted)
+     LIMIT 1`,
+    [params.scopeKey, params.environment, windowStart, expiresAt, nowDate, params.maxHits],
   );
+
+  const allowed = Boolean(row?.allowed);
+  if (allowed) {
+    // Bounded, environment-isolated cleanup ONLY on allowed requests (never on rejected requests)
+    await maybeCleanupExpiredRateBuckets(params.environment, params.nowMs);
+  }
 
   const retryAfterSeconds = Math.max(1, Math.ceil((expiresAt.getTime() - params.nowMs) / 1000));
   return {
-    allowed: Number(row?.hit_count ?? 1) <= params.maxHits,
+    allowed,
     retryAfterSeconds,
   };
 }
 
 /**
- * Atomically consumes both global accepted-inquiry buckets (15-minute and 60-minute) inside a
- * single PostgreSQL transaction. If EITHER ceiling is exceeded, rolls back cleanly so neither
- * bucket leaks phantom increments on a rejected request, and row-level locks prevent concurrent
- * requests from exceeding either ceiling.
+ * Shared minimal PostgreSQL transaction that atomically enforces both global accepted-inquiry
+ * buckets (15-minute then 60-minute, deterministic deadlock-free lock order) AND persists the
+ * inquiry (or intentional duplicate upsert).
+ * - Saturated global buckets perform ZERO counter increments.
+ * - If either global ceiling is exceeded OR inquiry persistence fails, the entire transaction
+ *   rolls back so global acceptance capacity is consumed ONLY when inquiry persistence succeeds.
+ * - External/outbox notifications remain strictly outside this transaction.
  */
-async function consumeGlobalAcceptanceBucketsAtomically(params: {
+async function acceptAndPersistInquiryAtomically(params: {
   scopeKey15m: string;
   scopeKey60m: string;
   environment: InquiryEnvironment;
   max15m: number;
   maxHourly: number;
   nowMs: number;
-}): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+  persistInquiry: (client: { query: typeof pool.query }) => Promise<{ id: number; inserted: boolean }>;
+}): Promise<
+  | { allowed: false; retryAfterSeconds: number }
+  | { allowed: true; upserted: { id: number; inserted: boolean } }
+> {
   if (durableRateBucketOverrideForTests) {
     const r15 = await durableRateBucketOverrideForTests({
       scopeKey: params.scopeKey15m,
@@ -1448,14 +1509,17 @@ async function consumeGlobalAcceptanceBucketsAtomically(params: {
       windowSeconds: DEFAULT_RATE_WINDOW_SECONDS,
       nowMs: params.nowMs,
     });
-    if (!r15.allowed) return r15;
-    return durableRateBucketOverrideForTests({
+    if (!r15.allowed) return { allowed: false, retryAfterSeconds: r15.retryAfterSeconds };
+    const r60 = await durableRateBucketOverrideForTests({
       scopeKey: params.scopeKey60m,
       environment: params.environment,
       maxHits: params.maxHourly,
       windowSeconds: GLOBAL_HOURLY_WINDOW_SECONDS,
       nowMs: params.nowMs,
     });
+    if (!r60.allowed) return { allowed: false, retryAfterSeconds: r60.retryAfterSeconds };
+    const upserted = await params.persistInquiry(pool);
+    return { allowed: true, upserted };
   }
 
   const nowDate = new Date(params.nowMs);
@@ -1469,20 +1533,34 @@ async function consumeGlobalAcceptanceBucketsAtomically(params: {
   const start60 = new Date(start60Ms);
   const exp60 = new Date(start60Ms + win60Ms);
 
+  const bucketSql = `WITH attempted AS (
+       INSERT INTO public_inquiry_rate_limits (scope_key, environment, window_start, expires_at, hit_count, updated_at)
+       VALUES ($1, $2, $3, $4, 1, $5)
+       ON CONFLICT (scope_key, environment, window_start)
+       DO UPDATE
+         SET hit_count = public_inquiry_rate_limits.hit_count + 1,
+             updated_at = $5
+         WHERE public_inquiry_rate_limits.hit_count < $6
+       RETURNING hit_count, (hit_count <= $6) AS allowed
+     )
+     SELECT hit_count, allowed FROM attempted
+     UNION ALL
+     SELECT hit_count, false AS allowed
+     FROM public_inquiry_rate_limits
+     WHERE scope_key = $1 AND environment = $2 AND window_start = $3
+       AND NOT EXISTS (SELECT 1 FROM attempted)
+     LIMIT 1`;
+
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
 
-    // Always acquire global:15m then global:60m in deterministic order (deadlock-free)
-    const { rows: [row15] } = await client.query<{ hit_count: number }>(
-      `INSERT INTO public_inquiry_rate_limits (scope_key, environment, window_start, expires_at, hit_count, updated_at)
-       VALUES ($1, $2, $3, $4, 1, $5)
-       ON CONFLICT (scope_key, environment, window_start)
-       DO UPDATE SET hit_count = public_inquiry_rate_limits.hit_count + 1, updated_at = $5
-       RETURNING hit_count`,
-      [params.scopeKey15m, params.environment, start15, exp15, nowDate],
+    // 1. Deterministic lock order: global:15m first
+    const { rows: [row15] } = await client.query<{ hit_count: number; allowed: boolean }>(
+      bucketSql,
+      [params.scopeKey15m, params.environment, start15, exp15, nowDate, params.max15m],
     );
-    if (Number(row15?.hit_count ?? 1) > params.max15m) {
+    if (!row15?.allowed) {
       await client.query("ROLLBACK");
       return {
         allowed: false,
@@ -1490,15 +1568,12 @@ async function consumeGlobalAcceptanceBucketsAtomically(params: {
       };
     }
 
-    const { rows: [row60] } = await client.query<{ hit_count: number }>(
-      `INSERT INTO public_inquiry_rate_limits (scope_key, environment, window_start, expires_at, hit_count, updated_at)
-       VALUES ($1, $2, $3, $4, 1, $5)
-       ON CONFLICT (scope_key, environment, window_start)
-       DO UPDATE SET hit_count = public_inquiry_rate_limits.hit_count + 1, updated_at = $5
-       RETURNING hit_count`,
-      [params.scopeKey60m, params.environment, start60, exp60, nowDate],
+    // 2. Deterministic lock order: global:60m second
+    const { rows: [row60] } = await client.query<{ hit_count: number; allowed: boolean }>(
+      bucketSql,
+      [params.scopeKey60m, params.environment, start60, exp60, nowDate, params.maxHourly],
     );
-    if (Number(row60?.hit_count ?? 1) > params.maxHourly) {
+    if (!row60?.allowed) {
       await client.query("ROLLBACK");
       return {
         allowed: false,
@@ -1506,8 +1581,22 @@ async function consumeGlobalAcceptanceBucketsAtomically(params: {
       };
     }
 
+    // 3. Persist inquiry (or intentional duplicate upsert) inside the SAME transaction
+    let upserted: { id: number; inserted: boolean };
+    try {
+      if (inquiryPersistenceFailureHookForTests) {
+        await inquiryPersistenceFailureHookForTests();
+      }
+      upserted = await params.persistInquiry(client as any);
+    } catch (persistErr: any) {
+      await client.query("ROLLBACK").catch(() => {});
+      const wrapped: any = new Error(persistErr?.message ?? "Inquiry persistence failed");
+      wrapped.code = "INQUIRY_PERSISTENCE_FAILED";
+      throw wrapped;
+    }
+
     await client.query("COMMIT");
-    return { allowed: true, retryAfterSeconds: 0 };
+    return { allowed: true, upserted };
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
     throw err;
@@ -1747,34 +1836,7 @@ export function registerSalesInquiries(app: Express) {
         });
       }
 
-      // 11. Atomic durable global accepted-inquiry capacity (30 / 15m and 90 / 60m):
-      // Consumed ONLY after honeypot, per-IP, and per-email checks pass; rolled back cleanly if either ceiling is exceeded.
-      const global15mScopeKey = privacyHash("global", "15m", activeEnv, environment);
-      const globalHourlyScopeKey = privacyHash("global", "60m", activeEnv, environment);
-      try {
-        const globalAcceptRate = await consumeGlobalAcceptanceBucketsAtomically({
-          scopeKey15m: global15mScopeKey,
-          scopeKey60m: globalHourlyScopeKey,
-          environment,
-          max15m: rateCfg.globalMax15m,
-          maxHourly: rateCfg.globalMaxHourly,
-          nowMs,
-        });
-        if (!globalAcceptRate.allowed) {
-          res.setHeader("Retry-After", String(globalAcceptRate.retryAfterSeconds));
-          return res.status(429).json({
-            code: "rate_limited",
-            message: "Too many requests right now. Please wait a few minutes and try again.",
-          });
-        }
-      } catch {
-        res.setHeader("Retry-After", "60");
-        return res.status(503).json({
-          code: "rate_limit_unavailable",
-          message: "Public inquiries are temporarily unavailable. Please try again shortly.",
-        });
-      }
-
+      // Prepare read-only inquiry metadata BEFORE opening the acceptance+persistence transaction
       const isEnterprise = data.inquiryType === "enterprise";
       const isPartner = data.inquiryType === "consultant_partner";
       const isFounding = data.inquiryType === "founding_customer";
@@ -1798,62 +1860,97 @@ export function registerSalesInquiries(app: Express) {
 
       const dedupHash = hashDedup(environment, data.inquiryType, emailNorm, data.companyName);
 
-      // 7. Concurrency-safe, enumeration-safe upsert:
-      //    - Unique per (environment, dedup_hash) = (environment, inquiry_type, normalized_email, normalized_company)
-      //    - Multiple employees from the same company (different emails), shared/personal email domains,
-      //      or distinct inquiry types are preserved as distinct records.
-      //    - Duplicates increment duplicate_submission_count and NEVER overwrite existing reviewed fields.
-      const { rows: [upserted] } = await pool.query<{ id: number; inserted: boolean }>(
-        `INSERT INTO sales_inquiries (
-           environment, inquiry_type, status, first_name, last_name, business_email,
-           company_name, job_title, company_website, tenant_count_label,
-           current_client_tenants, anticipated_client_tenants, estimated_monthly_cents,
-           annual_revenue_range, requirements, interested_plan_id, preferred_interval,
-           additional_pro_tenants, contact_consent, marketing_consent,
-           consent_recorded_at, disclosure_version,
-           campaign_id, campaign_version_id, dedup_hash, source_ip_hash
-         )
-         VALUES (
-           $1, $2, 'new', $3, $4, $5,
-           $6, $7, $8, $9,
-           $10, $11, $12,
-           $13, $14, $15, $16,
-           $17, $18, $19,
-           now(), $20,
-           $21, $22, $23, $24
-         )
-         ON CONFLICT (environment, dedup_hash)
-         DO UPDATE SET
-           duplicate_submission_count = sales_inquiries.duplicate_submission_count + 1,
-           last_duplicate_at = now()
-         RETURNING id, (xmax = 0) AS inserted`,
-        [
+      // 11. Shared atomic PostgreSQL transaction:
+      //     - Enforces global:15m (30/15m) then global:60m (90/hr) in deterministic lock order
+      //     - Executes concurrency-safe, enumeration-safe sales_inquiries upsert in the SAME transaction
+      //     - Rolls back BOTH global acceptance buckets cleanly if either ceiling is hit OR persistence fails
+      const global15mScopeKey = privacyHash("global", "15m", activeEnv, environment);
+      const globalHourlyScopeKey = privacyHash("global", "60m", activeEnv, environment);
+      let upserted: { id: number; inserted: boolean };
+      try {
+        const txResult = await acceptAndPersistInquiryAtomically({
+          scopeKey15m: global15mScopeKey,
+          scopeKey60m: globalHourlyScopeKey,
           environment,
-          data.inquiryType,
-          data.firstName,
-          data.lastName,
-          emailNorm,
-          data.companyName,
-          isEnterprise || isFounding ? (data.jobTitle || null) : null,
-          isPartner ? (data.companyWebsite || null) : null,
-          isEnterprise || isFounding ? data.tenantCountLabel : null,
-          isPartner ? data.currentClientTenants : null,
-          isPartner ? (data.anticipatedClientTenants ?? null) : null,
-          estimatedMonthlyCents,
-          isEnterprise || isFounding ? (data.annualRevenueRange || null) : null,
-          data.requirements || "Founding Customer waitlist inquiry",
-          isFounding ? data.interestedPlanId : null,
-          isFounding ? data.preferredInterval : null,
-          isFounding && data.interestedPlanId === "pro" ? data.additionalProTenants : 0,
-          isFounding ? true : Boolean(data.contactConsent),
-          Boolean(data.marketingConsent),
-          PUBLIC_WAITLIST_DISCLOSURE_VERSION,
-          campaignId,
-          campaignVersionId,
-          dedupHash,
-          ipScopeKey,
-        ],
-      );
+          max15m: rateCfg.globalMax15m,
+          maxHourly: rateCfg.globalMaxHourly,
+          nowMs,
+          persistInquiry: async (txClient) => {
+            const { rows: [row] } = await txClient.query<{ id: number; inserted: boolean }>(
+              `INSERT INTO sales_inquiries (
+                 environment, inquiry_type, status, first_name, last_name, business_email,
+                 company_name, job_title, company_website, tenant_count_label,
+                 current_client_tenants, anticipated_client_tenants, estimated_monthly_cents,
+                 annual_revenue_range, requirements, interested_plan_id, preferred_interval,
+                 additional_pro_tenants, contact_consent, marketing_consent,
+                 consent_recorded_at, disclosure_version,
+                 campaign_id, campaign_version_id, dedup_hash, source_ip_hash
+               )
+               VALUES (
+                 $1, $2, 'new', $3, $4, $5,
+                 $6, $7, $8, $9,
+                 $10, $11, $12,
+                 $13, $14, $15, $16,
+                 $17, $18, $19,
+                 now(), $20,
+                 $21, $22, $23, $24
+               )
+               ON CONFLICT (environment, dedup_hash)
+               DO UPDATE SET
+                 duplicate_submission_count = sales_inquiries.duplicate_submission_count + 1,
+                 last_duplicate_at = now()
+               RETURNING id, (xmax = 0) AS inserted`,
+              [
+                environment,
+                data.inquiryType,
+                data.firstName,
+                data.lastName,
+                emailNorm,
+                data.companyName,
+                isEnterprise || isFounding ? (data.jobTitle || null) : null,
+                isPartner ? (data.companyWebsite || null) : null,
+                isEnterprise || isFounding ? data.tenantCountLabel : null,
+                isPartner ? data.currentClientTenants : null,
+                isPartner ? (data.anticipatedClientTenants ?? null) : null,
+                estimatedMonthlyCents,
+                isEnterprise || isFounding ? (data.annualRevenueRange || null) : null,
+                data.requirements || "Founding Customer waitlist inquiry",
+                isFounding ? data.interestedPlanId : null,
+                isFounding ? data.preferredInterval : null,
+                isFounding && data.interestedPlanId === "pro" ? data.additionalProTenants : 0,
+                isFounding ? true : Boolean(data.contactConsent),
+                Boolean(data.marketingConsent),
+                PUBLIC_WAITLIST_DISCLOSURE_VERSION,
+                campaignId,
+                campaignVersionId,
+                dedupHash,
+                ipScopeKey,
+              ],
+            );
+            return row;
+          },
+        });
+        if (!txResult.allowed) {
+          res.setHeader("Retry-After", String(txResult.retryAfterSeconds));
+          return res.status(429).json({
+            code: "rate_limited",
+            message: "Too many requests right now. Please wait a few minutes and try again.",
+          });
+        }
+        upserted = txResult.upserted;
+      } catch (txErr: any) {
+        if (txErr?.code === "INQUIRY_PERSISTENCE_FAILED") {
+          return res.status(500).json({
+            code: "inquiry_unavailable",
+            message: "Unable to record your inquiry right now. Please try again later.",
+          });
+        }
+        res.setHeader("Retry-After", "60");
+        return res.status(503).json({
+          code: "rate_limit_unavailable",
+          message: "Public inquiries are temporarily unavailable. Please try again shortly.",
+        });
+      }
 
       if (upserted?.inserted) {
         await notificationHook

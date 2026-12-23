@@ -22,12 +22,16 @@ import {
   csvSafeCell,
   evaluateFoundingWaitlistAvailability,
   evaluateProductionWaitlistReadiness,
+  getRateLimitCleanupExecutionsForTests,
   getRateLimitConfig,
   isValidProductionRateLimitSecret,
   normalizeClientIpForRateLimit,
   normalizeFoundingStage,
+  privacyHash,
+  resetRateLimitCleanupStateForTests,
   resolveRateLimitHmacSecret,
   setDurableRateBucketOverrideForTests,
+  setInquiryPersistenceFailureHookForTests,
   setRateLimitEnvForTests,
   validateCanonicalInquiryHost,
   privacyHash,
@@ -2376,6 +2380,288 @@ test("Phase 6G.12D.1: Honeypot & individual-rejection capacity preservation, glo
     assert.equal(attemptFloodBlocked.status, 429, "Global request-attempt ceiling must cap DB workload");
     assert.ok(Number(attemptFloodBlocked.headers.get("retry-after")) >= 1);
   } finally {
+    setDurableRateBucketOverrideForTests(null);
+    setRateLimitEnvForTests(null);
+    setInquiryRateLimitConfigForTests(null);
+    setInquiryRateLimitClockForTests(null);
+    setInquiryEnvironmentForTests(null);
+    await srv.close();
+  }
+});
+
+test("Phase 6G.12E.2: Secret-transition deduplication compatibility, shared atomic acceptance+persistence rollback, saturated counter stability, and bounded env-isolated cleanup", async () => {
+  await resetWaitlistFixtures();
+  const srv = createTestServer({ trustProxy: true });
+  const base = await srv.listen();
+
+  const OLD_SECRET = "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000";
+  const NEW_SECRET = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+  const adminHeaders = () => ({
+    "content-type": "application/json",
+    origin: base,
+    "x-test-role": "owner",
+    "x-platform-csrf": "test-csrf-token",
+  });
+
+  try {
+    // 1. Pre-transition and post-transition deduplication compatibility (Enterprise, Partner, Founding Customer)
+    setInquiryEnvironmentForTests("development");
+    assert.equal(
+      (await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+        method: "PATCH",
+        headers: adminHeaders(),
+        body: JSON.stringify({
+          publicWaitlistOpen: true,
+          expectedEnvironment: "development",
+          reason: "Phase 6G.12E.2 secret transition test",
+          confirmChange: true,
+        }),
+      })).status,
+      200,
+    );
+
+    const t0 = Date.parse("2026-12-23T20:00:00.000Z");
+    setInquiryRateLimitClockForTests(() => t0);
+    setRateLimitEnvForTests({ PUBLIC_INQUIRY_RATE_LIMIT_SECRET: OLD_SECRET });
+    setInquiryRateLimitConfigForTests({ globalMax15m: 30, globalMaxHourly: 90, globalAttemptMax15m: 150, maxPerIp: 20, maxPerEmail: 10 });
+
+    // Create 3 pre-transition inquiries under OLD_SECRET (Enterprise, Consultant Partner, Founding Customer)
+    assert.equal(
+      (await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.10" },
+        body: JSON.stringify({
+          inquiryType: "enterprise",
+          firstName: "Ent",
+          lastName: "Before",
+          businessEmail: "ent-transition@example.invalid",
+          companyName: "Transition Enterprise HVAC",
+          tenantCountLabel: "5–10 locations",
+          requirements: "Pre-transition enterprise scoping",
+          marketingConsent: false,
+        }),
+      })).status,
+      202,
+    );
+    assert.equal(
+      (await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.11" },
+        body: JSON.stringify({
+          inquiryType: "consultant_partner",
+          firstName: "Part",
+          lastName: "Before",
+          businessEmail: "partner-transition@example.invalid",
+          companyName: "Transition Advisory Group",
+          currentClientTenants: 6,
+          requirements: "Pre-transition partner scoping",
+          marketingConsent: false,
+        }),
+      })).status,
+      202,
+    );
+    assert.equal(
+      (await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.12" },
+        body: JSON.stringify(
+          validFoundingPayload({
+            businessEmail: "founding-transition@example.invalid",
+            companyName: "Transition Founding HVAC",
+          }),
+        ),
+      })).status,
+      202,
+    );
+
+    const { rows: preRows } = await pool.query(
+      `SELECT id, inquiry_type, campaign_id, source_ip_hash, duplicate_submission_count FROM sales_inquiries ORDER BY id ASC`,
+    );
+    assert.equal(preRows.length, 3);
+    const foundingPre = preRows.find((r) => r.inquiry_type === "founding_customer")!;
+    assert.ok(foundingPre.campaign_id != null, "Founding Customer campaign association must exist");
+
+    // Add an internal note on the pre-transition Founding row to verify note/history preservation
+    assert.equal(
+      (await fetch(`${base}/api/platform-admin/inquiries/${foundingPre.id}/notes`, {
+        method: "POST",
+        headers: adminHeaders(),
+        body: JSON.stringify({ note: "Pre-transition owner review note" }),
+      })).status,
+      201,
+    );
+
+    // Transition to NEW_SECRET -> submit exact repeat Enterprise, Partner, and Founding Customer inquiries
+    setRateLimitEnvForTests({ PUBLIC_INQUIRY_RATE_LIMIT_SECRET: NEW_SECRET });
+    assert.equal(
+      (await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.10" },
+        body: JSON.stringify({
+          inquiryType: "enterprise",
+          firstName: "Ent",
+          lastName: "After",
+          businessEmail: "ent-transition@example.invalid",
+          companyName: "Transition Enterprise HVAC",
+          tenantCountLabel: "5–10 locations",
+          requirements: "Post-transition repeat",
+          marketingConsent: false,
+        }),
+      })).status,
+      202,
+    );
+    assert.equal(
+      (await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.11" },
+        body: JSON.stringify({
+          inquiryType: "consultant_partner",
+          firstName: "Part",
+          lastName: "After",
+          businessEmail: "partner-transition@example.invalid",
+          companyName: "Transition Advisory Group",
+          currentClientTenants: 6,
+          requirements: "Post-transition repeat",
+          marketingConsent: false,
+        }),
+      })).status,
+      202,
+    );
+    assert.equal(
+      (await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.12" },
+        body: JSON.stringify(
+          validFoundingPayload({
+            businessEmail: "founding-transition@example.invalid",
+            companyName: "Transition Founding HVAC",
+          }),
+        ),
+      })).status,
+      202,
+    );
+
+    // Confirm ZERO duplicate rows created; all 3 matched exact pre-transition IDs, incremented duplicate_submission_count, preserved campaign & notes!
+    const { rows: postRows } = await pool.query(
+      `SELECT id, inquiry_type, campaign_id, duplicate_submission_count, internal_notes FROM sales_inquiries ORDER BY id ASC`,
+    );
+    assert.equal(postRows.length, 3, "Secret transition must NOT break deduplication for any inquiry type");
+    for (let i = 0; i < 3; i++) {
+      assert.equal(postRows[i].id, preRows[i].id);
+      assert.equal(postRows[i].duplicate_submission_count, 1);
+    }
+    const foundingPost = postRows.find((r) => r.inquiry_type === "founding_customer")!;
+    assert.equal(foundingPost.campaign_id, foundingPre.campaign_id);
+    assert.ok(foundingPost.internal_notes?.includes("Pre-transition owner review note"));
+
+    // 2. Failed inquiry persistence rolls back BOTH global:15m and global:60m acceptance buckets!
+    await resetInquiryRateLimitsForTests();
+    setInquiryRateLimitConfigForTests({ globalMax15m: 2, globalMaxHourly: 2, globalAttemptMax15m: 20, maxPerIp: 10, maxPerEmail: 10 });
+    const g15Key = privacyHash("global", "15m", { PUBLIC_INQUIRY_RATE_LIMIT_SECRET: NEW_SECRET }, "development");
+    const g60Key = privacyHash("global", "60m", { PUBLIC_INQUIRY_RATE_LIMIT_SECRET: NEW_SECRET }, "development");
+
+    setInquiryPersistenceFailureHookForTests(async () => {
+      throw new Error("Simulated inquiry upsert DB failure");
+    });
+    const failRes = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.30" },
+      body: JSON.stringify(validFoundingPayload({ businessEmail: "rollback-test@example.invalid", companyName: "Rollback HVAC" })),
+    });
+    assert.equal(failRes.status, 500);
+    assert.equal((await failRes.json()).code, "inquiry_unavailable");
+    setInquiryPersistenceFailureHookForTests(null);
+
+    // Verify BOTH global acceptance buckets were rolled back (0 rows / 0 hits), while individual attempt buckets stayed consumed
+    const { rows: gBucketsAfterFail } = await pool.query(
+      `SELECT scope_key, hit_count FROM public_inquiry_rate_limits WHERE scope_key = ANY($1::text[])`,
+      [[g15Key, g60Key]],
+    );
+    assert.equal(gBucketsAfterFail.length, 0, "Failed inquiry persistence must roll back both global:15m and global:60m buckets");
+
+    // Both global slots (2 of 2) remain available for legitimate concurrent requests!
+    const race = await Promise.all(
+      [1, 2, 3, 4].map((n) =>
+        fetch(`${base}/api/public/inquiries`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-forwarded-for": `198.51.100.${40 + n}` },
+          body: JSON.stringify(validFoundingPayload({ businessEmail: `atomic-${n}@example.invalid`, companyName: `Atomic Co ${n}` })),
+        }),
+      ),
+    );
+    assert.equal(race.filter((r) => r.status === 202).length, 2);
+    assert.equal(race.filter((r) => r.status === 429).length, 2);
+
+    // 3. Saturated counters remain strictly stable (ZERO hit_count growth and ZERO cleanup executions on rejected requests!)
+    const { rows: [g15Before] } = await pool.query(
+      `SELECT hit_count, updated_at FROM public_inquiry_rate_limits WHERE scope_key = $1`,
+      [g15Key],
+    );
+    assert.equal(g15Before.hit_count, 2);
+
+    // Advance 5 seconds (still within same 15m window, and test saturated per-email bucket too)
+    setInquiryRateLimitClockForTests(() => t0 + 5_000);
+    setInquiryRateLimitConfigForTests({ globalMax15m: 2, globalMaxHourly: 2, globalAttemptMax15m: 2, maxPerIp: 10, maxPerEmail: 10 });
+    const attemptKey = privacyHash("global", "attempt:15m", { PUBLIC_INQUIRY_RATE_LIMIT_SECRET: NEW_SECRET }, "development");
+    const { rows: [attBefore] } = await pool.query(
+      `SELECT hit_count, updated_at FROM public_inquiry_rate_limits WHERE scope_key = $1`,
+      [attemptKey],
+    );
+    const cleanupsBeforeRejected = getRateLimitCleanupExecutionsForTests();
+
+    // Fire 5 more rejected requests -> saturated global_attempt:15m must NOT increment hit_count or run cleanup!
+    for (let i = 0; i < 5; i++) {
+      const r = await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": `198.51.100.${90 + i}` },
+        body: JSON.stringify(validFoundingPayload({ businessEmail: `sat-${i}@example.invalid`, companyName: `Sat Co ${i}` })),
+      });
+      assert.equal(r.status, 429);
+      assert.ok(Number(r.headers.get("retry-after")) >= 1);
+    }
+    const { rows: [attAfter] } = await pool.query(
+      `SELECT hit_count, updated_at FROM public_inquiry_rate_limits WHERE scope_key = $1`,
+      [attemptKey],
+    );
+    assert.equal(attAfter.hit_count, attBefore.hit_count, "Saturated counter must NOT increment on repeated over-limit requests");
+    assert.equal(attAfter.updated_at.getTime(), attBefore.updated_at.getTime(), "Saturated counter must NOT rewrite updated_at");
+    assert.equal(getRateLimitCleanupExecutionsForTests(), cleanupsBeforeRejected, "Rejected requests must NEVER execute expired-bucket cleanup");
+
+    // 4. Bounded environment-isolated cleanup: dev cleanup deletes ONLY expired dev rows, never expired prod rows!
+    const expiredTs = new Date(t0 - 120_000);
+    await pool.query(
+      `INSERT INTO public_inquiry_rate_limits (scope_key, environment, window_start, expires_at, hit_count, updated_at)
+       VALUES ($1, 'development', $3, $4, 1, $4), ($2, 'production', $3, $4, 1, $4)`,
+      ["a".repeat(64), "b".repeat(64), new Date(t0 - 1_000_000), expiredTs],
+    );
+    resetRateLimitCleanupStateForTests();
+    setInquiryRateLimitClockForTests(() => t0 + 20 * 60 * 1000); // new 15m window
+    setInquiryRateLimitConfigForTests({ globalMax15m: 30, globalMaxHourly: 90, globalAttemptMax15m: 150, maxPerIp: 10, maxPerEmail: 10 });
+    assert.equal(
+      (await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.150" },
+        body: JSON.stringify(validFoundingPayload({ businessEmail: "cleanup-trigger@example.invalid", companyName: "Cleanup HVAC" })),
+      })).status,
+      202,
+    );
+    const { rows: remainingExpired } = await pool.query(
+      `SELECT scope_key, environment FROM public_inquiry_rate_limits WHERE scope_key = ANY($1::text[])`,
+      [["a".repeat(64), "b".repeat(64)]],
+    );
+    assert.equal(remainingExpired.length, 1, "Expired dev bucket must be pruned while expired prod bucket stays isolated");
+    assert.equal(remainingExpired[0].environment, "production");
+    assert.equal(getRateLimitCleanupExecutionsForTests(), 1, "Cleanup must be throttled to at most 1 execution per 60s window");
+
+    // 5. Gate A readiness remains strictly locked (unchanged)
+    assert.equal(
+      evaluateProductionWaitlistReadiness({
+        PUBLIC_INQUIRY_RATE_LIMIT_SECRET: NEW_SECRET,
+      }).ready,
+      false,
+    );
+  } finally {
+    setInquiryPersistenceFailureHookForTests(null);
     setDurableRateBucketOverrideForTests(null);
     setRateLimitEnvForTests(null);
     setInquiryRateLimitConfigForTests(null);
