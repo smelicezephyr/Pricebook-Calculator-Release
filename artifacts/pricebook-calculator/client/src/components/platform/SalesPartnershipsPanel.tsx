@@ -218,6 +218,7 @@ interface InquiriesResponse {
   canManagePrivacyFulfillment?: boolean;
   consentLifecycleReady?: boolean;
   marketingRecoveryRequired?: boolean;
+  marketingExportLocked?: boolean;
   marketingDisclosureVersion?: string;
   privacySchemaReady?: boolean;
   productionReadiness?: ProductionWaitlistReadiness;
@@ -556,6 +557,7 @@ export default function SalesPartnershipsPanel() {
 
   const canManagePrivacyFulfillment = Boolean(q.data?.canManagePrivacyFulfillment);
   const lifecycleReady = Boolean(q.data?.consentLifecycleReady);
+  const marketingExportLocked = Boolean(q.data?.marketingExportLocked);
   const inquiryWithdrawn = Boolean(selected?.inquiry_is_withdrawn);
   const marketingWithdrawn = Boolean(
     selected?.marketing_consent_withdrawn_at &&
@@ -655,8 +657,8 @@ export default function SalesPartnershipsPanel() {
         stage: stageFilter,
         plan: planFilter,
         interval: intervalFilter,
-        // Only the Platform Owner may narrow any export by marketing consent.
-        marketingConsent: canManagePrivacyFulfillment ? marketingFilter : "all",
+        // Only the Platform Owner may narrow an export by marketing consent, and nobody can in production.
+        marketingConsent: canManagePrivacyFulfillment && !marketingExportLocked ? marketingFilter : "all",
         q: search.trim() || undefined,
       });
       const url = URL.createObjectURL(blob);
@@ -726,7 +728,17 @@ export default function SalesPartnershipsPanel() {
               </p>
             )}
           </div>
-          {exportProfile === "marketing" && (
+          {marketingExportLocked && (
+            <div className="rounded-md border border-amber-300 bg-amber-50 px-2.5 py-2 text-xs text-amber-900 space-y-1" data-testid="marketing-export-locked">
+              <p className="font-semibold">Marketing-Safe export is locked</p>
+              <p>Marketing exports are unavailable until independent consent recovery protection has been implemented and approved.</p>
+              <p>Marketing consent is still collected and shown on each prospect. Operational reports are prohibited for marketing use and leave out marketing consent.</p>
+              {marketingFilter !== "all" && (
+                <p className="font-medium">Your marketing consent filter applies on screen only. The report will not be filtered by it.</p>
+              )}
+            </div>
+          )}
+          {exportProfile === "marketing" && !marketingExportLocked && (
             lifecycleReady && canManagePrivacyFulfillment && targetEnv ? (
               <MarketingRecoveryPanel
                 environment={targetEnv}
@@ -749,14 +761,16 @@ export default function SalesPartnershipsPanel() {
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="operational">Operational Report (not for marketing use)</SelectItem>
-                <SelectItem value="marketing">Marketing-Safe Export (affirmative marketing consent only)</SelectItem>
+                <SelectItem value="marketing" disabled={marketingExportLocked}>
+                  {marketingExportLocked ? "Marketing-Safe Export (locked)" : "Marketing-Safe Export (affirmative marketing consent only)"}
+                </SelectItem>
               </SelectContent>
             </Select>
             <Button
               type="button"
               size="sm"
-              disabled={exporting || !targetEnv || (exportProfile === "marketing" &&
-                (!recoveryEvidence?.confirmedNewest || Boolean(q.data?.marketingRecoveryRequired)))}
+              disabled={exporting || !targetEnv || (exportProfile === "marketing" && (marketingExportLocked ||
+                !recoveryEvidence?.confirmedNewest || Boolean(q.data?.marketingRecoveryRequired)))}
               onClick={handleExportCsv}
               className="gap-1.5"
               data-testid="button-confirm-export-csv"

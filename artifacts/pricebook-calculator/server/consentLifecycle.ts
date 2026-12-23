@@ -19,6 +19,7 @@ import {
   resolveInquiryEnvironment,
   type InquiryEnvironment,
 } from "./salesInquiries";
+import { MARKETING_EXPORT_LOCK, isMarketingExportLocked } from "./marketingExportLock";
 
 type Db = Pick<PoolClient, "query">;
 export interface Actor { id: number | null; name: string }
@@ -297,6 +298,10 @@ export function registerConsentLifecycle(app: Express) {
     app.post(path, ...guard, async (req, res) => {
       try {
         res.setHeader("Cache-Control", "no-store");
+        // Recovery files only exist to enable marketing exports, so they are locked with them.
+        if (path.includes("/marketing-recovery/") && isMarketingExportLocked(resolveInquiryEnvironment())) {
+          return res.status(403).json(MARKETING_EXPORT_LOCK);
+        }
         if (!(await getConsentLifecycleReady())) {
           return res.status(503).json({
             code: "consent_lifecycle_migration_required",

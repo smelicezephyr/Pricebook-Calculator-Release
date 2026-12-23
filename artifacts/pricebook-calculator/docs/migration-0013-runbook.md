@@ -8,6 +8,9 @@ triggers (https://docs.replit.com/features/data-and-storage/publish-database-cha
 guarantee lives in a trigger, so 0013 must be applied to each database explicitly. Until both triggers exist and are
 enabled, the app reports the schema as `partial`: marketing export, withdrawal, and privacy request writes return 503.
 
+**Production is now covered by [production-privacy-release-runbook.md](production-privacy-release-runbook.md)**, which
+supersedes the production and rollback sections below. Do not roll production back to a build without the export lock.
+
 Policy: [database-change-policy.md](database-change-policy.md). Never use a schema push to apply or "repair" 0013.
 
 ## Development (done)

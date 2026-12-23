@@ -4,6 +4,10 @@ Status: **applied to development** on 2026-12-23 (owner authorized; backup resto
 production.** Each persistent step needs explicit owner approval. Policy: [database-change-policy.md](database-change-policy.md).
 Future independent recovery design: [independent-suppression-recovery.md](independent-suppression-recovery.md).
 
+**Production:** follow [production-privacy-release-runbook.md](production-privacy-release-runbook.md). It replaces the
+production steps and the code-rollback guidance below: marketing export is locked there, and an earlier build must not
+be used as a production rollback target.
+
 ## Contents and dependencies
 Depends on the base schema and **0013** (its columns, `marketing_consent_suppressions` and both triggers), which in
 turn follows 0012. 0012 and 0013 are not modified. Requires PostgreSQL 11+ (`sha256()`).

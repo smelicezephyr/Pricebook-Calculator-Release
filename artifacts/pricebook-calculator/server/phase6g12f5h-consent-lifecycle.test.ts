@@ -17,6 +17,7 @@ import {
 } from "./salesInquiries";
 import { getConsentLifecycleReady } from "./consentLifecycle";
 import { marketingExportBody } from "./consentTestSupport";
+import { transform } from "esbuild";
 
 async function withApp(run: (api: Api) => Promise<void>) {
   await initializeBillingFoundation();
@@ -414,7 +415,7 @@ test("a declared restore blocks exports even when the database looks complete", 
     assert.equal((await api.admin("marketing-recovery/reconcile", { manifest, reason: "Checked", confirmReconciliation: true })).status, 200);
     assert.equal((await run(marketing(manifest))).status, 200);
     setInquiryEnvironmentForTests("production");
-    assert.equal(await code(await run(marketing(manifest))), "recovery_manifest_invalid", "files are environment bound");
+    assert.equal(await code(await run(marketing(manifest))), "production_marketing_export_locked");
   });
 });
 
@@ -544,4 +545,92 @@ test("0014 upgrades 0013 history, rolls back cleanly on failure, reruns safely, 
     assert.equal(rows.length, 4);
     await assert.rejects(() => pool.query(`DELETE FROM platform_audit_logs`));
   });
+});
+
+test("production refuses every marketing export path, for every role, and keeps operational reporting", async () => {
+  await withApp(async (api) => {
+    const { admin, base, headers } = api;
+    const run = exporter(api);
+    const manifest = await firstFile(api); // a perfectly valid development file must not help
+    const email = "prod-lock@example.invalid";
+    const id = await seed(email, { env: "production" });
+    setInquiryEnvironmentForTests("production");
+    const audits = async () => (await pool.query(`SELECT COUNT(*)::int n FROM platform_audit_logs WHERE action = 'sales_inquiries_exported'`)).rows[0].n;
+    const before = await audits();
+
+    for (const role of ["owner", "admin2"]) {
+      const as = { "x-test-role": role };
+      for (const body of [
+        { exportProfile: "marketing" }, marketing(manifest), { exportProfile: "marketing", junk: 1 },
+        { marketingConsent: "true" }, { marketingConsent: false }, { marketingConsent: "" }, { marketingConsent: null },
+        { exportProfile: "operational", marketingConsent: "opted_in", type: "all" },
+      ]) {
+        const res = await run(body, as);
+        assert.equal(res.status, 403, `${role} ${JSON.stringify(body)}`);
+        assert.equal(await code(res), "production_marketing_export_locked");
+        assert.equal(res.headers.get("content-disposition"), null);
+      }
+      for (const [path, body] of [
+        ["manifest", { startNewHistory: true, reason: "Production attempt" }],
+        ["reconcile", { manifest, reason: "Production attempt", confirmReconciliation: true }],
+        ["declare-restore", { reason: "Production attempt", confirmRestore: true }],
+      ] as const) {
+        assert.equal(await code(await admin(`marketing-recovery/${path}`, body, as)),
+          role === "owner" ? "production_marketing_export_locked" : "platform_owner_required", path);
+      }
+      for (const body of [{ exportProfile: "Marketing" }, { profile: "marketing" }, { marketing_consent: "true" }]) {
+        assert.equal((await run(body, as)).status, 400, JSON.stringify(body));
+      }
+    }
+    assert.equal(await audits(), before, "refused requests export nothing");
+
+    for (const role of ["owner", "admin2"]) {
+      const res = await run({ exportProfile: "operational", marketingConsent: "all" }, { "x-test-role": role });
+      assert.equal(res.status, 200, role);
+      assert.match(res.headers.get("content-disposition") ?? "", /operational-not-for-marketing/);
+      const [header, ...lines] = (await res.text()).split("\r\n");
+      assert.ok(header.includes("Usage Restriction (NOT FOR MARKETING USE)"));
+      assert.equal(/Marketing Consent|Consent Verification|eligib/i.test(header), false);
+      assert.ok(lines.some((l) => l.includes(email) && l.includes("Marketing use prohibited")));
+    }
+    assert.equal(await audits(), before + 2);
+
+    // Individual prospect screens keep consent visibility, and privacy actions still work.
+    const list = await (await fetch(`${base}/api/platform-admin/inquiries`, { headers: headers() })).json();
+    assert.equal(list.marketingExportLocked, true);
+    assert.equal(list.inquiries.find((r: any) => r.id === id).marketing_consent, true);
+    assert.equal((await admin(`inquiries/${id}/withdraw-marketing-consent`, { reason: "Opt out" })).status, 200);
+    assert.equal((await admin(`inquiries/${id}/marketing-reconsent`, reconsentBody(email))).status, 200);
+    assert.equal(await code(await run({ exportProfile: "marketing" })), "production_marketing_export_locked");
+
+    setInquiryEnvironmentForTests("development");
+    const dev = await (await fetch(`${base}/api/platform-admin/inquiries`, { headers: headers() })).json();
+    assert.equal(dev.marketingExportLocked, false);
+  });
+});
+
+test("the published build locks marketing export whatever the runtime settings say", async () => {
+  const build = fs.readFileSync(path.resolve(process.cwd(), "script/build.ts"), "utf8");
+  assert.match(build, /"process\.env\.NODE_ENV": '"production"'/);
+  const source = fs.readFileSync(path.resolve(process.cwd(), "server/marketingExportLock.ts"), "utf8");
+  const { code: built } = await transform(source, { loader: "ts", format: "cjs", define: { "process.env.NODE_ENV": '"production"' } });
+  const mod = { exports: {} as any };
+  new Function("module", "exports", "process", built)(mod, mod.exports, { env: { NODE_ENV: "development", REPLIT_DEPLOYMENT: "0" } });
+  assert.equal(mod.exports.isMarketingExportLocked("development"), true);
+});
+
+test("the production deployment script embeds the reviewed migrations byte for byte, and the check script only reads", () => {
+  const read = (file: string) => fs.readFileSync(path.resolve(process.cwd(), "migrations", file), "utf8");
+  const script = read("operator-only/production_0013_0014_deploy.sql");
+  for (const [tag, file] of [
+    ["$pbc_m0013$", "0013_phase6g12f5_prospect_privacy_controls.sql"],
+    ["$pbc_m0014$", "0014_phase6g12f5h_consent_lifecycle.sql"],
+  ]) {
+    assert.equal(script.split(`EXECUTE ${tag}`)[1].split(`${tag};`)[0], read(file), file);
+  }
+  assert.ok(script.indexOf("$pbc_m0013$") < script.indexOf("$pbc_m0014$"));
+  assert.match(script, /\nBEGIN;\nDO \$pbc_deploy\$[\s\S]*\$pbc_deploy\$;\nCOMMIT;\n$/);
+  const check = read("operator-only/production_0013_0014_verify.sql").replace(/--.*$/gm, "");
+  assert.equal((check.match(/;/g) ?? []).length, 1, "one statement");
+  assert.equal(/\b(insert|update|delete|alter|drop|create|truncate|grant)\b\s/i.test(check), false);
 });

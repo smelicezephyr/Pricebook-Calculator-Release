@@ -17,6 +17,7 @@ import {
   recordLifecycleEvent,
   registerConsentLifecycle,
 } from "./consentLifecycle";
+import { MARKETING_EXPORT_LOCK, isMarketingExportLocked } from "./marketingExportLock";
 import { PROVISIONAL_RETENTION_POLICY } from "@shared/retentionPolicy";
 
 export const PRIVACY_REQUEST_TYPES = [
@@ -296,7 +297,7 @@ function formatCsvInterval(raw: unknown): string {
 export function buildInquiriesCsv(
   rows: Array<Record<string, unknown>>,
   profile: "operational" | "marketing",
-  options: { includeMarketingConsent?: boolean } = {},
+  options: { includeMarketingConsent?: boolean; marketingLocked?: boolean } = {},
 ): string {
   const headers =
     profile === "marketing"
@@ -337,7 +338,9 @@ export function buildInquiriesCsv(
           "Additional Pro Tenants",
           "Requirements",
           "Operational Consent",
-          "Marketing Consent Record (NOT export eligibility)",
+          options.marketingLocked
+            ? "Usage Restriction (NOT FOR MARKETING USE)"
+            : "Marketing Consent Record (NOT export eligibility)",
           "Consent Recorded At (UTC)",
           "Disclosure Version",
           "Duplicate Count",
@@ -399,7 +402,9 @@ export function buildInquiriesCsv(
             r.additional_pro_tenants ?? 0,
             r.requirements ?? "",
             r.contact_consent ? "Yes" : "No",
-            options.includeMarketingConsent ? (r.marketing_consent ? "Yes" : "No") : "Platform Owner only",
+            options.marketingLocked
+              ? "Marketing use prohibited"
+              : options.includeMarketingConsent ? (r.marketing_consent ? "Yes" : "No") : "Platform Owner only",
             formatCsvIsoUtc(r.consent_recorded_at),
             r.disclosure_version ?? "",
             r.duplicate_submission_count ?? 0,
@@ -2952,6 +2957,7 @@ export function registerSalesInquiries(app: Express) {
         canManagePrivacyFulfillment: isOwner,
         privacySchemaReady,
         consentLifecycleReady,
+        marketingExportLocked: isMarketingExportLocked(environment),
         marketingRecoveryRequired: consentLifecycleReady ? Boolean(await getOpenRecoveryHold(pool, environment)) : false,
         marketingDisclosureVersion: PUBLIC_WAITLIST_DISCLOSURE_VERSION,
         provisionalRetentionPolicy: PROVISIONAL_RETENTION_POLICY,
@@ -3304,6 +3310,15 @@ export function registerSalesInquiries(app: Express) {
     try {
       res.setHeader("Cache-Control", "no-store");
       const environment = resolveInquiryEnvironment();
+      // Production hard lock: refused before any validation, record query or file generation.
+      const exportLocked = isMarketingExportLocked(environment);
+      if (exportLocked) {
+        const requested = (req.body ?? {}) as { exportProfile?: unknown; marketingConsent?: unknown };
+        if (requested.exportProfile === "marketing" ||
+            (requested.marketingConsent !== undefined && requested.marketingConsent !== "all")) {
+          return res.status(403).json(MARKETING_EXPORT_LOCK);
+        }
+      }
       const schema = z
         .object({
           exportProfile: z.enum(["operational", "marketing"]).default("operational"),
@@ -3420,7 +3435,7 @@ export function registerSalesInquiries(app: Express) {
         }
       }
 
-      const csv = buildInquiriesCsv(rows, d.exportProfile, { includeMarketingConsent: isOwner });
+      const csv = buildInquiriesCsv(rows, d.exportProfile, { includeMarketingConsent: isOwner, marketingLocked: exportLocked });
 
       // Record export activity in permanent platform_audit_logs WITHOUT storing any exported PII
       await pool.query(
