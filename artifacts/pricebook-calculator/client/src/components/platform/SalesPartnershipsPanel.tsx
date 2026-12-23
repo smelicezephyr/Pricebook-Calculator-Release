@@ -113,6 +113,37 @@ interface ProductionWaitlistReadiness {
   blockers: string[];
 }
 
+interface InquiryProtectionCapacityBucket {
+  used: number;
+  limit: number;
+  remaining: number;
+  resetsAt: string | null;
+}
+
+interface InquiryProtectionSummary {
+  environment: "development" | "production";
+  configuredMode: "trusted_proxy" | "ip_independent" | "unset" | "invalid";
+  effectiveMode: "trusted_proxy" | "ip_independent" | "unconfigured" | "invalid";
+  perIpProtectionActive: boolean;
+  thresholds: {
+    windowSeconds: number;
+    globalAttemptMax15m: number;
+    globalAcceptanceMax15m: number;
+    globalAcceptanceMaxHourly: number;
+    perEmailMax15m: number;
+    perIpMax15m: number | null;
+  };
+  capacity: {
+    globalAttempt15m: InquiryProtectionCapacityBucket;
+    globalAcceptance15m: InquiryProtectionCapacityBucket;
+    globalAcceptanceHourly: InquiryProtectionCapacityBucket;
+    activeThrottledEmailBuckets: number;
+  } | null;
+  readiness: ProductionWaitlistReadiness;
+  sharedCapacityLimitation: string | null;
+  abuseResponseGuidance: string;
+}
+
 interface AvailabilityAuditRow {
   id: number;
   actor_user_id: number | null;
@@ -139,6 +170,7 @@ interface InquiriesResponse {
   environment?: "development" | "production";
   canManageWaitlistAvailability?: boolean;
   productionReadiness?: ProductionWaitlistReadiness;
+  inquiryProtection?: InquiryProtectionSummary | null;
   availability?: WaitlistAvailability;
   availabilityAudit?: AvailabilityAuditRow[];
   counts?: {
@@ -696,6 +728,110 @@ export default function SalesPartnershipsPanel() {
                       billing, and production enforcement remain unchanged.
                     </span>
                   </label>
+
+                  {/* Concise Owner-Only Inquiry Protection & Live Aggregate Capacity (Phase 6G.12E.5) */}
+                  {q.data?.inquiryProtection && (() => {
+                    const p = q.data.inquiryProtection;
+                    const modeLabel =
+                      p.effectiveMode === "trusted_proxy"
+                        ? "Trusted Proxy"
+                        : p.effectiveMode === "ip_independent"
+                          ? "IP-Independent"
+                          : p.effectiveMode === "invalid"
+                            ? "Invalid (Fail-Closed)"
+                            : "Unconfigured";
+                    return (
+                      <div
+                        className="mt-3 rounded-lg border border-border bg-card p-3 space-y-2.5"
+                        data-testid="section-inquiry-protection"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-foreground">
+                            Inquiry Protection ({p.environment.toUpperCase()})
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className="rounded-full border border-border bg-muted px-2 py-0.5 text-[10px] font-semibold"
+                              data-testid="inquiry-protection-mode"
+                            >
+                              Mode: {modeLabel}
+                            </span>
+                            <span
+                              className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                p.perIpProtectionActive
+                                  ? "border-emerald-300 bg-emerald-50 text-emerald-900"
+                                  : "border-slate-300 bg-slate-100 text-slate-700"
+                              }`}
+                              data-testid="inquiry-protection-per-ip"
+                            >
+                              Per-IP Protection: {p.perIpProtectionActive ? "Active" : "Inactive"}
+                            </span>
+                            <span
+                              className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                p.readiness.ready
+                                  ? "border-emerald-300 bg-emerald-50 text-emerald-900"
+                                  : "border-amber-300 bg-amber-50 text-amber-900"
+                              }`}
+                              data-testid="inquiry-protection-readiness"
+                            >
+                              Gate A: {p.readiness.ready ? "Ready" : `${p.readiness.blockers.length} Blocker${p.readiness.blockers.length === 1 ? "" : "s"}`}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                          <div className="rounded-md bg-muted/40 p-2">
+                            <p className="text-muted-foreground">Global Attempts (15m)</p>
+                            <p className="font-semibold tabular-nums mt-0.5">
+                              {p.capacity ? `${p.capacity.globalAttempt15m.used} / ${p.thresholds.globalAttemptMax15m}` : `Limit: ${p.thresholds.globalAttemptMax15m}`}
+                            </p>
+                            {p.capacity?.globalAttempt15m.resetsAt && (
+                              <p className="text-[10px] text-muted-foreground">Resets {fmtDate(p.capacity.globalAttempt15m.resetsAt)}</p>
+                            )}
+                          </div>
+                          <div className="rounded-md bg-muted/40 p-2">
+                            <p className="text-muted-foreground">Global Accepted (15m)</p>
+                            <p className="font-semibold tabular-nums mt-0.5">
+                              {p.capacity ? `${p.capacity.globalAcceptance15m.used} / ${p.thresholds.globalAcceptanceMax15m}` : `Limit: ${p.thresholds.globalAcceptanceMax15m}`}
+                            </p>
+                            {p.capacity?.globalAcceptance15m.resetsAt && (
+                              <p className="text-[10px] text-muted-foreground">Resets {fmtDate(p.capacity.globalAcceptance15m.resetsAt)}</p>
+                            )}
+                          </div>
+                          <div className="rounded-md bg-muted/40 p-2">
+                            <p className="text-muted-foreground">Global Accepted (1h)</p>
+                            <p className="font-semibold tabular-nums mt-0.5">
+                              {p.capacity ? `${p.capacity.globalAcceptanceHourly.used} / ${p.thresholds.globalAcceptanceMaxHourly}` : `Limit: ${p.thresholds.globalAcceptanceMaxHourly}`}
+                            </p>
+                            {p.capacity?.globalAcceptanceHourly.resetsAt && (
+                              <p className="text-[10px] text-muted-foreground">Resets {fmtDate(p.capacity.globalAcceptanceHourly.resetsAt)}</p>
+                            )}
+                          </div>
+                          <div className="rounded-md bg-muted/40 p-2">
+                            <p className="text-muted-foreground">Per-Email Limit (15m)</p>
+                            <p className="font-semibold tabular-nums mt-0.5">
+                              {p.thresholds.perEmailMax15m} / 15m
+                            </p>
+                            {p.capacity && (
+                              <p className="text-[10px] text-muted-foreground">
+                                {p.capacity.activeThrottledEmailBuckets} throttled bucket{p.capacity.activeThrottledEmailBuckets === 1 ? "" : "s"}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        {p.sharedCapacityLimitation && (
+                          <p
+                            className="rounded-md border border-blue-200 bg-blue-50/70 px-2.5 py-1.5 text-[11px] text-blue-950"
+                            data-testid="inquiry-protection-shared-capacity-note"
+                          >
+                            {p.sharedCapacityLimitation}
+                          </p>
+                        )}
+                        <p className="text-[11px] text-muted-foreground">{p.abuseResponseGuidance}</p>
+                      </div>
+                    );
+                  })()}
                 </>
               ) : (
                 <p className="text-xs text-muted-foreground">

@@ -300,6 +300,35 @@ export const PUBLIC_WAITLIST_DISCLOSURE_VERSION = "2026-04-prelaunch-v1" as cons
 export const PRODUCTION_WAITLIST_OPEN_PHRASE = "OPEN PRODUCTION PUBLIC WAITLIST" as const;
 export const PRODUCTION_CANONICAL_INQUIRY_HOST = "pricebook-calc.com" as const;
 
+export type PublicInquiryRateLimitMode = "trusted_proxy" | "ip_independent";
+export type ResolvedRateLimitModeState =
+  | { configuredMode: "trusted_proxy"; valid: true; error: null }
+  | { configuredMode: "ip_independent"; valid: true; error: null }
+  | { configuredMode: "unset"; valid: true; error: null }
+  | { configuredMode: "invalid"; rawValue: string; valid: false; error: string };
+
+export function parsePublicInquiryRateLimitMode(
+  env: NodeJS.ProcessEnv = rateLimitEnvForTests ?? process.env,
+): ResolvedRateLimitModeState {
+  const raw = env.PUBLIC_INQUIRY_RATE_LIMIT_MODE;
+  if (raw === undefined || raw.trim() === "") {
+    return { configuredMode: "unset", valid: true, error: null };
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "trusted_proxy") {
+    return { configuredMode: "trusted_proxy", valid: true, error: null };
+  }
+  if (normalized === "ip_independent") {
+    return { configuredMode: "ip_independent", valid: true, error: null };
+  }
+  return {
+    configuredMode: "invalid",
+    rawValue: raw.trim(),
+    valid: false,
+    error: `Invalid PUBLIC_INQUIRY_RATE_LIMIT_MODE value '${raw.trim()}'. Supported explicit values are 'trusted_proxy' or 'ip_independent'.`,
+  };
+}
+
 export interface ProductionWaitlistReadiness {
   ready: boolean;
   blockers: string[];
@@ -329,11 +358,14 @@ export function isValidProductionRateLimitSecret(raw: string | undefined): boole
 
 /**
  * Server-authoritative Gate A readiness check for opening the PRODUCTION public waitlist.
- * Fails closed whenever dedicated 64-hex-char (32-byte) rate-limit secret, explicit proxy hop
- * configuration, or explicit production privacy/notification readiness verification is unresolved.
+ * Fails closed whenever dedicated 64-hex-char (32-byte) rate-limit secret, explicit network
+ * protection configuration (`trusted_proxy` with valid hops OR explicit `ip_independent` with
+ * full unweakened compensating controls), or explicit production privacy/notification readiness
+ * verification is unresolved.
+ * NEVER infers IP-independent approval from missing proxy configuration.
  */
 export function evaluateProductionWaitlistReadiness(
-  env: NodeJS.ProcessEnv = process.env,
+  env: NodeJS.ProcessEnv = rateLimitEnvForTests ?? process.env,
 ): ProductionWaitlistReadiness {
   const blockers: string[] = [];
   if (!isValidProductionRateLimitSecret(env.PUBLIC_INQUIRY_RATE_LIMIT_SECRET)) {
@@ -341,10 +373,60 @@ export function evaluateProductionWaitlistReadiness(
       "Dedicated PUBLIC_INQUIRY_RATE_LIMIT_SECRET (exact 64-character hex string representing 32 random bytes) is not configured.",
     );
   }
+
+  const modeState = parsePublicInquiryRateLimitMode(env);
   const proxyHopsRaw = env.PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS?.trim() ?? "";
-  if (!/^\d+$/.test(proxyHopsRaw) || Number(proxyHopsRaw) < 1 || Number(proxyHopsRaw) > 5) {
-    blockers.push("Explicit production PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS topology is not configured.");
+  const hasValidProxyHops =
+    /^\d+$/.test(proxyHopsRaw) && Number(proxyHopsRaw) >= 1 && Number(proxyHopsRaw) <= 5;
+
+  if (!modeState.valid) {
+    blockers.push(modeState.error);
+  } else if (modeState.configuredMode === "ip_independent") {
+    if (proxyHopsRaw !== "") {
+      blockers.push(
+        "Contradictory configuration: PUBLIC_INQUIRY_RATE_LIMIT_MODE=ip_independent cannot be combined with PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS.",
+      );
+    }
+    // Verify compensating controls cannot be silently weakened under IP-independent mode
+    try {
+      const cfg = getRateLimitConfig(env, "production");
+      if (cfg.windowSeconds < DEFAULT_RATE_WINDOW_SECONDS) {
+        blockers.push(
+          `IP-independent mode requires PUBLIC_INQUIRY_RATE_WINDOW_SECONDS >= ${DEFAULT_RATE_WINDOW_SECONDS} (15 minutes).`,
+        );
+      }
+      if (cfg.globalAttemptMax15m > DEFAULT_GLOBAL_ATTEMPT_MAX_15M) {
+        blockers.push(
+          `IP-independent mode requires PUBLIC_INQUIRY_GLOBAL_ATTEMPT_MAX_15M <= ${DEFAULT_GLOBAL_ATTEMPT_MAX_15M}.`,
+        );
+      }
+      if (cfg.globalMax15m > DEFAULT_GLOBAL_RATE_MAX_15M) {
+        blockers.push(
+          `IP-independent mode requires PUBLIC_INQUIRY_GLOBAL_MAX_15M <= ${DEFAULT_GLOBAL_RATE_MAX_15M}.`,
+        );
+      }
+      if (cfg.globalMaxHourly > DEFAULT_GLOBAL_RATE_MAX_HOURLY) {
+        blockers.push(
+          `IP-independent mode requires PUBLIC_INQUIRY_GLOBAL_MAX_HOURLY <= ${DEFAULT_GLOBAL_RATE_MAX_HOURLY}.`,
+        );
+      }
+      if (cfg.maxPerEmail > DEFAULT_RATE_MAX_PER_EMAIL) {
+        blockers.push(
+          `IP-independent mode requires PUBLIC_INQUIRY_RATE_MAX_PER_EMAIL <= ${DEFAULT_RATE_MAX_PER_EMAIL}.`,
+        );
+      }
+    } catch (err: any) {
+      blockers.push(
+        err?.message ?? "Invalid public inquiry rate-limit configuration under ip_independent mode.",
+      );
+    }
+  } else {
+    // Both explicit "trusted_proxy" and "unset" preserve existing Gate A trusted-proxy requirement
+    if (!hasValidProxyHops) {
+      blockers.push("Explicit production PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS topology is not configured.");
+    }
   }
+
   if (env.PRODUCTION_WAITLIST_READINESS_VERIFIED !== "true") {
     blockers.push(
       "Production privacy disclosure, retention policy, and notification policy readiness have not been explicitly verified.",
@@ -853,14 +935,27 @@ export function getRateLimitConfig(
       5000,
     );
 
+  const modeState = parsePublicInquiryRateLimitMode(env);
+  if (!modeState.valid) {
+    throw new RateLimitConfigError(modeState.error);
+  }
+  const rawHops = env.PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS;
+  const hasRawHops = rawHops !== undefined && rawHops.trim() !== "";
+  if (modeState.configuredMode === "ip_independent" && hasRawHops) {
+    throw new RateLimitConfigError(
+      "Contradictory configuration: PUBLIC_INQUIRY_RATE_LIMIT_MODE=ip_independent cannot be combined with PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS.",
+    );
+  }
+
   // In production, NEVER silently fall back to an assumed trusted proxy hop count.
   // Absent production configuration yields null (explicitly unconfigured).
   let trustedProxyHops: number | null;
-  if (rateLimitOverridesForTests?.trustedProxyHops !== undefined) {
+  if (modeState.configuredMode === "ip_independent") {
+    trustedProxyHops = null;
+  } else if (rateLimitOverridesForTests?.trustedProxyHops !== undefined) {
     trustedProxyHops = rateLimitOverridesForTests.trustedProxyHops;
   } else if (environment === "production") {
-    const rawHops = env.PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS;
-    if (rawHops === undefined || rawHops.trim() === "") {
+    if (!hasRawHops) {
       trustedProxyHops = null;
     } else {
       trustedProxyHops = parseBoundedIntConfig(
@@ -882,6 +977,7 @@ export function getRateLimitConfig(
   }
 
   return {
+    rateLimitMode: modeState.configuredMode,
     windowSeconds,
     maxPerIp,
     maxPerEmail,
@@ -1635,6 +1731,169 @@ function acknowledgmentForType(inquiryType: "founding_customer" | "enterprise" |
   return PARTNER_PUBLIC_ACK_MESSAGE;
 }
 
+// Bounded privacy-safe operational logging for rate-limit exhaustion & throttling (prevents per-request log flooding)
+const throttleLogState = new Map<string, { lastLoggedAtMs: number; suppressedCount: number }>();
+const THROTTLE_LOG_MIN_INTERVAL_MS = 60_000;
+
+function emitBoundedThrottleLog(
+  environment: InquiryEnvironment,
+  eventType: "global_attempt_limit_exhausted" | "global_acceptance_limit_exhausted" | "per_email_throttled",
+  mode: string,
+  retryAfterSeconds: number,
+  nowMs: number,
+) {
+  const key = `${environment}:${eventType}`;
+  const prev = throttleLogState.get(key);
+  if (prev && nowMs - prev.lastLoggedAtMs < THROTTLE_LOG_MIN_INTERVAL_MS) {
+    prev.suppressedCount += 1;
+    return;
+  }
+  const suppressedSinceLastLog = prev?.suppressedCount ?? 0;
+  throttleLogState.set(key, { lastLoggedAtMs: nowMs, suppressedCount: 0 });
+  console.warn(
+    `[SalesInquiries] ${eventType} (env=${environment}, mode=${mode}, retryAfterSeconds=${retryAfterSeconds}, suppressedSinceLastLog=${suppressedSinceLastLog}).`,
+  );
+}
+
+export interface InquiryProtectionSummary {
+  environment: InquiryEnvironment;
+  configuredMode: "trusted_proxy" | "ip_independent" | "unset" | "invalid";
+  effectiveMode: "trusted_proxy" | "ip_independent" | "unconfigured" | "invalid";
+  perIpProtectionActive: boolean;
+  thresholds: {
+    windowSeconds: number;
+    globalAttemptMax15m: number;
+    globalAcceptanceMax15m: number;
+    globalAcceptanceMaxHourly: number;
+    perEmailMax15m: number;
+    perIpMax15m: number | null;
+  };
+  capacity: {
+    globalAttempt15m: { used: number; limit: number; remaining: number; resetsAt: string | null };
+    globalAcceptance15m: { used: number; limit: number; remaining: number; resetsAt: string | null };
+    globalAcceptanceHourly: { used: number; limit: number; remaining: number; resetsAt: string | null };
+    activeThrottledEmailBuckets: number;
+  } | null;
+  readiness: ProductionWaitlistReadiness;
+  sharedCapacityLimitation: string | null;
+  abuseResponseGuidance: string;
+}
+
+/**
+ * Computes privacy-safe, owner-only Inquiry Protection summary & live aggregate capacity
+ * from existing durable `public_inquiry_rate_limits` buckets (zero schema changes, zero raw IPs/emails/secrets).
+ */
+export async function getInquiryProtectionSummary(
+  environment: InquiryEnvironment = resolveInquiryEnvironment(),
+  env: NodeJS.ProcessEnv = rateLimitEnvForTests ?? process.env,
+): Promise<InquiryProtectionSummary> {
+  const modeState = parsePublicInquiryRateLimitMode(env);
+  const readiness = evaluateProductionWaitlistReadiness(env);
+
+  let rateCfg: ReturnType<typeof getRateLimitConfig> | null = null;
+  try {
+    rateCfg = getRateLimitConfig(env, environment);
+  } catch {
+    rateCfg = null;
+  }
+
+  let effectiveMode: InquiryProtectionSummary["effectiveMode"];
+  if (!modeState.valid || !rateCfg) {
+    effectiveMode = "invalid";
+  } else if (modeState.configuredMode === "ip_independent") {
+    effectiveMode = "ip_independent";
+  } else if (rateCfg.trustedProxyHops !== null && rateCfg.trustedProxyHops >= 1) {
+    effectiveMode = "trusted_proxy";
+  } else {
+    effectiveMode = "unconfigured";
+  }
+
+  const perIpProtectionActive = effectiveMode === "trusted_proxy";
+  const thresholds = {
+    windowSeconds: rateCfg?.windowSeconds ?? DEFAULT_RATE_WINDOW_SECONDS,
+    globalAttemptMax15m: rateCfg?.globalAttemptMax15m ?? DEFAULT_GLOBAL_ATTEMPT_MAX_15M,
+    globalAcceptanceMax15m: rateCfg?.globalMax15m ?? DEFAULT_GLOBAL_RATE_MAX_15M,
+    globalAcceptanceMaxHourly: rateCfg?.globalMaxHourly ?? DEFAULT_GLOBAL_RATE_MAX_HOURLY,
+    perEmailMax15m: rateCfg?.maxPerEmail ?? DEFAULT_RATE_MAX_PER_EMAIL,
+    perIpMax15m: perIpProtectionActive ? (rateCfg?.maxPerIp ?? DEFAULT_RATE_MAX_PER_IP) : null,
+  };
+
+  let capacity: InquiryProtectionSummary["capacity"] = null;
+  try {
+    // Only query durable capacity buckets when HMAC secret is valid for this environment
+    const attemptKey = privacyHash("global", "attempt:15m", env, environment);
+    const accept15Key = privacyHash("global", "15m", env, environment);
+    const accept60Key = privacyHash("global", "60m", env, environment);
+    const nowMs = rateLimitNowFn();
+    const nowDate = new Date(nowMs);
+
+    const { rows: globalRows } = await pool.query<{
+      scope_key: string;
+      hit_count: number;
+      expires_at: Date;
+    }>(
+      `SELECT scope_key, hit_count, expires_at
+         FROM public_inquiry_rate_limits
+        WHERE environment = $1
+          AND scope_key = ANY($2::text[])
+          AND expires_at > $3
+        ORDER BY window_start DESC`,
+      [environment, [attemptKey, accept15Key, accept60Key], nowDate],
+    );
+
+    const byKey = new Map<string, { hit_count: number; expires_at: Date }>();
+    for (const r of globalRows) {
+      if (!byKey.has(r.scope_key)) byKey.set(r.scope_key, r);
+    }
+
+    const { rows: [emailRow] } = await pool.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt
+         FROM public_inquiry_rate_limits
+        WHERE environment = $1
+          AND scope_key <> ALL($2::text[])
+          AND expires_at > $3
+          AND hit_count >= $4`,
+      [environment, [attemptKey, accept15Key, accept60Key], nowDate, thresholds.perEmailMax15m],
+    );
+
+    const buildCap = (key: string, limit: number) => {
+      const row = byKey.get(key);
+      const used = Number(row?.hit_count ?? 0);
+      return {
+        used,
+        limit,
+        remaining: Math.max(0, limit - used),
+        resetsAt: row?.expires_at ? new Date(row.expires_at).toISOString() : null,
+      };
+    };
+
+    capacity = {
+      globalAttempt15m: buildCap(attemptKey, thresholds.globalAttemptMax15m),
+      globalAcceptance15m: buildCap(accept15Key, thresholds.globalAcceptanceMax15m),
+      globalAcceptanceHourly: buildCap(accept60Key, thresholds.globalAcceptanceMaxHourly),
+      activeThrottledEmailBuckets: Number(emailRow?.cnt ?? 0),
+    };
+  } catch {
+    capacity = null;
+  }
+
+  return {
+    environment,
+    configuredMode: modeState.configuredMode,
+    effectiveMode,
+    perIpProtectionActive,
+    thresholds,
+    capacity,
+    readiness,
+    sharedCapacityLimitation:
+      effectiveMode === "ip_independent"
+        ? "IP-independent mode does not track per-IP buckets or store source IP hashes. All visitors share the global 15-minute and hourly capacity ceilings; a sustained flood can temporarily exhaust shared capacity until the window resets."
+        : null,
+    abuseResponseGuidance:
+      "If sustained abuse exhausts shared capacity, the canonical Platform Owner can immediately close the global public waitlist (no confirmation phrase required to close) and, if needed for future high-volume launches, add managed-edge WAF/rate limiting.",
+  };
+}
+
 export function registerSalesInquiries(app: Express) {
   // Public signed-out inquiry capture (Founding Customer Waitlist, Enterprise & Consultant Partner)
   // NEVER creates accounts, workspaces, tenants, allocations, subscriptions, Stripe objects, or real emails.
@@ -1758,6 +2017,13 @@ export function registerSalesInquiries(app: Express) {
           nowMs,
         });
         if (!attemptRate.allowed) {
+          emitBoundedThrottleLog(
+            environment,
+            "global_attempt_limit_exhausted",
+            rateCfg.rateLimitMode,
+            attemptRate.retryAfterSeconds,
+            nowMs,
+          );
           res.setHeader("Retry-After", String(attemptRate.retryAfterSeconds));
           return res.status(429).json({
             code: "rate_limited",
@@ -1774,34 +2040,38 @@ export function registerSalesInquiries(app: Express) {
 
       // 9. Individual secondary per-IP rate limit (5 / 15m, IPv4 & IPv6 /64) BEFORE global acceptance capacity:
       // Requests rejected here NEVER consume global accepted-inquiry capacity (30/15m or 90/hr).
-      const ipAssessment = assessTrustedClientIp(req, rateCfg.trustedProxyHops, environment);
+      // In explicit `ip_independent` mode: DO NOT use forwarded addresses, DO NOT create per-IP buckets,
+      // DO NOT persist source IP hashes, and DO NOT emit proxy degradation warnings.
       let ipScopeKey: string | null = null;
-      if (ipAssessment.rateLimitBucketKeyInput) {
-        ipScopeKey = privacyHash("ip", ipAssessment.rateLimitBucketKeyInput, activeEnv, environment);
-        try {
-          const ipRate = await consumeDurableRateBucket({
-            scopeKey: ipScopeKey,
-            environment,
-            maxHits: rateCfg.maxPerIp,
-            windowSeconds: rateCfg.windowSeconds,
-            nowMs,
-          });
-          if (!ipRate.allowed) {
-            res.setHeader("Retry-After", String(ipRate.retryAfterSeconds));
-            return res.status(429).json({
-              code: "rate_limited",
-              message: "Too many requests right now. Please wait a few minutes and try again.",
+      if (rateCfg.rateLimitMode !== "ip_independent") {
+        const ipAssessment = assessTrustedClientIp(req, rateCfg.trustedProxyHops, environment);
+        if (ipAssessment.rateLimitBucketKeyInput) {
+          ipScopeKey = privacyHash("ip", ipAssessment.rateLimitBucketKeyInput, activeEnv, environment);
+          try {
+            const ipRate = await consumeDurableRateBucket({
+              scopeKey: ipScopeKey,
+              environment,
+              maxHits: rateCfg.maxPerIp,
+              windowSeconds: rateCfg.windowSeconds,
+              nowMs,
+            });
+            if (!ipRate.allowed) {
+              res.setHeader("Retry-After", String(ipRate.retryAfterSeconds));
+              return res.status(429).json({
+                code: "rate_limited",
+                message: "Too many requests right now. Please wait a few minutes and try again.",
+              });
+            }
+          } catch {
+            res.setHeader("Retry-After", "60");
+            return res.status(503).json({
+              code: "rate_limit_unavailable",
+              message: "Public inquiries are temporarily unavailable. Please try again shortly.",
             });
           }
-        } catch {
-          res.setHeader("Retry-After", "60");
-          return res.status(503).json({
-            code: "rate_limit_unavailable",
-            message: "Public inquiries are temporarily unavailable. Please try again shortly.",
-          });
+        } else {
+          emitBoundedIpResolutionDiagnostic(environment, ipAssessment);
         }
-      } else {
-        emitBoundedIpResolutionDiagnostic(environment, ipAssessment);
       }
 
       // 10. Individual durable per-target-email rate limit (3 / 15m) BEFORE global acceptance capacity:
@@ -1822,6 +2092,13 @@ export function registerSalesInquiries(app: Express) {
           nowMs,
         });
         if (!targetRate.allowed) {
+          emitBoundedThrottleLog(
+            environment,
+            "per_email_throttled",
+            rateCfg.rateLimitMode,
+            targetRate.retryAfterSeconds,
+            nowMs,
+          );
           res.setHeader("Retry-After", String(targetRate.retryAfterSeconds));
           return res.status(429).json({
             code: "rate_limited",
@@ -1931,6 +2208,13 @@ export function registerSalesInquiries(app: Express) {
           },
         });
         if (!txResult.allowed) {
+          emitBoundedThrottleLog(
+            environment,
+            "global_acceptance_limit_exhausted",
+            rateCfg.rateLimitMode,
+            txResult.retryAfterSeconds,
+            nowMs,
+          );
           res.setHeader("Retry-After", String(txResult.retryAfterSeconds));
           return res.status(429).json({
             code: "rate_limited",
@@ -2010,10 +2294,13 @@ export function registerSalesInquiries(app: Express) {
           ORDER BY a.id DESC
           LIMIT 25`,
       );
+      const isOwner = Boolean(req.user?.isPlatformOwner);
+      const inquiryProtection = isOwner ? await getInquiryProtectionSummary() : null;
       return res.json({
         availability,
-        canManageWaitlistAvailability: Boolean(req.user?.isPlatformOwner),
+        canManageWaitlistAvailability: isOwner,
         productionReadiness: evaluateProductionWaitlistReadiness(),
+        inquiryProtection,
         audit,
       });
     } catch {
@@ -2111,6 +2398,14 @@ export function registerSalesInquiries(app: Express) {
               [nextValue],
             );
 
+            const protectionAudit = await getInquiryProtectionSummary(environment);
+            const protectionSnapshot = {
+              configuredMode: protectionAudit.configuredMode,
+              effectiveMode: protectionAudit.effectiveMode,
+              perIpProtectionActive: protectionAudit.perIpProtectionActive,
+              thresholds: protectionAudit.thresholds,
+            };
+
             await billingAudit(
               client,
               req.user?.id ?? null,
@@ -2118,7 +2413,7 @@ export function registerSalesInquiries(app: Express) {
               null,
               parsed.data.reason,
               { publicWaitlistOpen: previousValue, environment },
-              { publicWaitlistOpen: nextValue, environment },
+              { publicWaitlistOpen: nextValue, environment, inquiryProtection: protectionSnapshot },
             );
 
             const { rows: [platAudit] } = await client.query<{ id: number }>(
@@ -2134,6 +2429,7 @@ export function registerSalesInquiries(app: Express) {
                   environment,
                   previousPublicWaitlistOpen: previousValue,
                   newPublicWaitlistOpen: nextValue,
+                  inquiryProtection: protectionSnapshot,
                   otherCommercialFlags: {
                     publicRegistrationOpen: current.public_registration_open === true,
                     customerCheckoutEnabled: current.customer_checkout_enabled === true,
@@ -2376,10 +2672,13 @@ export function registerSalesInquiries(app: Express) {
       });
 
       const c = countsRes.rows[0] ?? { total: 0, founding_customer: 0, enterprise: 0, consultant_partner: 0 };
+      const isOwner = Boolean(req.user?.isPlatformOwner);
+      const inquiryProtection = isOwner ? await getInquiryProtectionSummary(environment) : null;
       return res.json({
         environment,
-        canManageWaitlistAvailability: Boolean(req.user?.isPlatformOwner),
+        canManageWaitlistAvailability: isOwner,
         productionReadiness: evaluateProductionWaitlistReadiness(),
+        inquiryProtection,
         availability,
         availabilityAudit: availabilityAuditRes.rows,
         counts: {
