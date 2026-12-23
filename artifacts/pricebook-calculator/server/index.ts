@@ -30,6 +30,7 @@ import {registerStripeBilling} from "./stripeBillingRoutes";
 import {createWebhookTrace} from "./webhookTrace";
 import { registerInvitationEntry, registerInvitationAcceptance, registerWorkspaceTeam } from "./invitationRoutes";
 import { pushQueue } from "./pushQueue";
+import { registerApiNotFoundHandler } from "./apiNotFound";
 
 const app = express();
 const httpServer = createServer(app);
@@ -223,6 +224,10 @@ app.use((req, res, next) => {
   registerCustomerBilling(app);
   registerStripeBilling(app,"customer");
   await registerRoutes(httpServer, app);
+
+  // Explicit /api 404 catch-all registered after all legitimate API routes and BEFORE
+  // production static-file or development Vite SPA fallback middleware.
+  registerApiNotFoundHandler(app);
 
   app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
     const status = err.status || err.statusCode || 500;

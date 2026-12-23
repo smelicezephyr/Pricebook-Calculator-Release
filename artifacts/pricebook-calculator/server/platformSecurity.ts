@@ -1,8 +1,8 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { getAuth } from "@clerk/express";
 import type { RequestHandler } from "express";
 import type { PoolClient } from "pg";
 import { pool } from "./db";
+import { getSafeClerkAuth } from "./clerkAuth";
 
 declare module "express-session" {
   interface SessionData {
@@ -25,7 +25,16 @@ export async function audit(client: Pick<PoolClient, "query">, actor: number | n
 export const refreshPlatformIdentity: RequestHandler = async (req, _res, next) => {
   try {
     if (!req.user) return next();
-    const auth = getAuth(req);
+    const auth = getSafeClerkAuth(req);
+    // Never grant platform access from a stale Clerk-backed req.user when Clerk auth is null/expired/mismatched
+    if (
+      req.user.clerkUserId &&
+      auth.status !== "unavailable" &&
+      (!auth.userId || auth.userId !== req.user.clerkUserId)
+    ) {
+      req.user = undefined;
+      return next();
+    }
     const bootstrap = process.env.PLATFORM_BOOTSTRAP_CLERK_USER_ID;
     if (bootstrap && /^user_[A-Za-z0-9]+$/.test(bootstrap) && auth.userId === bootstrap) {
       const client = await pool.connect();
@@ -104,7 +113,7 @@ export const platformCsrf: RequestHandler = (req, res, next) => {
 export function csrfToken() { return randomBytes(32).toString("hex"); }
 
 export const requireRecentSignIn: RequestHandler = (req, res, next) => {
-  const claims = getAuth(req)?.sessionClaims as { fva?: unknown; auth_time?: unknown } | null | undefined;
+  const claims = getSafeClerkAuth(req).sessionClaims as { fva?: unknown; auth_time?: unknown } | null | undefined;
   const fvaFirst = Array.isArray(claims?.fva) ? claims.fva[0] : undefined;
   const recentlyVerified =
     typeof fvaFirst === "number" && Number.isFinite(fvaFirst) && fvaFirst >= 0 && fvaFirst <= 10;

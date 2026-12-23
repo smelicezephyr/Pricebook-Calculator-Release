@@ -4,7 +4,7 @@ import { isIP } from "node:net";
 import { z } from "zod";
 import { pool } from "./db";
 import { billingAudit } from "./billingState";
-import { getAuth } from "@clerk/express";
+import { getSafeClerkAuth } from "./clerkAuth";
 import { platformCsrf, requirePlatformOwner, requireRecentSignIn, requireSuperAdmin } from "./platformSecurity";
 import { scheduleNotification } from "./notificationService";
 
@@ -120,7 +120,7 @@ export function isConsequentialFoundingTransition(fromStage: FoundingPipelineSta
 
 export function hasRecentClerkSignIn(req: Request): boolean {
   try {
-    const claims = getAuth(req)?.sessionClaims as { fva?: unknown; auth_time?: unknown } | null | undefined;
+    const claims = getSafeClerkAuth(req).sessionClaims as { fva?: unknown; auth_time?: unknown } | null | undefined;
     const fvaFirst = Array.isArray(claims?.fva) ? claims.fva[0] : undefined;
     const recentlyVerified =
       typeof fvaFirst === "number" && Number.isFinite(fvaFirst) && fvaFirst >= 0 && fvaFirst <= 10;

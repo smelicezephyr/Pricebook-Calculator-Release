@@ -1,5 +1,6 @@
 import type { Express, RequestHandler } from "express";
-import { clerkClient, getAuth } from "@clerk/express";
+import { clerkClient } from "@clerk/express";
+import { getSafeClerkAuth } from "./clerkAuth";
 import nodemailer from "nodemailer";
 import { pool } from "./db";
 import { workspaceEntitlements } from "./billingState";
@@ -50,7 +51,7 @@ export function registerInvitationAcceptance(app: Express) {
     res.json({workspaceName:invite.workspace_name,expiresAt:invite.expires_at});
   }));
   app.post("/api/invitations/accept",requireSameOrigin,route(async(req,res)=>{
-    const auth=getAuth(req);
+    const auth=getSafeClerkAuth(req);
     if(!req.user || !auth.userId || auth.userId!==req.user.clerkUserId)
       return res.status(401).json({message:"Sign in through the existing Clerk authentication to accept."});
     if(!req.session.pendingWorkspaceInvite) {
