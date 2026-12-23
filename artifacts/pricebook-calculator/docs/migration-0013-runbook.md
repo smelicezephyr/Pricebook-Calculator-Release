@@ -8,18 +8,28 @@ triggers (https://docs.replit.com/features/data-and-storage/publish-database-cha
 guarantee lives in a trigger, so 0013 must be applied to each database explicitly. Until both triggers exist and are
 enabled, the app reports the schema as `partial`: marketing export, withdrawal, and privacy request writes return 503.
 
-## Order
-1. Back up the target database (snapshot or `pg_dump`).
-2. Preflight: `tsx script/check-audit-schema-compat.ts --db`; record `sales_inquiries` row counts, including
-   `marketing_consent = true` and `consent_recorded_at IS NULL`.
-3. Apply to **development**:
-   `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f migrations/0013_phase6g12f5_prospect_privacy_controls.sql`
-4. Apply the same file to **production, before publishing**, using the operator method used for migration 0012.
-   The migration is additive, so the currently published app keeps working, and the trigger starts protecting at once.
-5. Publish. The publish database diff should show no privacy changes. **Stop if it proposes dropping anything.**
-6. Verify (read-only): Platform Admin reports `privacySchemaReady: true`; row counts and consent values from step 2
-   are unchanged; both triggers are enabled:
-   `SELECT tgname, tgenabled FROM pg_trigger WHERE tgname IN ('trg_sales_inquiries_marketing_suppression','trg_marketing_consent_suppressions_no_delete');`
+Policy: [database-change-policy.md](database-change-policy.md). Never use a schema push to apply or "repair" 0013.
+
+## Development (done)
+Applied with `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f <file>` after a restore-tested dump.
+
+## Production (needs explicit owner authorization; do this before publishing)
+1. **Recovery:** in the Database pane, confirm the production point-in-time recovery window
+   (https://docs.replit.com/features/data-and-storage/data-recovery) and note the current time.
+2. **Preflight (read-only):** record counts for `sales_inquiries` (total, `marketing_consent = true`,
+   `consent_recorded_at IS NULL`), `sales_inquiry_audit`, and the audit log tables; check the audit triggers below.
+3. **Apply:** production database, My Data, Enable Editing, SQL console, run
+   `migrations/0013_phase6g12f5_prospect_privacy_controls.sql`, then turn editing off
+   (https://docs.replit.com/features/data-and-storage/work-with-your-data). Replit does not document whether the
+   console runs a script in one transaction. The file is safe to rerun after a partial failure.
+4. **Verify:** the same counts are unchanged, and all four triggers show `tgenabled = 'O'`:
+   `SELECT tgname, tgenabled FROM pg_trigger WHERE tgname IN ('trg_sales_inquiries_marketing_suppression','trg_marketing_consent_suppressions_no_delete','trg_platform_audit_logs_immutable','trg_billing_audit_logs_immutable');`
+5. **Publish.** Review the proposed database changes. **Stop if anything would be dropped.**
+6. Platform Admin then reports `privacySchemaReady: true` (the previously published build cannot report it).
+
+How migration 0012 was applied to production is not recorded here; do not rely on it as a precedent.
+Until both new triggers exist and are enabled, the app reports `partial`: marketing export, withdrawal, and
+privacy request writes return 503.
 
 ## Rollback rules
 - **Code rollback with the 0013 triggers in place:** suppression holds for existing and new records, including writes

@@ -1,17 +1,16 @@
 import { defineConfig } from "drizzle-kit";
-import { assertSafeDatabaseTarget } from "./server/testDbGuard";
+import { assertSchemaPushTarget } from "./server/testDbGuard";
 
-if (!process.env.DATABASE_URL) {
-  throw new Error("DATABASE_URL, ensure the database is provisioned");
-}
-
-assertSafeDatabaseTarget(process.env.DATABASE_URL);
+// drizzle-kit is permitted ONLY against disposable regression-test databases. This ORM schema is
+// incomplete: a push elsewhere would drop tables, columns, and protections owned by SQL migrations.
+// Fails closed before any connection is opened. See docs/database-change-policy.md
+assertSchemaPushTarget(process.env.DATABASE_URL);
 
 export default defineConfig({
   out: "./migrations",
   schema: ["./shared/schema.ts", "./shared/billingSchema.ts"],
   dialect: "postgresql",
   dbCredentials: {
-    url: process.env.DATABASE_URL,
+    url: process.env.DATABASE_URL!,
   },
 });

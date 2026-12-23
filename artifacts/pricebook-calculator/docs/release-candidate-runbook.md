@@ -1,5 +1,8 @@
 # Pricebook Calculator — Release Candidate Migration & Rollback Runbook
 
+> All database changes follow [database-change-policy.md](database-change-policy.md). This runbook covers
+> migrations 0001–0010 only; see the later numbered files and [migration-0013-runbook.md](migration-0013-runbook.md).
+
 ## 1. Authorized Migration Sequence & SHA-256 Checksums
 
 Apply additive migrations in exact numerical order against the target PostgreSQL database **only after explicit owner authorization**:

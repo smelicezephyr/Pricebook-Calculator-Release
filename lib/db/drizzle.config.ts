@@ -1,14 +1,5 @@
-import { defineConfig } from "drizzle-kit";
-import path from "path";
-
-if (!process.env.DATABASE_URL) {
-  throw new Error("DATABASE_URL, ensure the database is provisioned");
-}
-
-export default defineConfig({
-  schema: path.join(__dirname, "./src/schema/index.ts"),
-  dialect: "postgresql",
-  dbCredentials: {
-    url: process.env.DATABASE_URL,
-  },
-});
+// Schema synchronization is permanently disabled for this package: its schema is empty, so a push
+// would drop every table. See artifacts/pricebook-calculator/docs/database-change-policy.md
+throw new Error(
+  "drizzle-kit is disabled for @workspace/db. Use reviewed, numbered SQL migrations.",
+);

@@ -349,6 +349,27 @@ export function assertSafeDatabaseTarget(
 }
 
 /**
+ * Guard for schema synchronization (drizzle-kit). Unlike assertSafeDatabaseTarget, there is no
+ * "application" pass-through: every target that is not a fully identified disposable test
+ * database (isolation markers, run id, approved host, per-run database AND role) is rejected.
+ * Purely static, so it runs before any network connection.
+ */
+export function assertSchemaPushTarget(
+  databaseUrl: string | undefined = process.env.DATABASE_URL,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  // An empty string (not undefined) stops the validator falling back to env.DATABASE_URL.
+  const res = validateDisposableTestDatabaseConfig({ databaseUrl: databaseUrl ?? "", env });
+  if (!res.ok) {
+    throw new TestDatabaseGuardError("SCHEMA_PUSH_BLOCKED", [
+      "Schema push is disabled for persistent and unrecognized databases.",
+      "Apply reviewed, numbered SQL migrations instead (docs/database-change-policy.md).",
+      ...res.reasons,
+    ]);
+  }
+}
+
+/**
  * Validates that a cleanup target positively belongs to the current test run
  * BEFORE issuing DROP DATABASE or DROP ROLE.
  */

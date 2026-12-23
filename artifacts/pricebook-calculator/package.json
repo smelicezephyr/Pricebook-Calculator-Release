@@ -8,7 +8,7 @@
     "build": "tsx script/build.ts",
     "start": "NODE_ENV=production node dist/index.cjs",
     "check": "tsc",
-    "db:push": "drizzle-kit push",
+    "test:schema-safety": "tsx --test server/schema-sync-safety.test.ts",
     "test:safety": "tsx script/run-regression-tests.ts --safety-only --concurrency=1",
     "test:founding": "tsx script/run-regression-tests.ts --suite=phase6b-founding-and-stripe.test.ts --concurrency=1",
     "test:regression": "tsx script/run-regression-tests.ts"

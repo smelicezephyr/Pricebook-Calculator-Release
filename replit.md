@@ -8,7 +8,7 @@ _Replace the heading above with the project's name, and this line with one sente
 - `pnpm run typecheck` — full typecheck across all packages
 - `pnpm run build` — typecheck + build all packages
 - `pnpm --filter @workspace/api-spec run codegen` — regenerate API hooks and Zod schemas from the OpenAPI spec
-- `pnpm --filter @workspace/db run push` — push DB schema changes (dev only)
+- Database changes: numbered SQL migrations only (see "Database changes"). Schema push is disabled.
 - Required env: `DATABASE_URL` — Postgres connection string
 
 ## Stack
@@ -19,6 +19,18 @@ _Replace the heading above with the project's name, and this line with one sente
 - Validation: Zod (`zod/v4`), `drizzle-zod`
 - API codegen: Orval (from OpenAPI spec)
 - Build: esbuild (CJS bundle)
+
+## Database changes
+
+Mandatory for everyone, including agents. Full policy: `artifacts/pricebook-calculator/docs/database-change-policy.md`.
+
+- Reviewed, numbered SQL files in `artifacts/pricebook-calculator/migrations/` are the only authoritative way to change the database.
+- Never synchronize an incomplete ORM schema against a persistent database, and never use force-push schema commands.
+- Never automatically approve destructive schema changes. Preserve manually managed triggers, functions, indexes, constraints and audit protections.
+- Verify the target and prepare recovery before any persistent migration; validate on disposable databases first.
+- Production requires separate owner authorization. Review every database change Publish proposes.
+- `scripts/post-merge.sh` must not touch a database.
+- Never include `.local/db-backups` (private dumps) in source archives, downloads, remixes or shares.
 
 ## Where things live
 
