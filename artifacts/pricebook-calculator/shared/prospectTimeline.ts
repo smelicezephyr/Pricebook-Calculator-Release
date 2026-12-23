@@ -18,7 +18,7 @@ export interface ProspectAuditEntryInput {
 
 export interface ProspectTimelineEvent {
   key: string;
-  kind: "stage_transition" | "internal_note" | "duplicate_summary" | "initial_submission";
+  kind: "stage_transition" | "internal_note" | "privacy_action" | "duplicate_summary" | "initial_submission";
   timestampIso: string;
   timestampMs: number;
   sortOrderId: number;
@@ -30,7 +30,14 @@ export interface ProspectTimelineEvent {
   disclosureVersion?: string | null;
 }
 
+const PRIVACY_AUDIT_ACTIONS = new Set([
+  "marketing_consent_withdrawn",
+  "privacy_request_recorded",
+  "privacy_request_updated",
+]);
+
 const KIND_TIE_PRIORITY: Record<ProspectTimelineEvent["kind"], number> = {
+  privacy_action: 5,
   internal_note: 4,
   stage_transition: 3,
   duplicate_summary: 2,
@@ -86,9 +93,10 @@ export function buildProspectTimelineNewestFirst(
   for (const entry of auditEntries) {
     if (entry.inquiry_id !== inquiry.id) continue;
     const isNote = entry.new_status === "note_added";
+    const isPrivacy = PRIVACY_AUDIT_ACTIONS.has(entry.new_status);
     events.push({
       key: `audit:${entry.id}`,
-      kind: isNote ? "internal_note" : "stage_transition",
+      kind: isNote ? "internal_note" : isPrivacy ? "privacy_action" : "stage_transition",
       timestampIso: entry.created_at,
       timestampMs: parseMs(entry.created_at),
       sortOrderId: entry.id,

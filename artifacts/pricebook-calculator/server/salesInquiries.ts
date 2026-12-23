@@ -7,6 +7,41 @@ import { billingAudit } from "./billingState";
 import { getSafeClerkAuth } from "./clerkAuth";
 import { platformCsrf, requirePlatformOwner, requireRecentSignIn, requireSuperAdmin } from "./platformSecurity";
 import { scheduleNotification } from "./notificationService";
+import { PROVISIONAL_RETENTION_POLICY } from "@shared/retentionPolicy";
+
+export const PRIVACY_REQUEST_TYPES = [
+  "access",
+  "correction",
+  "marketing_withdrawal",
+  "inquiry_withdrawal",
+  "personal_data_deletion",
+] as const;
+export type PrivacyRequestType = (typeof PRIVACY_REQUEST_TYPES)[number];
+
+export const PRIVACY_REQUEST_STATUSES = [
+  "received",
+  "verification_pending",
+  "verified",
+  "in_progress",
+  "completed",
+  "declined",
+] as const;
+export type PrivacyRequestStatus = (typeof PRIVACY_REQUEST_STATUSES)[number];
+
+export async function hasProspectPrivacySchema(): Promise<boolean> {
+  const { rows } = await pool.query<{ ok: boolean }>(
+    `SELECT (
+       to_regclass('public.prospect_privacy_requests') IS NOT NULL
+       AND EXISTS (
+         SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'sales_inquiries'
+            AND column_name = 'marketing_consent_withdrawn_at'
+       )
+     ) AS ok`,
+  );
+  return Boolean(rows[0]?.ok);
+}
 
 export const INQUIRY_STATUSES = [
   "new",
@@ -2172,6 +2207,8 @@ export function registerSalesInquiries(app: Express) {
                  now(), $20,
                  $21, $22, $23, $24
                )
+               -- Duplicate submissions ONLY increment duplicate counters; they NEVER overwrite
+               -- original consent evidence, disclosure_version, or silently restore withdrawn marketing_consent.
                ON CONFLICT (environment, dedup_hash)
                DO UPDATE SET
                  duplicate_submission_count = sales_inquiries.duplicate_submission_count + 1,
@@ -2580,7 +2617,14 @@ export function registerSalesInquiries(app: Express) {
         q: req.query.q,
       });
 
-      const [rowsRes, auditRes, countsRes, stageRowsRes, enrollmentsRes, availability, availabilityAuditRes] =
+      const privacySchemaReady = await hasProspectPrivacySchema();
+      const privacySelectCols = privacySchemaReady
+        ? `, original_marketing_consent, marketing_consent_withdrawn_at,
+                     marketing_consent_withdrawn_by_user_id, marketing_consent_withdrawn_by_name,
+                     marketing_consent_withdrawal_reason`
+        : ``;
+
+      const [rowsRes, auditRes, countsRes, stageRowsRes, enrollmentsRes, availability, availabilityAuditRes, privacyReqRes] =
         await Promise.all([
           pool.query(
             `SELECT id, environment, inquiry_type, status, first_name, last_name, business_email,
@@ -2591,7 +2635,7 @@ export function registerSalesInquiries(app: Express) {
                     contact_consent, marketing_consent, consent_recorded_at, disclosure_version,
                     duplicate_submission_count, last_duplicate_at,
                     qualification_status, campaign_id, campaign_version_id,
-                    linked_workspace_id, linked_subscription_id, created_at, updated_at
+                    linked_workspace_id, linked_subscription_id, created_at, updated_at${privacySelectCols}
                FROM sales_inquiries
                ${clause}
               ORDER BY created_at DESC
@@ -2631,6 +2675,17 @@ export function registerSalesInquiries(app: Express) {
               ORDER BY a.id DESC
               LIMIT 20`,
           ),
+          privacySchemaReady
+            ? pool.query(
+                `SELECT id, inquiry_id, environment, request_type, status, requested_at,
+                        completed_at, actor_user_id, actor_name, reason, created_at, updated_at
+                   FROM prospect_privacy_requests
+                  WHERE environment = $1
+                  ORDER BY created_at DESC, id DESC
+                  LIMIT 500`,
+                [environment],
+              )
+            : Promise.resolve({ rows: [] as Array<Record<string, unknown>> }),
         ]);
 
       const stageCounts = {
@@ -2677,6 +2732,9 @@ export function registerSalesInquiries(app: Express) {
       return res.json({
         environment,
         canManageWaitlistAvailability: isOwner,
+        canManagePrivacyFulfillment: isOwner,
+        privacySchemaReady,
+        provisionalRetentionPolicy: PROVISIONAL_RETENTION_POLICY,
         productionReadiness: evaluateProductionWaitlistReadiness(),
         inquiryProtection,
         availability,
@@ -2690,6 +2748,7 @@ export function registerSalesInquiries(app: Express) {
         pipelineMetrics: stageCounts,
         inquiries: enrichedInquiries,
         audit: auditRes.rows,
+        privacyRequests: privacyReqRes.rows,
       });
     } catch {
       return res.status(500).json({ message: "Unable to load Sales & Partnerships inquiries." });
@@ -3034,12 +3093,15 @@ export function registerSalesInquiries(app: Express) {
         q: d.q,
       });
 
-      // Unconditional server-side consent enforcement for Marketing-Safe exports (Phase 6G.11C Section 5):
-      // ONLY records with explicit affirmative marketing_consent IS TRUE may be exported.
+      // Unconditional server-side consent enforcement for Marketing-Safe exports (Phase 6G.11C Section 5 & Phase 6G.12F.5):
+      // ONLY records with explicit affirmative marketing_consent IS TRUE and no recorded marketing withdrawal may be exported.
       // Conflicting filters (e.g. marketingConsent=false) intersect rather than broaden the set (returning 0 rows).
+      const privacySchemaReady = await hasProspectPrivacySchema();
       const effectiveClause =
         d.exportProfile === "marketing"
-          ? `${clause} AND marketing_consent IS TRUE`
+          ? privacySchemaReady
+            ? `${clause} AND marketing_consent IS TRUE AND marketing_consent_withdrawn_at IS NULL`
+            : `${clause} AND marketing_consent IS TRUE`
           : clause;
       const auditedScope =
         d.exportProfile === "marketing"
@@ -3093,4 +3155,347 @@ export function registerSalesInquiries(app: Express) {
       return res.status(500).json({ message: "Unable to export inquiries." });
     }
   });
+
+  // Canonical Platform Owner: Idempotent, environment-scoped Marketing Consent Withdrawal (Phase 6G.12F.5 Part B.1)
+  // - Sets marketing_consent = FALSE, records withdrawal timestamp & actor.
+  // - Preserves original consent evidence (original_marketing_consent, consent_recorded_at, disclosure_version).
+  // - Preserves inquiry history and operational contact_consent.
+  // - Excludes withdrawn contacts from Marketing-Safe exports; duplicate submissions never silently restore consent.
+  app.post(
+    "/api/platform-admin/inquiries/:id/withdraw-marketing-consent",
+    requirePlatformOwner,
+    platformCsrf,
+    requireRecentSignIn,
+    async (req, res) => {
+      try {
+        res.setHeader("Cache-Control", "no-store");
+        if (!(await hasProspectPrivacySchema())) {
+          return res.status(503).json({
+            code: "privacy_schema_migration_required",
+            message: "Prospect privacy schema migration (0013) has not been applied in this database.",
+          });
+        }
+        const environment = resolveInquiryEnvironment();
+        const id = Number(req.params.id);
+        if (!Number.isInteger(id) || id <= 0) {
+          return res.status(400).json({ message: "Invalid inquiry ID." });
+        }
+        const schema = z
+          .object({
+            reason: z.string().trim().min(5, "Provide a brief administrative reason (at least 5 characters).").max(500),
+          })
+          .strict();
+        const parsed = schema.safeParse(req.body ?? {});
+        if (!parsed.success) {
+          return res.status(400).json({ message: parsed.error.errors[0]?.message ?? "Invalid withdrawal request." });
+        }
+
+        const client = await pool.connect();
+        try {
+          await client.query("BEGIN");
+          const { rows: [existing] } = await client.query(
+            `SELECT id, environment, inquiry_type, status, qualification_status,
+                    contact_consent, marketing_consent, original_marketing_consent,
+                    consent_recorded_at, disclosure_version,
+                    marketing_consent_withdrawn_at, marketing_consent_withdrawn_by_user_id,
+                    marketing_consent_withdrawn_by_name, marketing_consent_withdrawal_reason,
+                    updated_at
+               FROM sales_inquiries
+              WHERE id = $1 AND environment = $2
+                FOR UPDATE`,
+            [id, environment],
+          );
+          if (!existing) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({ code: "inquiry_not_found", message: "Inquiry not found in this environment." });
+          }
+
+          // Idempotent repeat withdrawal: preserve original withdrawal timestamp & actor without duplicate audit entries
+          if (existing.marketing_consent_withdrawn_at && existing.marketing_consent === false) {
+            await client.query("COMMIT");
+            return res.status(200).json({ alreadyWithdrawn: true, inquiry: existing });
+          }
+
+          const actorName = req.user?.name ?? req.user?.email ?? "Platform Owner";
+          const { rows: [updated] } = await client.query(
+            `UPDATE sales_inquiries
+                SET original_marketing_consent = COALESCE(original_marketing_consent, marketing_consent),
+                    marketing_consent = FALSE,
+                    marketing_consent_withdrawn_at = now(),
+                    marketing_consent_withdrawn_by_user_id = $3,
+                    marketing_consent_withdrawn_by_name = $4,
+                    marketing_consent_withdrawal_reason = $5,
+                    updated_at = now()
+              WHERE id = $1 AND environment = $2
+              RETURNING id, environment, inquiry_type, status, qualification_status,
+                        contact_consent, marketing_consent, original_marketing_consent,
+                        consent_recorded_at, disclosure_version,
+                        marketing_consent_withdrawn_at, marketing_consent_withdrawn_by_user_id,
+                        marketing_consent_withdrawn_by_name, marketing_consent_withdrawal_reason,
+                        updated_at`,
+            [id, environment, req.user?.id ?? null, actorName, parsed.data.reason],
+          );
+
+          await client.query(
+            `INSERT INTO sales_inquiry_audit
+               (inquiry_id, environment, actor_user_id, actor_name, previous_status, new_status, note)
+             VALUES ($1, $2, $3, $4, $5, 'marketing_consent_withdrawn', $6)`,
+            [
+              id,
+              environment,
+              req.user?.id ?? null,
+              actorName,
+              existing.marketing_consent ? "marketing_opted_in" : "marketing_not_opted_in",
+              parsed.data.reason,
+            ],
+          );
+
+          // Privacy-minimized permanent platform audit record (zero PII)
+          await client.query(
+            `INSERT INTO platform_audit_logs
+               (actor_user_id, action, workspace_id, target_user_id, reason, details, outcome)
+             VALUES ($1, 'prospect.marketing_consent_withdrawn', NULL, NULL, $2, $3::json, 'success')`,
+            [
+              req.user?.id ?? null,
+              parsed.data.reason,
+              JSON.stringify({
+                inquiryId: id,
+                environment,
+                inquiryType: existing.inquiry_type,
+                previousMarketingConsent: Boolean(existing.marketing_consent),
+              }),
+            ],
+          );
+
+          await client.query("COMMIT");
+          return res.status(200).json({ alreadyWithdrawn: false, inquiry: updated });
+        } catch (txErr) {
+          await client.query("ROLLBACK").catch(() => {});
+          throw txErr;
+        } finally {
+          client.release();
+        }
+      } catch {
+        return res.status(500).json({ message: "Unable to withdraw marketing consent." });
+      }
+    },
+  );
+
+  // Platform Super Admin: Record an environment-scoped prospect privacy request (Phase 6G.12F.5 Part B.2)
+  // NEVER automatically executes permanent deletion; no public lookup endpoint exists.
+  app.post(
+    "/api/platform-admin/inquiries/:id/privacy-requests",
+    requireSuperAdmin,
+    platformCsrf,
+    async (req, res) => {
+      try {
+        res.setHeader("Cache-Control", "no-store");
+        if (!(await hasProspectPrivacySchema())) {
+          return res.status(503).json({
+            code: "privacy_schema_migration_required",
+            message: "Prospect privacy schema migration (0013) has not been applied in this database.",
+          });
+        }
+        const environment = resolveInquiryEnvironment();
+        const id = Number(req.params.id);
+        if (!Number.isInteger(id) || id <= 0) {
+          return res.status(400).json({ message: "Invalid inquiry ID." });
+        }
+        const schema = z
+          .object({
+            requestType: z.enum(PRIVACY_REQUEST_TYPES),
+            status: z.enum(["received", "verification_pending"]).optional().default("received"),
+            reason: z.string().trim().min(5, "Provide a privacy-minimized reason (at least 5 characters).").max(500),
+            requestedAt: z.string().datetime().optional(),
+          })
+          .strict();
+        const parsed = schema.safeParse(req.body ?? {});
+        if (!parsed.success) {
+          return res.status(400).json({ message: parsed.error.errors[0]?.message ?? "Invalid privacy request." });
+        }
+
+        const client = await pool.connect();
+        try {
+          await client.query("BEGIN");
+          const { rows: [existing] } = await client.query(
+            `SELECT id, inquiry_type FROM sales_inquiries WHERE id = $1 AND environment = $2 FOR UPDATE`,
+            [id, environment],
+          );
+          if (!existing) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({ code: "inquiry_not_found", message: "Inquiry not found in this environment." });
+          }
+
+          const actorName = req.user?.name ?? req.user?.email ?? "Platform Admin";
+          const { rows: [created] } = await client.query(
+            `INSERT INTO prospect_privacy_requests
+               (inquiry_id, environment, request_type, status, requested_at, actor_user_id, actor_name, reason)
+             VALUES ($1, $2, $3, $4, COALESCE($5::timestamptz, now()), $6, $7, $8)
+             RETURNING id, inquiry_id, environment, request_type, status, requested_at,
+                       completed_at, actor_user_id, actor_name, reason, created_at, updated_at`,
+            [
+              id,
+              environment,
+              parsed.data.requestType,
+              parsed.data.status,
+              parsed.data.requestedAt ?? null,
+              req.user?.id ?? null,
+              actorName,
+              parsed.data.reason,
+            ],
+          );
+
+          await client.query(
+            `INSERT INTO sales_inquiry_audit
+               (inquiry_id, environment, actor_user_id, actor_name, previous_status, new_status, note)
+             VALUES ($1, $2, $3, $4, $5, 'privacy_request_recorded', $6)`,
+            [
+              id,
+              environment,
+              req.user?.id ?? null,
+              actorName,
+              parsed.data.requestType,
+              `[${parsed.data.status}] ${parsed.data.reason}`,
+            ],
+          );
+
+          await client.query(
+            `INSERT INTO platform_audit_logs
+               (actor_user_id, action, workspace_id, target_user_id, reason, details, outcome)
+             VALUES ($1, 'prospect.privacy_request_recorded', NULL, NULL, $2, $3::json, 'success')`,
+            [
+              req.user?.id ?? null,
+              parsed.data.reason,
+              JSON.stringify({
+                inquiryId: id,
+                privacyRequestId: created.id,
+                environment,
+                requestType: parsed.data.requestType,
+                status: parsed.data.status,
+              }),
+            ],
+          );
+
+          await client.query("COMMIT");
+          return res.status(201).json({ privacyRequest: created });
+        } catch (txErr) {
+          await client.query("ROLLBACK").catch(() => {});
+          throw txErr;
+        } finally {
+          client.release();
+        }
+      } catch {
+        return res.status(500).json({ message: "Unable to record privacy request." });
+      }
+    },
+  );
+
+  // Canonical Platform Owner: Update prospect privacy request status (Phase 6G.12F.5 Part B.2 & B.3)
+  // Requires canonical Platform Owner + CSRF + fresh sign-in. Never auto-executes permanent deletion.
+  app.patch(
+    "/api/platform-admin/inquiries/:id/privacy-requests/:requestId",
+    requirePlatformOwner,
+    platformCsrf,
+    requireRecentSignIn,
+    async (req, res) => {
+      try {
+        res.setHeader("Cache-Control", "no-store");
+        if (!(await hasProspectPrivacySchema())) {
+          return res.status(503).json({
+            code: "privacy_schema_migration_required",
+            message: "Prospect privacy schema migration (0013) has not been applied in this database.",
+          });
+        }
+        const environment = resolveInquiryEnvironment();
+        const id = Number(req.params.id);
+        const requestId = Number(req.params.requestId);
+        if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(requestId) || requestId <= 0) {
+          return res.status(400).json({ message: "Invalid inquiry or privacy request ID." });
+        }
+        const schema = z
+          .object({
+            status: z.enum(PRIVACY_REQUEST_STATUSES),
+            reason: z.string().trim().min(5, "Provide a privacy-minimized reason (at least 5 characters).").max(500),
+          })
+          .strict();
+        const parsed = schema.safeParse(req.body ?? {});
+        if (!parsed.success) {
+          return res.status(400).json({ message: parsed.error.errors[0]?.message ?? "Invalid privacy request update." });
+        }
+
+        const client = await pool.connect();
+        try {
+          await client.query("BEGIN");
+          const { rows: [existing] } = await client.query(
+            `SELECT id, inquiry_id, environment, request_type, status, requested_at, completed_at
+               FROM prospect_privacy_requests
+              WHERE id = $1 AND inquiry_id = $2 AND environment = $3
+                FOR UPDATE`,
+            [requestId, id, environment],
+          );
+          if (!existing) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({ code: "privacy_request_not_found", message: "Privacy request not found in this environment." });
+          }
+
+          const actorName = req.user?.name ?? req.user?.email ?? "Platform Owner";
+          const { rows: [updated] } = await client.query(
+            `UPDATE prospect_privacy_requests
+                SET status = $4,
+                    completed_at = CASE WHEN $4 = 'completed' THEN COALESCE(completed_at, now()) ELSE NULL END,
+                    actor_user_id = $5,
+                    actor_name = $6,
+                    reason = $7,
+                    updated_at = now()
+              WHERE id = $1 AND inquiry_id = $2 AND environment = $3
+              RETURNING id, inquiry_id, environment, request_type, status, requested_at,
+                        completed_at, actor_user_id, actor_name, reason, created_at, updated_at`,
+            [requestId, id, environment, parsed.data.status, req.user?.id ?? null, actorName, parsed.data.reason],
+          );
+
+          await client.query(
+            `INSERT INTO sales_inquiry_audit
+               (inquiry_id, environment, actor_user_id, actor_name, previous_status, new_status, note)
+             VALUES ($1, $2, $3, $4, $5, 'privacy_request_updated', $6)`,
+            [
+              id,
+              environment,
+              req.user?.id ?? null,
+              actorName,
+              `${existing.request_type}:${existing.status}`,
+              `${existing.request_type} → ${parsed.data.status}: ${parsed.data.reason}`,
+            ],
+          );
+
+          await client.query(
+            `INSERT INTO platform_audit_logs
+               (actor_user_id, action, workspace_id, target_user_id, reason, details, outcome)
+             VALUES ($1, 'prospect.privacy_request_updated', NULL, NULL, $2, $3::json, 'success')`,
+            [
+              req.user?.id ?? null,
+              parsed.data.reason,
+              JSON.stringify({
+                inquiryId: id,
+                privacyRequestId: requestId,
+                environment,
+                requestType: existing.request_type,
+                previousStatus: existing.status,
+                newStatus: parsed.data.status,
+              }),
+            ],
+          );
+
+          await client.query("COMMIT");
+          return res.status(200).json({ privacyRequest: updated });
+        } catch (txErr) {
+          await client.query("ROLLBACK").catch(() => {});
+          throw txErr;
+        } finally {
+          client.release();
+        }
+      } catch {
+        return res.status(500).json({ message: "Unable to update privacy request." });
+      }
+    },
+  );
 }

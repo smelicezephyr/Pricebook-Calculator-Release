@@ -73,11 +73,45 @@ interface SalesInquiryRow {
   additional_pro_tenants: number | null;
   contact_consent?: boolean;
   marketing_consent?: boolean;
+  original_marketing_consent?: boolean | null;
+  marketing_consent_withdrawn_at?: string | null;
+  marketing_consent_withdrawn_by_name?: string | null;
+  marketing_consent_withdrawal_reason?: string | null;
   consent_recorded_at?: string | null;
   disclosure_version?: string | null;
   duplicate_submission_count?: number;
   last_duplicate_at?: string | null;
   qualification_status: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+type PrivacyRequestType =
+  | "access"
+  | "correction"
+  | "marketing_withdrawal"
+  | "inquiry_withdrawal"
+  | "personal_data_deletion";
+
+type PrivacyRequestStatus =
+  | "received"
+  | "verification_pending"
+  | "verified"
+  | "in_progress"
+  | "completed"
+  | "declined";
+
+interface PrivacyRequestRow {
+  id: number;
+  inquiry_id: number;
+  environment: "development" | "production";
+  request_type: PrivacyRequestType;
+  status: PrivacyRequestStatus;
+  requested_at: string;
+  completed_at: string | null;
+  actor_user_id: number | null;
+  actor_name: string | null;
+  reason: string;
   created_at: string;
   updated_at: string;
 }
@@ -169,6 +203,8 @@ interface PipelineMetrics {
 interface InquiriesResponse {
   environment?: "development" | "production";
   canManageWaitlistAvailability?: boolean;
+  canManagePrivacyFulfillment?: boolean;
+  privacySchemaReady?: boolean;
   productionReadiness?: ProductionWaitlistReadiness;
   inquiryProtection?: InquiryProtectionSummary | null;
   availability?: WaitlistAvailability;
@@ -182,7 +218,25 @@ interface InquiriesResponse {
   pipelineMetrics?: PipelineMetrics;
   inquiries: SalesInquiryRow[];
   audit: SalesInquiryAuditRow[];
+  privacyRequests?: PrivacyRequestRow[];
 }
+
+const PRIVACY_REQUEST_TYPE_LABELS: Record<PrivacyRequestType, string> = {
+  access: "Access Request",
+  correction: "Correction Request",
+  marketing_withdrawal: "Marketing Withdrawal",
+  inquiry_withdrawal: "Inquiry Withdrawal",
+  personal_data_deletion: "Personal Data Deletion",
+};
+
+const PRIVACY_REQUEST_STATUS_LABELS: Record<PrivacyRequestStatus, string> = {
+  received: "Received",
+  verification_pending: "Verification Pending",
+  verified: "Verified",
+  in_progress: "In Progress",
+  completed: "Completed",
+  declined: "Declined",
+};
 
 const PRODUCTION_OPEN_PHRASE = "OPEN PRODUCTION PUBLIC WAITLIST";
 
@@ -268,6 +322,19 @@ export default function SalesPartnershipsPanel() {
   const [draftStatus, setDraftStatus] = useState<SalesInquiryRow["status"]>("new");
   const [draftNotes, setDraftNotes] = useState("");
   const [saving, setSaving] = useState(false);
+
+  // Prospect privacy & consent workflow state (Phase 6G.12F.5)
+  const [withdrawReason, setWithdrawReason] = useState("");
+  const [withdrawingMarketing, setWithdrawingMarketing] = useState(false);
+  const [privacyActionMessage, setPrivacyActionMessage] = useState<string | null>(null);
+  const [showNewPrivacyForm, setShowNewPrivacyForm] = useState(false);
+  const [newPrivacyType, setNewPrivacyType] = useState<PrivacyRequestType>("marketing_withdrawal");
+  const [newPrivacyReason, setNewPrivacyReason] = useState("");
+  const [submittingPrivacyReq, setSubmittingPrivacyReq] = useState(false);
+  const [editingPrivacyReqId, setEditingPrivacyReqId] = useState<number | null>(null);
+  const [editPrivacyStatus, setEditPrivacyStatus] = useState<PrivacyRequestStatus>("in_progress");
+  const [editPrivacyReason, setEditPrivacyReason] = useState("");
+  const [updatingPrivacyReq, setUpdatingPrivacyReq] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
 
   // Global waitlist availability controls (collapsed by default — Section 12)
@@ -471,6 +538,91 @@ export default function SalesPartnershipsPanel() {
       return;
     }
     void submitWaitlistAvailability(nextOpen);
+  };
+
+  const canManagePrivacyFulfillment = Boolean(q.data?.canManagePrivacyFulfillment);
+  const selectedPrivacyRequests = selected
+    ? (q.data?.privacyRequests ?? []).filter((r) => r.inquiry_id === selected.id)
+    : [];
+
+  const handleWithdrawMarketingConsent = async () => {
+    if (!selected) return;
+    const trimmed = withdrawReason.trim();
+    if (trimmed.length < 5) {
+      setPrivacyActionMessage("Provide an administrative reason (at least 5 characters) to withdraw marketing consent.");
+      return;
+    }
+    setWithdrawingMarketing(true);
+    setPrivacyActionMessage(null);
+    try {
+      const res = await paSend<{ alreadyWithdrawn?: boolean }>(
+        "POST",
+        `/inquiries/${selected.id}/withdraw-marketing-consent`,
+        { reason: trimmed },
+      );
+      setWithdrawReason("");
+      setPrivacyActionMessage(
+        res.alreadyWithdrawn
+          ? "Marketing consent was already withdrawn (original withdrawal timestamp preserved)."
+          : "Marketing consent withdrawn and audited. Contact is now excluded from Marketing-Safe exports.",
+      );
+      await qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
+    } catch (e) {
+      setPrivacyActionMessage(errorText(e));
+    } finally {
+      setWithdrawingMarketing(false);
+    }
+  };
+
+  const handleRecordPrivacyRequest = async () => {
+    if (!selected) return;
+    const trimmed = newPrivacyReason.trim();
+    if (trimmed.length < 5) {
+      setPrivacyActionMessage("Provide a privacy-minimized administrative reason (at least 5 characters).");
+      return;
+    }
+    setSubmittingPrivacyReq(true);
+    setPrivacyActionMessage(null);
+    try {
+      await paSend("POST", `/inquiries/${selected.id}/privacy-requests`, {
+        requestType: newPrivacyType,
+        status: "received",
+        reason: trimmed,
+      });
+      setNewPrivacyReason("");
+      setShowNewPrivacyForm(false);
+      setPrivacyActionMessage("Privacy request recorded and audited (no data was deleted).");
+      await qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
+    } catch (e) {
+      setPrivacyActionMessage(errorText(e));
+    } finally {
+      setSubmittingPrivacyReq(false);
+    }
+  };
+
+  const handleUpdatePrivacyRequest = async (requestId: number) => {
+    if (!selected) return;
+    const trimmed = editPrivacyReason.trim();
+    if (trimmed.length < 5) {
+      setPrivacyActionMessage("Provide a privacy-minimized reason (at least 5 characters) for the status update.");
+      return;
+    }
+    setUpdatingPrivacyReq(true);
+    setPrivacyActionMessage(null);
+    try {
+      await paSend("PATCH", `/inquiries/${selected.id}/privacy-requests/${requestId}`, {
+        status: editPrivacyStatus,
+        reason: trimmed,
+      });
+      setEditingPrivacyReqId(null);
+      setEditPrivacyReason("");
+      setPrivacyActionMessage("Privacy request status updated and audited.");
+      await qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
+    } catch (e) {
+      setPrivacyActionMessage(errorText(e));
+    } finally {
+      setUpdatingPrivacyReq(false);
+    }
   };
 
   const handleExportCsv = async () => {
@@ -1176,22 +1328,224 @@ export default function SalesPartnershipsPanel() {
                 <p className="text-foreground whitespace-pre-wrap break-words">{selected.requirements || "None submitted."}</p>
               </div>
 
-              {/* Consent & Privacy (strictly read-only, actual shared timestamp in local display format) */}
-              <div className="rounded-lg border border-border/70 bg-muted/15 p-3 text-xs space-y-1">
-                <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                  Consent &amp; Privacy Record (Read-Only)
-                </p>
+              {/* Compact Privacy & Consent Section (Phase 6G.12F.5 Part B.3) */}
+              <div className="rounded-lg border border-border/70 bg-muted/15 p-3 text-xs space-y-2.5" data-testid="prospect-privacy-section">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                    Privacy &amp; Consent
+                  </p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {selected.marketing_consent_withdrawn_at ? (
+                      <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-900" data-testid="badge-marketing-withdrawn">
+                        Marketing Withdrawn
+                      </span>
+                    ) : selected.marketing_consent ? (
+                      <span className="rounded-full border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-900" data-testid="badge-marketing-opted-in">
+                        Marketing Opted In
+                      </span>
+                    ) : (
+                      <span className="rounded-full border border-slate-300 bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700" data-testid="badge-marketing-not-opted-in">
+                        Marketing Not Opted In
+                      </span>
+                    )}
+                    {selectedPrivacyRequests.length > 0 && (
+                      <span className="rounded-full border border-blue-300 bg-blue-50 px-2 py-0.5 text-[10px] font-semibold text-blue-900" data-testid="badge-privacy-request-count">
+                        {selectedPrivacyRequests.length} Privacy Request{selectedPrivacyRequests.length === 1 ? "" : "s"}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                  <p><strong>Operational Consent:</strong> {selected.contact_consent ? "Confirmed" : "Not confirmed"}</p>
-                  <p><strong>Optional Marketing Consent:</strong> {selected.marketing_consent ? "Opted in" : "Not opted in"}</p>
-                  <p><strong>Shared Consent Recorded At:</strong> {selected.consent_recorded_at ? fmtDate(selected.consent_recorded_at) : "Not Recorded"}</p>
+                  <p><strong>Operational Contact Consent:</strong> {selected.contact_consent ? "Confirmed" : "Not confirmed"}</p>
+                  <p>
+                    <strong>Marketing Consent:</strong>{" "}
+                    {selected.marketing_consent_withdrawn_at
+                      ? "Withdrawn"
+                      : selected.marketing_consent
+                        ? "Opted in"
+                        : "Not opted in"}
+                  </p>
+                  <p><strong>Original Consent Timestamp:</strong> {selected.consent_recorded_at ? fmtDate(selected.consent_recorded_at) : "Not Recorded"}</p>
                   <p><strong>Disclosure Version:</strong> {selected.disclosure_version ?? "Not Recorded"}</p>
                   <p><strong>Original Submission:</strong> {fmtDate(selected.created_at)}</p>
                   <p>
                     <strong>Duplicate Submissions:</strong> {selected.duplicate_submission_count ?? 0}
                     {selected.last_duplicate_at ? ` (latest: ${fmtDate(selected.last_duplicate_at)})` : ""}
                   </p>
+                  {selected.marketing_consent_withdrawn_at && (
+                    <p className="sm:col-span-2 text-amber-900" data-testid="marketing-withdrawal-details">
+                      <strong>Marketing Withdrawn At:</strong> {fmtDate(selected.marketing_consent_withdrawn_at)}
+                      {selected.marketing_consent_withdrawn_by_name ? ` by ${selected.marketing_consent_withdrawn_by_name}` : ""}
+                      {selected.marketing_consent_withdrawal_reason ? ` — ${selected.marketing_consent_withdrawal_reason}` : ""}
+                    </p>
+                  )}
                 </div>
+
+                {/* Owner-Only Marketing Consent Withdrawal Action */}
+                {canManagePrivacyFulfillment && selected.marketing_consent && !selected.marketing_consent_withdrawn_at && (
+                  <div className="border-t border-border/60 pt-2 space-y-1.5">
+                    <div className="flex flex-col sm:flex-row gap-1.5">
+                      <Input
+                        value={withdrawReason}
+                        onChange={(e) => setWithdrawReason(e.target.value)}
+                        placeholder="Reason for marketing withdrawal (min 5 chars)..."
+                        className="h-8 text-xs flex-1"
+                        maxLength={500}
+                        data-testid="input-withdraw-marketing-reason"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={withdrawingMarketing}
+                        onClick={handleWithdrawMarketingConsent}
+                        className="h-8 text-xs shrink-0"
+                        data-testid="button-withdraw-marketing-consent"
+                      >
+                        {withdrawingMarketing ? "Withdrawing..." : "Withdraw Marketing Consent"}
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Compact Privacy Requests List & Record Form */}
+                <div className="border-t border-border/60 pt-2 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[11px] font-semibold text-muted-foreground">
+                      Privacy Requests ({selectedPrivacyRequests.length})
+                    </p>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 px-2 text-[11px]"
+                      onClick={() => setShowNewPrivacyForm((v) => !v)}
+                      data-testid="button-toggle-new-privacy-request"
+                    >
+                      {showNewPrivacyForm ? "Cancel" : "+ Record Request"}
+                    </Button>
+                  </div>
+
+                  {showNewPrivacyForm && (
+                    <div className="rounded-md border border-border bg-card p-2.5 space-y-2" data-testid="form-new-privacy-request">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <Select value={newPrivacyType} onValueChange={(v) => setNewPrivacyType(v as PrivacyRequestType)}>
+                          <SelectTrigger className="h-8 text-xs" data-testid="select-privacy-request-type">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {(Object.keys(PRIVACY_REQUEST_TYPE_LABELS) as PrivacyRequestType[]).map((t) => (
+                              <SelectItem key={t} value={t}>{PRIVACY_REQUEST_TYPE_LABELS[t]}</SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                        <Input
+                          value={newPrivacyReason}
+                          onChange={(e) => setNewPrivacyReason(e.target.value)}
+                          placeholder="Privacy-minimized reason..."
+                          className="h-8 text-xs"
+                          maxLength={500}
+                          data-testid="input-privacy-request-reason"
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] text-muted-foreground">
+                          Tracking only — never executes automatic deletion.
+                        </span>
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={submittingPrivacyReq}
+                          onClick={handleRecordPrivacyRequest}
+                          className="h-7 text-xs"
+                          data-testid="button-submit-privacy-request"
+                        >
+                          {submittingPrivacyReq ? "Saving..." : "Record Request"}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+
+                  {selectedPrivacyRequests.length > 0 ? (
+                    <div className="space-y-1.5">
+                      {selectedPrivacyRequests.map((pr) => (
+                        <div key={pr.id} className="rounded-md border border-border/70 bg-card p-2 space-y-1" data-testid={`privacy-request-row-${pr.id}`}>
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="font-medium text-foreground">
+                              {PRIVACY_REQUEST_TYPE_LABELS[pr.request_type]}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <span className="rounded border border-border bg-muted px-1.5 py-0.5 text-[10px] font-semibold">
+                                {PRIVACY_REQUEST_STATUS_LABELS[pr.status]}
+                              </span>
+                              {canManagePrivacyFulfillment && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-5 px-1.5 text-[10px]"
+                                  onClick={() => {
+                                    setEditingPrivacyReqId(editingPrivacyReqId === pr.id ? null : pr.id);
+                                    setEditPrivacyStatus(pr.status);
+                                    setEditPrivacyReason("");
+                                  }}
+                                  data-testid={`button-edit-privacy-request-${pr.id}`}
+                                >
+                                  Update
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+                          <p className="text-[11px] text-muted-foreground">
+                            Requested {fmtDate(pr.requested_at)}
+                            {pr.completed_at ? ` · Completed ${fmtDate(pr.completed_at)}` : ""}
+                            {pr.actor_name ? ` · ${pr.actor_name}` : ""}
+                          </p>
+                          <p className="text-[11px] text-foreground break-words">{pr.reason}</p>
+                          {editingPrivacyReqId === pr.id && canManagePrivacyFulfillment && (
+                            <div className="pt-1.5 border-t border-border/50 flex flex-col sm:flex-row gap-1.5">
+                              <Select value={editPrivacyStatus} onValueChange={(v) => setEditPrivacyStatus(v as PrivacyRequestStatus)}>
+                                <SelectTrigger className="h-7 text-xs sm:w-[165px]">
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {(Object.keys(PRIVACY_REQUEST_STATUS_LABELS) as PrivacyRequestStatus[]).map((st) => (
+                                    <SelectItem key={st} value={st}>{PRIVACY_REQUEST_STATUS_LABELS[st]}</SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                              <Input
+                                value={editPrivacyReason}
+                                onChange={(e) => setEditPrivacyReason(e.target.value)}
+                                placeholder="Update reason..."
+                                className="h-7 text-xs flex-1"
+                                maxLength={500}
+                              />
+                              <Button
+                                type="button"
+                                size="sm"
+                                disabled={updatingPrivacyReq}
+                                onClick={() => handleUpdatePrivacyRequest(pr.id)}
+                                className="h-7 text-xs"
+                              >
+                                {updatingPrivacyReq ? "Saving..." : "Save"}
+                              </Button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-muted-foreground">No privacy requests recorded for this prospect.</p>
+                  )}
+                </div>
+
+                {privacyActionMessage && (
+                  <p className="text-[11px] font-medium text-foreground" role="status" data-testid="privacy-action-message">
+                    {privacyActionMessage}
+                  </p>
+                )}
               </div>
 
               {/* Individual Prospect Acquisition Stage Controls */}
@@ -1364,9 +1718,11 @@ export default function SalesPartnershipsPanel() {
                           ? "border-blue-600"
                           : ev.kind === "duplicate_summary"
                             ? "border-amber-500"
-                            : ev.kind === "internal_note"
-                              ? "border-indigo-500"
-                              : "border-slate-500"
+                            : ev.kind === "privacy_action"
+                              ? "border-rose-500"
+                              : ev.kind === "internal_note"
+                                ? "border-indigo-500"
+                                : "border-slate-500"
                       }`}
                       data-testid={`timeline-event-${ev.key}`}
                     >
@@ -1384,6 +1740,21 @@ export default function SalesPartnershipsPanel() {
                           </p>
                           <p className="text-[11px] text-muted-foreground">
                             Latest repeat: {fmtDate(ev.timestampIso)} · Original consent preserved
+                          </p>
+                        </>
+                      ) : ev.kind === "privacy_action" ? (
+                        <>
+                          <p className="font-medium">
+                            {ev.newStatus === "marketing_consent_withdrawn"
+                              ? "Marketing Consent Withdrawn"
+                              : ev.newStatus === "privacy_request_recorded"
+                                ? "Privacy Request Recorded"
+                                : "Privacy Request Updated"}{" "}
+                            ({ev.actorName ?? "Platform Admin"})
+                          </p>
+                          <p className="text-[11px] text-muted-foreground break-words">
+                            {fmtDate(ev.timestampIso)}
+                            {ev.note ? ` — ${ev.note}` : ""}
                           </p>
                         </>
                       ) : ev.kind === "internal_note" ? (

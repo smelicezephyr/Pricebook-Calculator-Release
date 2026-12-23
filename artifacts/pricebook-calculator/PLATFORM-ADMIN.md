@@ -90,3 +90,9 @@ success is not invented: untested connections are explicitly unknown. Tests prov
 OAuth plus Categories Read only. Draft connection and tax statuses support
 onboarding troubleshooting. Provider secrets, raw upstream errors, payroll values,
 session tokens, and credential-bearing response bodies are not shown or audited.
+
+## Privacy, Consent & Gate B Lifecycle Architecture
+
+- **Gate A Prospect Privacy Controls:** Marketing consent withdrawal and sensitive privacy request fulfillment actions (`PATCH /api/platform-admin/inquiries/:id/privacy-requests/:requestId`, `POST /api/platform-admin/inquiries/:id/withdraw-marketing-consent`) require canonical Platform Owner authorization, CSRF protection, and fresh sign-in (`requireRecentSignIn`). Original consent timestamps and disclosure versions are preserved; duplicate public submissions never silently restore withdrawn marketing consent; Marketing-Safe CSV exports unconditionally exclude withdrawn contacts.
+- **Gate B ServiceTitan Tenant Lifecycle ADR:** [`docs/adr-servicetitan-tenant-lifecycle-gate-b.md`](docs/adr-servicetitan-tenant-lifecycle-gate-b.md) and [`docs/gate-b-backlog.md`](docs/gate-b-backlog.md) record the owner-approved Gate B tenant disconnection, cross-instance API cessation, and selective data removal architecture.
+- **Proposed Future Prospect Anonymization:** [`docs/prospect-erasure-architecture.md`](docs/prospect-erasure-architecture.md) documents the proposed selective anonymization procedure (not yet executed). Provisional retention schedules live in `shared/retentionPolicy.ts` with automated enforcement disabled (`enforcementEnabled: false`).
