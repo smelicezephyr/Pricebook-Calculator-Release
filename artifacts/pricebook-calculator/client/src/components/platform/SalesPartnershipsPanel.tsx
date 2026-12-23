@@ -30,6 +30,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { paGet, paSend, paDownloadCsv, fmtDate, errorText } from "@/lib/platformAdmin";
+import PrivacyFulfillmentDialog from "./PrivacyFulfillmentDialog";
 import {
   buildProspectTimelineNewestFirst,
   getInternalNotesNewestFirst,
@@ -77,6 +78,10 @@ interface SalesInquiryRow {
   marketing_consent_withdrawn_at?: string | null;
   marketing_consent_withdrawn_by_name?: string | null;
   marketing_consent_withdrawal_reason?: string | null;
+  inquiry_withdrawn_at?: string | null;
+  inquiry_withdrawal_effective_at?: string | null;
+  inquiry_withdrawn_by_name?: string | null;
+  inquiry_withdrawal_reason?: string | null;
   consent_recorded_at?: string | null;
   disclosure_version?: string | null;
   duplicate_submission_count?: number;
@@ -331,10 +336,7 @@ export default function SalesPartnershipsPanel() {
   const [newPrivacyType, setNewPrivacyType] = useState<PrivacyRequestType>("marketing_withdrawal");
   const [newPrivacyReason, setNewPrivacyReason] = useState("");
   const [submittingPrivacyReq, setSubmittingPrivacyReq] = useState(false);
-  const [editingPrivacyReqId, setEditingPrivacyReqId] = useState<number | null>(null);
-  const [editPrivacyStatus, setEditPrivacyStatus] = useState<PrivacyRequestStatus>("in_progress");
-  const [editPrivacyReason, setEditPrivacyReason] = useState("");
-  const [updatingPrivacyReq, setUpdatingPrivacyReq] = useState(false);
+  const [fulfillmentRequest, setFulfillmentRequest] = useState<PrivacyRequestRow | null>(null);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
 
   // Global waitlist availability controls (collapsed by default — Section 12)
@@ -597,31 +599,6 @@ export default function SalesPartnershipsPanel() {
       setPrivacyActionMessage(errorText(e));
     } finally {
       setSubmittingPrivacyReq(false);
-    }
-  };
-
-  const handleUpdatePrivacyRequest = async (requestId: number) => {
-    if (!selected) return;
-    const trimmed = editPrivacyReason.trim();
-    if (trimmed.length < 5) {
-      setPrivacyActionMessage("Provide a privacy-minimized reason (at least 5 characters) for the status update.");
-      return;
-    }
-    setUpdatingPrivacyReq(true);
-    setPrivacyActionMessage(null);
-    try {
-      await paSend("PATCH", `/inquiries/${selected.id}/privacy-requests/${requestId}`, {
-        status: editPrivacyStatus,
-        reason: trimmed,
-      });
-      setEditingPrivacyReqId(null);
-      setEditPrivacyReason("");
-      setPrivacyActionMessage("Privacy request status updated and audited.");
-      await qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
-    } catch (e) {
-      setPrivacyActionMessage(errorText(e));
-    } finally {
-      setUpdatingPrivacyReq(false);
     }
   };
 
@@ -1485,11 +1462,7 @@ export default function SalesPartnershipsPanel() {
                                   size="sm"
                                   variant="ghost"
                                   className="h-5 px-1.5 text-[10px]"
-                                  onClick={() => {
-                                    setEditingPrivacyReqId(editingPrivacyReqId === pr.id ? null : pr.id);
-                                    setEditPrivacyStatus(pr.status);
-                                    setEditPrivacyReason("");
-                                  }}
+                                  onClick={() => setFulfillmentRequest(pr)}
                                   data-testid={`button-edit-privacy-request-${pr.id}`}
                                 >
                                   Update
@@ -1503,36 +1476,6 @@ export default function SalesPartnershipsPanel() {
                             {pr.actor_name ? ` · ${pr.actor_name}` : ""}
                           </p>
                           <p className="text-[11px] text-foreground break-words">{pr.reason}</p>
-                          {editingPrivacyReqId === pr.id && canManagePrivacyFulfillment && (
-                            <div className="pt-1.5 border-t border-border/50 flex flex-col sm:flex-row gap-1.5">
-                              <Select value={editPrivacyStatus} onValueChange={(v) => setEditPrivacyStatus(v as PrivacyRequestStatus)}>
-                                <SelectTrigger className="h-7 text-xs sm:w-[165px]">
-                                  <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  {(Object.keys(PRIVACY_REQUEST_STATUS_LABELS) as PrivacyRequestStatus[]).map((st) => (
-                                    <SelectItem key={st} value={st}>{PRIVACY_REQUEST_STATUS_LABELS[st]}</SelectItem>
-                                  ))}
-                                </SelectContent>
-                              </Select>
-                              <Input
-                                value={editPrivacyReason}
-                                onChange={(e) => setEditPrivacyReason(e.target.value)}
-                                placeholder="Update reason..."
-                                className="h-7 text-xs flex-1"
-                                maxLength={500}
-                              />
-                              <Button
-                                type="button"
-                                size="sm"
-                                disabled={updatingPrivacyReq}
-                                onClick={() => handleUpdatePrivacyRequest(pr.id)}
-                                className="h-7 text-xs"
-                              >
-                                {updatingPrivacyReq ? "Saving..." : "Save"}
-                              </Button>
-                            </div>
-                          )}
                         </div>
                       ))}
                     </div>
@@ -1540,6 +1483,31 @@ export default function SalesPartnershipsPanel() {
                     <p className="text-[11px] text-muted-foreground">No privacy requests recorded for this prospect.</p>
                   )}
                 </div>
+
+                {selected.inquiry_withdrawn_at && (
+                  <p className="border-t border-border/60 pt-2 text-amber-900" data-testid="inquiry-withdrawal-details">
+                    <strong>Inquiry Withdrawn:</strong> effective {fmtDate(selected.inquiry_withdrawal_effective_at ?? selected.inquiry_withdrawn_at)}
+                    {" · "}recorded {fmtDate(selected.inquiry_withdrawn_at)}
+                    {selected.inquiry_withdrawn_by_name ? ` by ${selected.inquiry_withdrawn_by_name}` : ""}
+                  </p>
+                )}
+
+                {fulfillmentRequest && fulfillmentRequest.inquiry_id === selected.id && (
+                  <PrivacyFulfillmentDialog
+                    key={fulfillmentRequest.id}
+                    request={fulfillmentRequest}
+                    typeLabel={PRIVACY_REQUEST_TYPE_LABELS[fulfillmentRequest.request_type]}
+                    statusLabels={PRIVACY_REQUEST_STATUS_LABELS}
+                    inquiry={selected}
+                    onClose={() => setFulfillmentRequest(null)}
+                    onSaved={(message) => {
+                      setFulfillmentRequest(null);
+                      setPrivacyActionMessage(message);
+                      void qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
+                    }}
+                    onEvidenceRecorded={() => void qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] })}
+                  />
+                )}
 
                 {privacyActionMessage && (
                   <p className="text-[11px] font-medium text-foreground" role="status" data-testid="privacy-action-message">
@@ -1747,6 +1715,8 @@ export default function SalesPartnershipsPanel() {
                           <p className="font-medium">
                             {ev.newStatus === "marketing_consent_withdrawn"
                               ? "Marketing Consent Withdrawn"
+                              : ev.newStatus === "inquiry_withdrawal_recorded"
+                                ? "Inquiry Withdrawal Recorded"
                               : ev.newStatus === "privacy_request_recorded"
                                 ? "Privacy Request Recorded"
                                 : "Privacy Request Updated"}{" "}

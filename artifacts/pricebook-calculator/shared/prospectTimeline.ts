@@ -32,6 +32,7 @@ export interface ProspectTimelineEvent {
 
 const PRIVACY_AUDIT_ACTIONS = new Set([
   "marketing_consent_withdrawn",
+  "inquiry_withdrawal_recorded",
   "privacy_request_recorded",
   "privacy_request_updated",
 ]);

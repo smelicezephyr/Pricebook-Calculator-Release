@@ -35,43 +35,82 @@ export function marketingSuppressionEmailHash(rawEmail: string): string {
   return createHash("sha256").update(normalized, "utf8").digest("hex");
 }
 
-export async function getProspectPrivacySchemaState(): Promise<ProspectPrivacySchemaState> {
-  const { rows } = await pool.query<{
-    has_requests_table: boolean;
-    has_suppressions_table: boolean;
-    has_withdrawn_col: boolean;
-    has_evidence_col: boolean;
+export async function getProspectPrivacySchema(): Promise<{
+  state: ProspectPrivacySchemaState;
+  /** All tables and columns exist (database triggers may still be missing). */
+  storageReady: boolean;
+  hasSuppressionTable: boolean;
+}> {
+  const { rows: [r] } = await pool.query<{
+    requests: boolean;
+    suppressions: boolean;
+    columns: number;
+    triggers: number;
   }>(
     `SELECT
-       (to_regclass('public.prospect_privacy_requests') IS NOT NULL) AS has_requests_table,
-       (to_regclass('public.marketing_consent_suppressions') IS NOT NULL) AS has_suppressions_table,
-       EXISTS (
-         SELECT 1 FROM information_schema.columns
-          WHERE table_schema = 'public'
-            AND table_name = 'sales_inquiries'
-            AND column_name = 'marketing_consent_withdrawn_at'
-       ) AS has_withdrawn_col,
-       EXISTS (
-         SELECT 1 FROM information_schema.columns
-          WHERE table_schema = 'public'
-            AND table_name = 'prospect_privacy_requests'
-            AND column_name = 'fulfillment_evidence'
-       ) AS has_evidence_col`,
+       (to_regclass('public.prospect_privacy_requests') IS NOT NULL) AS requests,
+       (to_regclass('public.marketing_consent_suppressions') IS NOT NULL) AS suppressions,
+       (SELECT COUNT(*)::int FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND (table_name, column_name) IN (
+             ('sales_inquiries', 'original_marketing_consent'),
+             ('sales_inquiries', 'marketing_consent_withdrawn_at'),
+             ('sales_inquiries', 'inquiry_withdrawn_at'),
+             ('prospect_privacy_requests', 'fulfillment_evidence')
+           )) AS columns,
+       (SELECT COUNT(*)::int FROM pg_trigger
+         WHERE tgenabled IN ('O', 'A')
+           AND (tgname, tgrelid) IN (
+             ('trg_sales_inquiries_marketing_suppression', to_regclass('public.sales_inquiries')),
+             ('trg_marketing_consent_suppressions_no_delete', to_regclass('public.marketing_consent_suppressions'))
+           )) AS triggers`,
   );
-  const r = rows[0];
-  if (!r) return "absent";
-  const count =
-    Number(r.has_requests_table) +
-    Number(r.has_suppressions_table) +
-    Number(r.has_withdrawn_col) +
-    Number(r.has_evidence_col);
-  if (count === 4) return "complete";
-  if (count === 0) return "absent";
-  return "partial";
+  const storageReady = r.requests && r.suppressions && r.columns === 4;
+  const state: ProspectPrivacySchemaState =
+    storageReady && r.triggers === 2
+      ? "complete"
+      : !r.requests && !r.suppressions && r.columns === 0 && r.triggers === 0
+        ? "absent"
+        : "partial";
+  return { state, storageReady, hasSuppressionTable: r.suppressions };
+}
+
+export async function getProspectPrivacySchemaState(): Promise<ProspectPrivacySchemaState> {
+  return (await getProspectPrivacySchema()).state;
 }
 
 export async function hasProspectPrivacySchema(): Promise<boolean> {
   return (await getProspectPrivacySchemaState()) === "complete";
+}
+
+export async function getMarketingSuppressionStatus(
+  db: { query: (text: string, params: unknown[]) => Promise<{ rows: any[] }> },
+  environment: string,
+  businessEmail: string,
+) {
+  const emailNorm = businessEmail.trim().toLowerCase();
+  const emailHash = marketingSuppressionEmailHash(emailNorm);
+  const { rows: [sup] } = await db.query(
+    `SELECT id, suppressed_at FROM marketing_consent_suppressions
+      WHERE environment = $1 AND email_hash = $2 AND reconsented_at IS NULL`,
+    [environment, emailHash],
+  );
+  const { rows: [counts] } = await db.query(
+    `SELECT COUNT(*)::int AS matching,
+            COUNT(*) FILTER (WHERE marketing_consent IS TRUE OR marketing_consent_withdrawn_at IS NULL)::int AS unsuppressed
+       FROM sales_inquiries
+      WHERE environment = $1 AND LOWER(BTRIM(business_email)) = $2`,
+    [environment, emailNorm],
+  );
+  return {
+    verified: Boolean(sup) && counts.unsuppressed === 0,
+    suppressionActive: Boolean(sup),
+    suppressionRecordId: (sup?.id ?? null) as number | null,
+    suppressedAt: (sup?.suppressed_at ?? null) as string | null,
+    matchingInquiryCount: counts.matching as number,
+    unsuppressedInquiryCount: counts.unsuppressed as number,
+    emailHashPrefix: emailHash.slice(0, 12),
+  };
 }
 
 export const INQUIRY_STATUSES = [
@@ -2219,7 +2258,7 @@ export function registerSalesInquiries(app: Express) {
           maxHourly: rateCfg.globalMaxHourly,
           nowMs,
           persistInquiry: async (txClient) => {
-            const privacySchemaState = await getProspectPrivacySchemaState();
+            const privacySchema = await getProspectPrivacySchema();
             const emailHash = marketingSuppressionEmailHash(emailNorm);
             let activeSuppression: {
               suppressed_at: string;
@@ -2227,7 +2266,7 @@ export function registerSalesInquiries(app: Express) {
               actor_name: string | null;
             } | null = null;
 
-            if (privacySchemaState === "complete") {
+            if (privacySchema.hasSuppressionTable) {
               // Serialize concurrent public submission and admin marketing withdrawal for the same (environment, normalized email)
               await txClient.query(
                 `SELECT pg_advisory_xact_lock(hashtext($1))`,
@@ -2252,7 +2291,7 @@ export function registerSalesInquiries(app: Express) {
             const submittedMarketingConsent = Boolean(data.marketingConsent);
             const effectiveMarketingConsent = activeSuppression ? false : submittedMarketingConsent;
 
-            const { rows: [row] } = privacySchemaState === "complete"
+            const { rows: [row] } = privacySchema.storageReady
               ? await txClient.query<{ id: number; inserted: boolean }>(
                   `INSERT INTO sales_inquiries (
                      environment, inquiry_type, status, first_name, last_name, business_email,
@@ -2360,7 +2399,7 @@ export function registerSalesInquiries(app: Express) {
                     isFounding ? data.preferredInterval : null,
                     isFounding && data.interestedPlanId === "pro" ? data.additionalProTenants : 0,
                     isFounding ? true : Boolean(data.contactConsent),
-                    submittedMarketingConsent,
+                    effectiveMarketingConsent,
                     PUBLIC_WAITLIST_DISCLOSURE_VERSION,
                     campaignId,
                     campaignVersionId,
@@ -2744,11 +2783,13 @@ export function registerSalesInquiries(app: Express) {
         q: req.query.q,
       });
 
-      const privacySchemaReady = await hasProspectPrivacySchema();
-      const privacySelectCols = privacySchemaReady
+      const privacySchema = await getProspectPrivacySchema();
+      const privacySchemaReady = privacySchema.state === "complete";
+      const privacySelectCols = privacySchema.storageReady
         ? `, original_marketing_consent, marketing_consent_withdrawn_at,
                      marketing_consent_withdrawn_by_user_id, marketing_consent_withdrawn_by_name,
-                     marketing_consent_withdrawal_reason`
+                     marketing_consent_withdrawal_reason, inquiry_withdrawn_at, inquiry_withdrawal_effective_at,
+                     inquiry_withdrawn_by_name, inquiry_withdrawal_verification_method, inquiry_withdrawal_reason`
         : ``;
 
       const [rowsRes, auditRes, countsRes, stageRowsRes, enrollmentsRes, availability, availabilityAuditRes, privacyReqRes] =
@@ -2770,11 +2811,15 @@ export function registerSalesInquiries(app: Express) {
             params,
           ),
           pool.query(
-            `SELECT id, inquiry_id, environment, actor_user_id, actor_name, previous_status, new_status, note, created_at
-               FROM sales_inquiry_audit
-              WHERE environment = $1
-              ORDER BY created_at ASC, id ASC
-              LIMIT 500`,
+            // Keep the NEWEST 500 entries (returned oldest-first; the client renders newest-first)
+            `SELECT * FROM (
+               SELECT id, inquiry_id, environment, actor_user_id, actor_name, previous_status, new_status, note, created_at
+                 FROM sales_inquiry_audit
+                WHERE environment = $1
+                ORDER BY created_at DESC, id DESC
+                LIMIT 500
+             ) recent
+             ORDER BY created_at ASC, id ASC`,
             [environment],
           ),
           pool.query(
@@ -2802,7 +2847,7 @@ export function registerSalesInquiries(app: Express) {
               ORDER BY a.id DESC
               LIMIT 20`,
           ),
-          privacySchemaReady
+          privacySchema.storageReady
             ? pool.query(
                 `SELECT id, inquiry_id, environment, request_type, status, requested_at,
                         completed_at, actor_user_id, actor_name, reason, fulfillment_evidence,
@@ -3229,7 +3274,7 @@ export function registerSalesInquiries(app: Express) {
       if (d.exportProfile === "marketing" && privacySchemaState === "partial") {
         return res.status(503).json({
           code: "privacy_schema_partial",
-          message: "Marketing-Safe export is blocked because the prospect privacy schema is partially applied. Complete migration 0013 before exporting.",
+          message: "Marketing-Safe export is blocked because the prospect privacy schema is partially applied (tables, columns, or database triggers are missing). Apply migration 0013 in full before exporting.",
         });
       }
       const effectiveClause =
@@ -3345,6 +3390,16 @@ export function registerSalesInquiries(app: Express) {
         const client = await pool.connect();
         try {
           await client.query("BEGIN");
+          // Lock order must match public submission (advisory lock, then row lock) to avoid deadlocks.
+          const { rows: [lookup] } = await client.query(
+            `SELECT business_email FROM sales_inquiries WHERE id = $1 AND environment = $2`,
+            [id, environment],
+          );
+          if (lookup) {
+            await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [
+              `marketing_suppression:${environment}:${marketingSuppressionEmailHash(lookup.business_email)}`,
+            ]);
+          }
           const { rows: [existing] } = await client.query(
             `SELECT id, environment, inquiry_type, status, qualification_status, business_email,
                     contact_consent, marketing_consent, original_marketing_consent,
@@ -3364,12 +3419,6 @@ export function registerSalesInquiries(app: Express) {
 
           const emailNorm = normalizeInquiryEmail(existing.business_email);
           const emailHash = marketingSuppressionEmailHash(emailNorm);
-
-          // Serialize concurrent public submission and admin marketing withdrawal for this (environment, normalized email)
-          await client.query(
-            `SELECT pg_advisory_xact_lock(hashtext($1))`,
-            [`marketing_suppression:${environment}:${emailHash}`],
-          );
 
           const actorName = req.user?.name ?? req.user?.email ?? "Platform Owner";
 
@@ -3520,6 +3569,143 @@ export function registerSalesInquiries(app: Express) {
         }
       } catch {
         return res.status(500).json({ message: "Unable to withdraw marketing consent." });
+      }
+    },
+  );
+
+  // Canonical Platform Owner: read-only suppression verification for the fulfillment dialog
+  app.get(
+    "/api/platform-admin/inquiries/:id/marketing-suppression-status",
+    requirePlatformOwner,
+    async (req, res) => {
+      try {
+        res.setHeader("Cache-Control", "no-store");
+        if (!(await hasProspectPrivacySchema())) {
+          return res.status(503).json({
+            code: "privacy_schema_migration_required",
+            message: "Prospect privacy schema migration (0013) has not been applied in this database.",
+          });
+        }
+        const environment = resolveInquiryEnvironment();
+        const id = Number(req.params.id);
+        if (!Number.isInteger(id) || id <= 0) {
+          return res.status(400).json({ message: "Invalid inquiry ID." });
+        }
+        const { rows: [inquiry] } = await pool.query(
+          `SELECT business_email FROM sales_inquiries WHERE id = $1 AND environment = $2`,
+          [id, environment],
+        );
+        if (!inquiry) {
+          return res.status(404).json({ code: "inquiry_not_found", message: "Inquiry not found in this environment." });
+        }
+        const { emailHashPrefix, ...status } = await getMarketingSuppressionStatus(pool, environment, inquiry.business_email);
+        return res.json(status);
+      } catch {
+        return res.status(500).json({ message: "Unable to verify marketing suppression." });
+      }
+    },
+  );
+
+  // Canonical Platform Owner: record explicit inquiry (privacy) withdrawal evidence.
+  // Never changes sales status/stage or marketing consent, and never deletes anything. Idempotent.
+  app.post(
+    "/api/platform-admin/inquiries/:id/record-inquiry-withdrawal",
+    requirePlatformOwner,
+    platformCsrf,
+    requireRecentSignIn,
+    async (req, res) => {
+      try {
+        res.setHeader("Cache-Control", "no-store");
+        if (!(await hasProspectPrivacySchema())) {
+          return res.status(503).json({
+            code: "privacy_schema_migration_required",
+            message: "Prospect privacy schema migration (0013) has not been applied in this database.",
+          });
+        }
+        const environment = resolveInquiryEnvironment();
+        const id = Number(req.params.id);
+        if (!Number.isInteger(id) || id <= 0) {
+          return res.status(400).json({ message: "Invalid inquiry ID." });
+        }
+        const parsed = z
+          .object({
+            reason: z.string().trim().min(5, "Provide a privacy-minimized reason (at least 5 characters).").max(500),
+            verificationMethod: z.enum(["email_reply_verified", "owner_direct_verification", "authenticated_admin_review"], {
+              errorMap: () => ({ message: "Choose how the withdrawal request was verified." }),
+            }),
+            effectiveAt: z.string().datetime({ message: "Effective date is invalid." }).optional(),
+          })
+          .strict()
+          .safeParse(req.body ?? {});
+        if (!parsed.success) {
+          return res.status(400).json({ message: parsed.error.errors[0]?.message ?? "Invalid inquiry withdrawal." });
+        }
+        if (parsed.data.effectiveAt && Date.parse(parsed.data.effectiveAt) > Date.now()) {
+          return res.status(400).json({ message: "Effective date cannot be in the future." });
+        }
+
+        const client = await pool.connect();
+        try {
+          await client.query("BEGIN");
+          const columns = `id, inquiry_type, status, qualification_status, inquiry_withdrawn_at,
+                           inquiry_withdrawal_effective_at, inquiry_withdrawn_by_name,
+                           inquiry_withdrawal_verification_method, inquiry_withdrawal_reason`;
+          const { rows: [existing] } = await client.query(
+            `SELECT ${columns} FROM sales_inquiries WHERE id = $1 AND environment = $2 FOR UPDATE`,
+            [id, environment],
+          );
+          if (!existing) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({ code: "inquiry_not_found", message: "Inquiry not found in this environment." });
+          }
+          if (existing.inquiry_withdrawn_at) {
+            await client.query("COMMIT");
+            return res.status(200).json({ alreadyWithdrawn: true, inquiry: existing });
+          }
+          const actorName = req.user?.name ?? req.user?.email ?? "Platform Owner";
+          const { rows: [updated] } = await client.query(
+            `UPDATE sales_inquiries
+                SET inquiry_withdrawn_at = now(),
+                    inquiry_withdrawal_effective_at = COALESCE($3::timestamptz, now()),
+                    inquiry_withdrawn_by_user_id = $4,
+                    inquiry_withdrawn_by_name = $5,
+                    inquiry_withdrawal_verification_method = $6,
+                    inquiry_withdrawal_reason = $7,
+                    updated_at = now()
+              WHERE id = $1 AND environment = $2
+              RETURNING ${columns}`,
+            [id, environment, parsed.data.effectiveAt ?? null, req.user?.id ?? null, actorName,
+              parsed.data.verificationMethod, parsed.data.reason],
+          );
+          const salesStatus = existing.qualification_status ?? existing.status;
+          await client.query(
+            `INSERT INTO sales_inquiry_audit
+               (inquiry_id, environment, actor_user_id, actor_name, previous_status, new_status, note)
+             VALUES ($1, $2, $3, $4, $5, 'inquiry_withdrawal_recorded', $6)`,
+            [id, environment, req.user?.id ?? null, actorName, salesStatus, parsed.data.reason],
+          );
+          await client.query(
+            `INSERT INTO platform_audit_logs
+               (actor_user_id, action, workspace_id, target_user_id, reason, details, outcome)
+             VALUES ($1, 'prospect.inquiry_withdrawal_recorded', NULL, NULL, $2, $3::json, 'success')`,
+            [req.user?.id ?? null, parsed.data.reason, JSON.stringify({
+              inquiryId: id,
+              environment,
+              inquiryType: existing.inquiry_type,
+              verificationMethod: parsed.data.verificationMethod,
+              effectiveAt: updated.inquiry_withdrawal_effective_at,
+            })],
+          );
+          await client.query("COMMIT");
+          return res.status(200).json({ alreadyWithdrawn: false, inquiry: updated });
+        } catch (txErr) {
+          await client.query("ROLLBACK").catch(() => {});
+          throw txErr;
+        } finally {
+          client.release();
+        }
+      } catch {
+        return res.status(500).json({ message: "Unable to record inquiry withdrawal." });
       }
     },
   );
@@ -3684,6 +3870,8 @@ export function registerSalesInquiries(app: Express) {
           .object({
             status: z.enum(PRIVACY_REQUEST_STATUSES),
             reason: z.string().trim().min(5, "Provide a privacy-minimized reason (at least 5 characters).").max(500),
+            confirmCorrectionsCompleted: z.boolean().optional(),
+            confirmDeliveryCompleted: z.boolean().optional(),
             confirmManualFulfillment: z.boolean().optional(),
             fulfillmentEvidence: fulfillmentEvidenceSchema.optional(),
           })
@@ -3699,7 +3887,9 @@ export function registerSalesInquiries(app: Express) {
           const { rows: [existing] } = await client.query(
             `SELECT r.id, r.inquiry_id, r.environment, r.request_type, r.status, r.requested_at, r.completed_at,
                     i.inquiry_type, i.status AS inquiry_status, i.qualification_status, i.business_email,
-                    i.marketing_consent, i.marketing_consent_withdrawn_at
+                    i.marketing_consent, i.marketing_consent_withdrawn_at,
+                    i.inquiry_withdrawn_at, i.inquiry_withdrawal_effective_at,
+                    i.inquiry_withdrawn_by_user_id, i.inquiry_withdrawal_verification_method
                FROM prospect_privacy_requests r
                JOIN sales_inquiries i ON i.id = r.inquiry_id AND i.environment = r.environment
               WHERE r.id = $1 AND r.inquiry_id = $2 AND r.environment = $3
@@ -3715,24 +3905,8 @@ export function registerSalesInquiries(app: Express) {
           if (parsed.data.status === "completed") {
             const ev = parsed.data.fulfillmentEvidence;
             if (existing.request_type === "marketing_withdrawal") {
-              const emailNorm = normalizeInquiryEmail(existing.business_email);
-              const emailHash = marketingSuppressionEmailHash(emailNorm);
-              const { rows: [sup] } = await client.query<{ id: number; suppressed_at: string }>(
-                `SELECT id, suppressed_at
-                   FROM marketing_consent_suppressions
-                  WHERE environment = $1 AND email_hash = $2 AND reconsented_at IS NULL
-                  LIMIT 1`,
-                [environment, emailHash],
-              );
-              const { rows: [unsuppressed] } = await client.query<{ cnt: number }>(
-                `SELECT COUNT(*)::int AS cnt
-                   FROM sales_inquiries
-                  WHERE environment = $1
-                    AND LOWER(BTRIM(business_email)) = $2
-                    AND (marketing_consent IS TRUE OR marketing_consent_withdrawn_at IS NULL)`,
-                [environment, emailNorm],
-              );
-              if (!sup || Number(unsuppressed?.cnt ?? 0) > 0) {
+              const status = await getMarketingSuppressionStatus(client, environment, existing.business_email);
+              if (!status.verified) {
                 await client.query("ROLLBACK");
                 return res.status(409).json({
                   code: "fulfillment_precondition_unmet",
@@ -3741,38 +3915,33 @@ export function registerSalesInquiries(app: Express) {
               }
               verifiedEvidence = {
                 verifiedType: "marketing_withdrawal",
-                suppressionRecordId: sup.id,
-                suppressedAt: sup.suppressed_at,
-                emailHashPrefix: emailHash.slice(0, 12),
+                suppressionRecordId: status.suppressionRecordId,
+                suppressedAt: status.suppressedAt,
+                emailHashPrefix: status.emailHashPrefix,
                 verificationMethod: ev?.verificationMethod ?? "authenticated_admin_review",
               };
             } else if (existing.request_type === "inquiry_withdrawal") {
-              const isWithdrawn =
-                existing.inquiry_type === "founding_customer"
-                  ? normalizeFoundingStage(existing.qualification_status, existing.inquiry_status) === "withdrawn"
-                  : existing.inquiry_status === "lost";
-              if (!isWithdrawn) {
+              // Sales outcomes (lost / withdrawn stage) are NOT privacy withdrawal evidence.
+              if (!existing.inquiry_withdrawn_at) {
                 await client.query("ROLLBACK");
                 return res.status(409).json({
                   code: "fulfillment_precondition_unmet",
-                  message:
-                    existing.inquiry_type === "founding_customer"
-                      ? "Cannot mark inquiry withdrawal completed until the Founding Customer inquiry stage is set to Withdrawn."
-                      : "Cannot mark inquiry withdrawal completed until the inquiry status is set to Lost/Withdrawn.",
+                  message: "Cannot mark inquiry withdrawal completed until explicit inquiry withdrawal evidence is recorded. A lost or withdrawn sales outcome does not count.",
                 });
               }
               verifiedEvidence = {
                 verifiedType: "inquiry_withdrawal",
-                verifiedInquiryState:
-                  existing.inquiry_type === "founding_customer" ? "withdrawn" : existing.inquiry_status,
-                verificationMethod: ev?.verificationMethod ?? "authenticated_admin_review",
+                inquiryWithdrawnAt: existing.inquiry_withdrawn_at,
+                effectiveAt: existing.inquiry_withdrawal_effective_at,
+                recordedByUserId: existing.inquiry_withdrawn_by_user_id,
+                verificationMethod: existing.inquiry_withdrawal_verification_method,
               };
             } else if (existing.request_type === "correction") {
-              if (!ev?.correctedFields?.length || !ev?.verificationMethod) {
+              if (!ev?.correctedFields?.length || !ev?.verificationMethod || parsed.data.confirmCorrectionsCompleted !== true) {
                 await client.query("ROLLBACK");
                 return res.status(409).json({
                   code: "fulfillment_evidence_required",
-                  message: "Completing a correction request requires verificationMethod and allowlisted correctedFields (field names only, never raw personal values).",
+                  message: "Completing a correction request requires a verification method, at least one corrected field name (never personal values), and confirmation that the corrections were completed.",
                 });
               }
               verifiedEvidence = {
@@ -3781,11 +3950,11 @@ export function registerSalesInquiries(app: Express) {
                 verificationMethod: ev.verificationMethod,
               };
             } else if (existing.request_type === "access") {
-              if (!ev?.deliveryChannel || !ev?.verificationMethod) {
+              if (!ev?.deliveryChannel || !ev?.verificationMethod || parsed.data.confirmDeliveryCompleted !== true) {
                 await client.query("ROLLBACK");
                 return res.status(409).json({
                   code: "fulfillment_evidence_required",
-                  message: "Completing an access request requires verificationMethod and deliveryChannel.",
+                  message: "Completing an access request requires a verification method, delivery channel, and confirmation that delivery was completed.",
                 });
               }
               verifiedEvidence = {

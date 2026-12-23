@@ -476,7 +476,20 @@ test("Phase 6G.12F.5A — Privacy fulfillment integrity blocks unfulfilled compl
     });
     assert.equal(badInqW.status, 409);
 
+    // A withdrawn sales stage alone is NOT privacy withdrawal evidence
     await pool.query(`UPDATE sales_inquiries SET qualification_status = 'withdrawn', status = 'lost' WHERE id = $1`, [inq.id]);
+    const stageOnly = await fetch(`${srv.base}/api/platform-admin/inquiries/${inq.id}/privacy-requests/${inqWReq.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", "x-test-role": "owner", "x-platform-csrf": "csrf-6g12f5", origin: srv.base },
+      body: JSON.stringify({ status: "completed", reason: "Stage alone must not complete" }),
+    });
+    assert.equal(stageOnly.status, 409);
+    const recorded = await fetch(`${srv.base}/api/platform-admin/inquiries/${inq.id}/record-inquiry-withdrawal`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-test-role": "owner", "x-platform-csrf": "csrf-6g12f5", origin: srv.base },
+      body: JSON.stringify({ reason: "Verified withdrawal request", verificationMethod: "email_reply_verified" }),
+    });
+    assert.equal(recorded.status, 200);
     const okInqW = await fetch(`${srv.base}/api/platform-admin/inquiries/${inq.id}/privacy-requests/${inqWReq.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json", "x-test-role": "owner", "x-platform-csrf": "csrf-6g12f5", origin: srv.base },
@@ -498,6 +511,7 @@ test("Phase 6G.12F.5A — Privacy fulfillment integrity blocks unfulfilled compl
       body: JSON.stringify({
         status: "completed",
         reason: "Updated company name per verified reply",
+        confirmCorrectionsCompleted: true,
         fulfillmentEvidence: {
           verificationMethod: "email_reply_verified",
           correctedFields: ["company_name"],
@@ -519,6 +533,7 @@ test("Phase 6G.12F.5A — Privacy fulfillment integrity blocks unfulfilled compl
       body: JSON.stringify({
         status: "completed",
         reason: "Delivered summary to verified email",
+        confirmDeliveryCompleted: true,
         fulfillmentEvidence: {
           verificationMethod: "email_reply_verified",
           deliveryChannel: "verified_email",
@@ -587,6 +602,7 @@ test("Phase 6G.12F.5A — Migration 0013 pre-migration upgrade, idempotent reapp
 
   try {
     // 1. Simulate pre-0013 schema inside this disposable test DB
+    await pool.query(`DROP TRIGGER IF EXISTS trg_sales_inquiries_marketing_suppression ON sales_inquiries`);
     await pool.query(`DROP TABLE IF EXISTS prospect_privacy_requests CASCADE`);
     await pool.query(`DROP TABLE IF EXISTS marketing_consent_suppressions CASCADE`);
     await pool.query(`
@@ -595,7 +611,13 @@ test("Phase 6G.12F.5A — Migration 0013 pre-migration upgrade, idempotent reapp
         DROP COLUMN IF EXISTS marketing_consent_withdrawn_at,
         DROP COLUMN IF EXISTS marketing_consent_withdrawn_by_user_id,
         DROP COLUMN IF EXISTS marketing_consent_withdrawn_by_name,
-        DROP COLUMN IF EXISTS marketing_consent_withdrawal_reason
+        DROP COLUMN IF EXISTS marketing_consent_withdrawal_reason,
+        DROP COLUMN IF EXISTS inquiry_withdrawn_at,
+        DROP COLUMN IF EXISTS inquiry_withdrawal_effective_at,
+        DROP COLUMN IF EXISTS inquiry_withdrawn_by_user_id,
+        DROP COLUMN IF EXISTS inquiry_withdrawn_by_name,
+        DROP COLUMN IF EXISTS inquiry_withdrawal_verification_method,
+        DROP COLUMN IF EXISTS inquiry_withdrawal_reason
     `);
 
     // 2. Seed historical pre-migration inquiries with NULL consent_recorded_at & NULL disclosure_version
@@ -655,6 +677,199 @@ test("Phase 6G.12F.5A — Migration 0013 pre-migration upgrade, idempotent reapp
   }
 });
 
+async function withPrivacyApp(run: (srv: Awaited<ReturnType<typeof startPrivacyTestApp>>) => Promise<void>) {
+  await seedOpenDevWaitlist();
+  // The previous test leaves this disposable DB upgraded; reapplying is idempotent.
+  await pool.query(fs.readFileSync(path.resolve(process.cwd(), "migrations/0013_phase6g12f5_prospect_privacy_controls.sql"), "utf8"));
+  setInquiryEnvironmentForTests("development");
+  setRateLimitEnvForTests({
+    NODE_ENV: "development",
+    PUBLIC_INQUIRY_RATE_LIMIT_MODE: "ip_independent",
+    PUBLIC_INQUIRY_RATE_LIMIT_SECRET: TEST_RATE_SECRET,
+  });
+  await resetInquiryRateLimitsForTests();
+  const srv = await startPrivacyTestApp();
+  try {
+    await run(srv);
+  } finally {
+    await srv.close();
+    setInquiryEnvironmentForTests(null);
+    setRateLimitEnvForTests(null);
+  }
+}
+
+const adminHeaders = (base: string, role = "owner", extra: Record<string, string> = {}) => ({
+  "Content-Type": "application/json",
+  "x-test-role": role,
+  "x-platform-csrf": "csrf-6g12f5",
+  origin: base,
+  ...extra,
+});
+
+async function seedInquiry(email: string, key: string, environment = "development", status = "new") {
+  const { rows: [row] } = await pool.query(
+    `INSERT INTO sales_inquiries
+       (environment, inquiry_type, status, first_name, last_name, business_email,
+        company_name, requirements, contact_consent, marketing_consent, dedup_hash)
+     VALUES ($1, 'enterprise', $2, 'Sam', 'Synthetic', $3, 'Synthetic Co', 'Scope', true, true, $4)
+     RETURNING id`,
+    [environment, status, email, key],
+  );
+  return row.id as number;
+}
+
+test("Phase 6G.12F.5B — lost is not withdrawal; explicit evidence is owner-only, idempotent, and preserves sales and marketing state", async () => {
+  await withPrivacyApp(async (srv) => {
+    const id = await seedInquiry("lost-lead@example.invalid", "dedup-5b-lost", "development", "lost");
+    const prodId = await seedInquiry("lost-lead@example.invalid", "dedup-5b-lost-prod", "production", "lost");
+    const api = (p: string) => `${srv.base}/api/platform-admin/inquiries/${p}`;
+    const { privacyRequest } = await (await fetch(api(`${id}/privacy-requests`), {
+      method: "POST", headers: adminHeaders(srv.base),
+      body: JSON.stringify({ requestType: "inquiry_withdrawal", reason: "Recorded request" }),
+    })).json();
+    const complete = (role = "owner") => fetch(api(`${id}/privacy-requests/${privacyRequest.id}`), {
+      method: "PATCH", headers: adminHeaders(srv.base, role),
+      body: JSON.stringify({ status: "completed", reason: "Completing request" }),
+    });
+    assert.equal((await complete()).status, 409);
+    assert.equal((await complete("super_admin")).status, 403);
+
+    const body = { reason: "Verified withdrawal", verificationMethod: "owner_direct_verification" };
+    const record = (target: number, role = "owner", extra = {}, payload: object = body) =>
+      fetch(api(`${target}/record-inquiry-withdrawal`), {
+        method: "POST", headers: adminHeaders(srv.base, role, extra), body: JSON.stringify(payload),
+      });
+    assert.equal((await record(id, "super_admin")).status, 403);
+    assert.ok([401, 403].includes((await record(id, "owner", { "x-test-stale-auth": "true" })).status));
+    assert.equal((await record(prodId)).status, 404);
+    assert.equal((await record(id, "owner", {}, { reason: "No method" })).status, 400);
+    assert.equal((await record(id, "owner", {}, { ...body, effectiveAt: "2999-01-01T00:00:00.000Z" })).status, 400);
+    assert.equal((await fetch(api(`${id}/marketing-suppression-status`), { headers: adminHeaders(srv.base, "super_admin") })).status, 403);
+
+    const first = await (await record(id, "owner", {}, { ...body, effectiveAt: "2020-01-02T00:00:00.000Z" })).json();
+    assert.equal(first.alreadyWithdrawn, false);
+    const second = await (await record(id)).json();
+    assert.equal(second.alreadyWithdrawn, true);
+    assert.equal(second.inquiry.inquiry_withdrawn_at, first.inquiry.inquiry_withdrawn_at);
+    assert.equal((await complete()).status, 200);
+
+    const { rows: [after] } = await pool.query(`SELECT * FROM sales_inquiries WHERE id = $1`, [id]);
+    assert.equal(after.status, "lost");
+    assert.equal(after.marketing_consent, true);
+    assert.equal(after.inquiry_withdrawal_effective_at.toISOString(), "2020-01-02T00:00:00.000Z");
+    assert.equal(after.inquiry_withdrawn_by_name, "Canonical Owner");
+    const { rows: [prod] } = await pool.query(`SELECT inquiry_withdrawn_at FROM sales_inquiries WHERE id = $1`, [prodId]);
+    assert.equal(prod.inquiry_withdrawn_at, null);
+  });
+});
+
+test("Phase 6G.12F.5B — correction, access, and deletion require explicit completion confirmation", async () => {
+  await withPrivacyApp(async (srv) => {
+    const id = await seedInquiry("confirm@example.invalid", "dedup-5b-confirm");
+    const cases = [
+      ["correction", { fulfillmentEvidence: { verificationMethod: "email_reply_verified", correctedFields: ["job_title"] } }],
+      ["access", { fulfillmentEvidence: { verificationMethod: "email_reply_verified", deliveryChannel: "verified_email" } }],
+      ["personal_data_deletion", { fulfillmentEvidence: { verificationMethod: "email_reply_verified", manualFulfillmentVerified: true, manualReferenceId: "REF-0001" } }],
+    ] as const;
+    for (const [requestType, payload] of cases) {
+      const base = `${srv.base}/api/platform-admin/inquiries/${id}/privacy-requests`;
+      const { privacyRequest } = await (await fetch(base, {
+        method: "POST", headers: adminHeaders(srv.base),
+        body: JSON.stringify({ requestType, reason: "Recorded request" }),
+      })).json();
+      const res = await fetch(`${base}/${privacyRequest.id}`, {
+        method: "PATCH", headers: adminHeaders(srv.base),
+        body: JSON.stringify({ status: "completed", reason: "Missing confirmation", ...payload }),
+      });
+      assert.equal(res.status, 409, requestType);
+    }
+  });
+});
+
+test("Phase 6G.12F.5B — database enforces suppression for pre-0013 style writes and protects suppression rows", async () => {
+  await withPrivacyApp(async (srv) => {
+    const id = await seedInquiry("rollback@example.invalid", "dedup-5b-rb");
+    const res = await fetch(`${srv.base}/api/platform-admin/inquiries/${id}/withdraw-marketing-consent`, {
+      method: "POST", headers: adminHeaders(srv.base), body: JSON.stringify({ reason: "Opt out" }),
+    });
+    assert.equal(res.status, 200);
+    // Legacy writers know nothing about suppression columns or tables
+    const legacyId = await seedInquiry(" \tRollBack@Example.Invalid\n", "dedup-5b-rb-legacy");
+    const prodId = await seedInquiry("rollback@example.invalid", "dedup-5b-rb-prod", "production");
+    await pool.query(`UPDATE sales_inquiries SET marketing_consent = TRUE WHERE id = ANY($1::int[])`, [[id, legacyId]]);
+    const { rows } = await pool.query(
+      `SELECT id, marketing_consent, original_marketing_consent, marketing_consent_withdrawn_at
+         FROM sales_inquiries WHERE id = ANY($1::int[]) ORDER BY id`,
+      [[id, legacyId, prodId]],
+    );
+    assert.deepEqual(rows.map((r) => r.marketing_consent), [false, false, true]);
+    assert.equal(rows[1].original_marketing_consent, true);
+    assert.ok(rows[1].marketing_consent_withdrawn_at);
+    assert.equal(rows[2].marketing_consent_withdrawn_at, null);
+    await assert.rejects(() => pool.query(`DELETE FROM marketing_consent_suppressions`), /marketing_suppression_protected/);
+  });
+});
+
+test("Phase 6G.12F.5B — duplicate submission racing withdrawal of the same row does not deadlock", async () => {
+  await withPrivacyApp(async (srv) => {
+    for (let n = 0; n < 6; n++) {
+      await resetInquiryRateLimitsForTests();
+      const payload = {
+        inquiryType: "enterprise", firstName: "Dee", lastName: "Dup",
+        businessEmail: `dup-race-${n}@example.invalid`, companyName: "Dup Co",
+        tenantCountLabel: "5–10 locations", requirements: "Synthetic duplicate race",
+        contactConsent: true, marketingConsent: true,
+      };
+      const submit = () => fetch(`${srv.base}/api/public/inquiries`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      });
+      assert.equal((await submit()).status, 202);
+      const { rows: [row] } = await pool.query(`SELECT id FROM sales_inquiries WHERE business_email = $1`, [payload.businessEmail]);
+      const [dup, withdraw] = await Promise.all([
+        submit(),
+        fetch(`${srv.base}/api/platform-admin/inquiries/${row.id}/withdraw-marketing-consent`, {
+          method: "POST", headers: adminHeaders(srv.base), body: JSON.stringify({ reason: "Opt out" }),
+        }),
+      ]);
+      assert.equal(dup.status, 202);
+      assert.equal(withdraw.status, 200);
+    }
+  });
+});
+
+test("Phase 6G.12F.5B — tables without triggers (publish-style copy) report partial and fail closed", async () => {
+  await withPrivacyApp(async (srv) => {
+    const id = await seedInquiry("notrigger@example.invalid", "dedup-5b-nt");
+    const withdraw = () => fetch(`${srv.base}/api/platform-admin/inquiries/${id}/withdraw-marketing-consent`, {
+      method: "POST", headers: adminHeaders(srv.base), body: JSON.stringify({ reason: "Opt out" }),
+    });
+    assert.equal((await withdraw()).status, 200);
+    await pool.query(`ALTER TABLE sales_inquiries DISABLE TRIGGER trg_sales_inquiries_marketing_suppression`);
+    try {
+      const exported = await fetch(`${srv.base}/api/platform-admin/inquiries/export`, {
+        method: "POST", headers: adminHeaders(srv.base), body: JSON.stringify({ exportProfile: "marketing" }),
+      });
+      assert.equal(exported.status, 503);
+      assert.equal((await withdraw()).status, 503);
+      // The application still applies suppression to new submissions
+      const submitted = await fetch(`${srv.base}/api/public/inquiries`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          inquiryType: "enterprise", firstName: "No", lastName: "Trigger",
+          businessEmail: "notrigger@example.invalid", companyName: "Second Co",
+          tenantCountLabel: "5–10 locations", requirements: "Synthetic partial schema",
+          contactConsent: true, marketingConsent: true,
+        }),
+      });
+      assert.equal(submitted.status, 202);
+      const { rows: [row] } = await pool.query(`SELECT marketing_consent FROM sales_inquiries WHERE company_name = 'Second Co'`);
+      assert.equal(row.marketing_consent, false);
+    } finally {
+      await pool.query(`ALTER TABLE sales_inquiries ENABLE TRIGGER trg_sales_inquiries_marketing_suppression`);
+    }
+  });
+});
+
 test("Phase 6G.12F.5A — Provisional retention policy remains disabled and excludes ServiceTitan-derived data", () => {
   assert.equal(PROVISIONAL_RETENTION_POLICY.enforcementEnabled, false);
   assert.equal(PROVISIONAL_RETENTION_POLICY.appliesToServiceTitanDerivedData, false);
@@ -665,4 +880,36 @@ test("Phase 6G.12F.5A — Provisional retention policy remains disabled and excl
   assert.equal(PROVISIONAL_RETENTION_POLICY.rules.expiredInvitations.value, 30);
   assert.equal(PROVISIONAL_RETENTION_POLICY.rules.notificationHistory.value, 12);
   assert.equal(PROVISIONAL_RETENTION_POLICY.rules.loginHistory.value, 12);
+});
+
+test("Phase 6G.12F.5B — withdrawal takes the suppression lock before the row lock (forced interleaving)", async () => {
+  await withPrivacyApp(async (srv) => {
+    const email = "lock-order@example.invalid";
+    const id = await seedInquiry(email, "dedup-5b-lock");
+    const submission = await pool.connect();
+    try {
+      await submission.query("BEGIN");
+      await submission.query("SET LOCAL lock_timeout = '5s'");
+      // Stand in for a duplicate submission: holds the suppression lock, then needs the row.
+      await submission.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [
+        `marketing_suppression:development:${marketingSuppressionEmailHash(email)}`,
+      ]);
+      const withdrawal = fetch(`${srv.base}/api/platform-admin/inquiries/${id}/withdraw-marketing-consent`, {
+        method: "POST", headers: adminHeaders(srv.base), body: JSON.stringify({ reason: "Opt out" }),
+      });
+      let waiting = false;
+      for (let i = 0; i < 100 && !waiting; i++) {
+        const { rows } = await pool.query(`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`);
+        waiting = rows.length > 0;
+        if (!waiting) await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(waiting, true);
+      await submission.query(`UPDATE sales_inquiries SET duplicate_submission_count = duplicate_submission_count + 1 WHERE id = $1`, [id]);
+      await submission.query("COMMIT");
+      assert.equal((await withdrawal).status, 200);
+    } finally {
+      await submission.query("ROLLBACK").catch(() => {});
+      submission.release();
+    }
+  });
 });
