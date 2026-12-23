@@ -160,11 +160,19 @@ export function computeRetryDelayMs(attemptCount: number): number {
   return Math.min(600_000, baseMs * Math.pow(2, Math.max(0, attemptCount - 1)));
 }
 
+export type NotificationEnvironment = "production" | "development";
+
+export function resolveActiveNotificationEnvironment(
+  cfg: ReturnType<typeof resolveEmailConfig> = resolveEmailConfig(),
+): NotificationEnvironment {
+  return cfg.isDevelopmentEnv ? "development" : "production";
+}
+
 /**
  * Queries server-authoritative test-send budget metrics for a given environment scope.
  * Never substitutes total outbox record count for consumed test capacity.
  */
-export async function getTestBudgetSummary(environmentScope = "development") {
+export async function getTestBudgetSummary(environmentScope: NotificationEnvironment = "development") {
   const { rows: [row] } = await pool.query(
     `SELECT
        COUNT(*) FILTER (WHERE delivery_mode = 'test_allowlist' AND state = ANY($2::text[]))::int AS reserved_or_consumed,
@@ -185,6 +193,67 @@ export async function getTestBudgetSummary(environmentScope = "development") {
     deliveredCount: Number(row?.delivered_count ?? 0),
     failedCount: Number(row?.failed_count ?? 0),
     reconciliationRequiredCount: Number(row?.reconciliation_required_count ?? 0),
+  };
+}
+
+/**
+ * Queries environment-scoped delivery overview metrics.
+ * - `currentStateCounts`: mutually exclusive counts of `notification_outbox.state` rows
+ *   for the active environment (each outbox record is counted in exactly one metric).
+ * - `historicalEventTotals`: counts of deduplicated `notification_delivery_events` rows
+ *   for the active environment (clearly separated from current-state counts).
+ */
+export async function getDeliveryOverviewMetrics(environmentScope: NotificationEnvironment) {
+  const { rows: [outboxRow] } = await pool.query(
+    `SELECT
+       COUNT(*)::int AS total_outbox,
+       COUNT(*) FILTER (WHERE state IN ('reserved', 'pending', 'sending', 'deferred'))::int AS queued_pending,
+       COUNT(*) FILTER (WHERE state = 'accepted')::int AS provider_accepted,
+       COUNT(*) FILTER (WHERE state = 'delivered')::int AS delivered,
+       COUNT(*) FILTER (WHERE state = 'failed')::int AS failed,
+       COUNT(*) FILTER (WHERE state = 'bounced')::int AS bounced,
+       COUNT(*) FILTER (WHERE state = 'complained')::int AS complaints,
+       COUNT(*) FILTER (WHERE state = 'reconciliation_required')::int AS reconciliation_required,
+       COUNT(*) FILTER (WHERE state = 'suppressed')::int AS suppressed
+     FROM notification_outbox
+     WHERE environment = $1`,
+    [environmentScope],
+  );
+
+  const { rows: [eventRow] } = await pool.query(
+    `SELECT
+       COUNT(*)::int AS total_events,
+       COUNT(*) FILTER (WHERE event_type = 'email.delivered')::int AS delivered_events,
+       COUNT(*) FILTER (WHERE event_type = 'email.bounced')::int AS bounced_events,
+       COUNT(*) FILTER (WHERE event_type = 'email.complained')::int AS complained_events,
+       COUNT(*) FILTER (WHERE event_type = 'email.delivery_delayed')::int AS delayed_events
+     FROM notification_delivery_events
+     WHERE environment = $1`,
+    [environmentScope],
+  );
+
+  return {
+    environment: environmentScope,
+    reportingPeriod: "all_time" as const,
+    reportingPeriodLabel: "All-time current outbox state",
+    currentStateCounts: {
+      queuedPending: Number(outboxRow?.queued_pending ?? 0),
+      providerAccepted: Number(outboxRow?.provider_accepted ?? 0),
+      delivered: Number(outboxRow?.delivered ?? 0),
+      failed: Number(outboxRow?.failed ?? 0),
+      bounced: Number(outboxRow?.bounced ?? 0),
+      complaints: Number(outboxRow?.complaints ?? 0),
+      reconciliationRequired: Number(outboxRow?.reconciliation_required ?? 0),
+      suppressed: Number(outboxRow?.suppressed ?? 0),
+      totalOutbox: Number(outboxRow?.total_outbox ?? 0),
+    },
+    historicalEventTotals: {
+      totalEvents: Number(eventRow?.total_events ?? 0),
+      deliveredEvents: Number(eventRow?.delivered_events ?? 0),
+      bouncedEvents: Number(eventRow?.bounced_events ?? 0),
+      complainedEvents: Number(eventRow?.complained_events ?? 0),
+      delayedEvents: Number(eventRow?.delayed_events ?? 0),
+    },
   };
 }
 
@@ -902,63 +971,102 @@ export async function processResendDeliveryEvent(params: {
 }
 
 export function registerNotificationRoutes(app: Express) {
-  // Platform Super Admin: Full readiness, server-authoritative budget, warnings, templates & delivery audit history
+  // Platform Super Admin: Environment-aware readiness, delivery overview, optional dev budget, warnings, templates & delivery audit history
+  // Active environment is derived EXCLUSIVELY from server-side configuration (never from client headers/query/body).
   app.get("/api/platform-admin/notifications/status", requireSuperAdmin, async (_req, res) => {
     try {
       const cfg = resolveEmailConfig();
-      const budget = await getTestBudgetSummary("development");
-      const primaryRecipient = cfg.allowlist[0] ?? null;
+      const activeEnvironment = resolveActiveNotificationEnvironment(cfg);
+      const isDev = activeEnvironment === "development";
+
+      const deliveryOverview = await getDeliveryOverviewMetrics(activeEnvironment);
+      const budget = isDev ? await getTestBudgetSummary("development") : null;
+
       let recipientSuppressed = false;
-      if (primaryRecipient) {
-        const { rows: [sup] } = await pool.query(
-          `SELECT id FROM notification_suppression_list WHERE recipient_hash = $1 AND resolved_at IS NULL`,
-          [sha256(primaryRecipient)],
-        );
-        recipientSuppressed = Boolean(sup);
+      if (isDev) {
+        const primaryRecipient = cfg.allowlist[0] ?? null;
+        if (primaryRecipient) {
+          const { rows: [sup] } = await pool.query(
+            `SELECT id FROM notification_suppression_list WHERE recipient_hash = $1 AND resolved_at IS NULL`,
+            [sha256(primaryRecipient)],
+          );
+          recipientSuppressed = Boolean(sup);
+        }
       }
 
       const { rows: history } = await pool.query(
         `SELECT id, business_event_key, notification_type, recipient_email_masked, template_version,
-                delivery_mode, state, attempt_count, provider_message_id, last_error_class, created_at, updated_at
+                environment, delivery_mode, state, attempt_count, provider_message_id, last_error_class, created_at, updated_at
          FROM notification_outbox
-         WHERE environment = 'development'
+         WHERE environment = $1
          ORDER BY created_at DESC LIMIT 100`,
+        [activeEnvironment],
       );
-      const { rows: [lastTest] } = await pool.query(
-        `SELECT updated_at, provider_message_id FROM notification_outbox
-         WHERE environment = 'development' AND delivery_mode = 'test_allowlist' AND state IN ('accepted', 'delivered')
-         ORDER BY updated_at DESC LIMIT 1`,
+
+      const { rows: deliveryEvents } = await pool.query(
+        `SELECT id, provider_event_id, outbox_id, provider_message_id, event_type, environment, payload_summary, received_at
+         FROM notification_delivery_events
+         WHERE environment = $1
+         ORDER BY received_at DESC LIMIT 50`,
+        [activeEnvironment],
       );
+
+      let lastSuccessfulControlledTest: string | null = null;
+      if (isDev) {
+        const { rows: [lastTest] } = await pool.query(
+          `SELECT updated_at, provider_message_id FROM notification_outbox
+           WHERE environment = $1 AND delivery_mode = 'test_allowlist' AND state IN ('accepted', 'delivered')
+           ORDER BY updated_at DESC LIMIT 1`,
+          ["development"],
+        );
+        lastSuccessfulControlledTest = lastTest?.updated_at ?? null;
+      }
 
       const disabledReasons: string[] = [];
       const warnings: string[] = [];
-      if (!cfg.isDevelopmentEnv) disabledReasons.push("Controlled testing is only permitted in the development environment.");
-      if (cfg.deliveryMode !== "test_allowlist") disabledReasons.push(`Delivery mode is currently '${cfg.deliveryMode}'. Change EMAIL_DELIVERY_MODE to 'test_allowlist' after owner approval to enable controlled testing.`);
+
       if (!cfg.apiKeyConfigured) {
-        disabledReasons.push("RESEND_API_KEY is not configured in Replit Secrets.");
+        if (isDev) disabledReasons.push("RESEND_API_KEY is not configured in Replit Secrets.");
         warnings.push("Add a domain-scoped sending-only RESEND_API_KEY to Replit Secrets.");
       }
       if (!cfg.fromAddressConfigured || !cfg.senderDomainMatchesApproved) {
-        disabledReasons.push(`Sender address must use approved domain ${cfg.approvedDomain}.`);
+        if (isDev) disabledReasons.push(`Sender address must use approved domain ${cfg.approvedDomain}.`);
         warnings.push(`Configure RESEND_FROM_EMAIL using @${cfg.approvedDomain}.`);
       }
       if (cfg.domainVerificationStatus !== "verified_by_owner") {
-        disabledReasons.push("Sending domain verification has not been confirmed (RESEND_DOMAIN_VERIFIED=true).");
+        if (isDev) disabledReasons.push("Sending domain verification has not been confirmed (RESEND_DOMAIN_VERIFIED=true).");
         warnings.push("Verify DNS records for notify.pricebook-calc.com in Resend and set RESEND_DOMAIN_VERIFIED=true.");
       }
-      if (cfg.allowlistCount !== 1) {
-        disabledReasons.push("Exactly one approved test recipient must be configured in EMAIL_TEST_RECIPIENT_ALLOWLIST.");
-        warnings.push("Configure a single owner-controlled test recipient in EMAIL_TEST_RECIPIENT_ALLOWLIST.");
-      }
-      if (recipientSuppressed) disabledReasons.push("The approved test recipient is currently on the bounce/complaint suppression list.");
-      if (budget.remaining <= 0) disabledReasons.push(`Cumulative development test budget (${budget.totalAuthorizedBudget}) is exhausted.`);
       if (!cfg.webhookSecretConfigured) {
-        warnings.push("RESEND_WEBHOOK_SECRET is not configured. Outbound connectivity tests work without it, but verified delivery/bounce webhook reporting requires webhook setup.");
+        warnings.push(
+          isDev
+            ? "RESEND_WEBHOOK_SECRET is not configured. Outbound connectivity tests work without it, but verified delivery/bounce webhook reporting requires webhook setup."
+            : "RESEND_WEBHOOK_SECRET is not configured. Verified delivery, bounce, and complaint webhook event reporting requires webhook configuration.",
+        );
+      }
+
+      // Development-only controlled testing constraints & instructions (never emitted in production)
+      if (isDev) {
+        if (cfg.deliveryMode !== "test_allowlist") {
+          disabledReasons.push(`Delivery mode is currently '${cfg.deliveryMode}'. Change EMAIL_DELIVERY_MODE to 'test_allowlist' after owner approval to enable controlled testing.`);
+        }
+        if (cfg.allowlistCount !== 1) {
+          disabledReasons.push("Exactly one approved test recipient must be configured in EMAIL_TEST_RECIPIENT_ALLOWLIST.");
+          warnings.push("Configure a single owner-controlled test recipient in EMAIL_TEST_RECIPIENT_ALLOWLIST.");
+        }
+        if (recipientSuppressed) {
+          disabledReasons.push("The approved test recipient is currently on the bounce/complaint suppression list.");
+        }
+        if (budget && budget.remaining <= 0) {
+          disabledReasons.push(`Cumulative development test budget (${budget.totalAuthorizedBudget}) is exhausted.`);
+        }
       }
 
       res.json({
+        environment: activeEnvironment,
         readiness: {
-          isDevelopmentEnv: cfg.isDevelopmentEnv,
+          environment: activeEnvironment,
+          isDevelopmentEnv: isDev,
           apiKeyConfigured: cfg.apiKeyConfigured,
           fromAddressConfigured: cfg.fromAddressConfigured,
           fromAddress: cfg.fromAddress,
@@ -972,17 +1080,18 @@ export function registerNotificationRoutes(app: Express) {
           replyToConfigured: cfg.replyToConfigured,
           replyToMasked: cfg.replyToMasked,
           webhookSecretConfigured: cfg.webhookSecretConfigured,
-          testRecipientConfigured: cfg.allowlistCount === 1,
-          testRecipientMasked: cfg.allowlistMasked[0] ?? null,
-          testRecipientSuppressed: recipientSuppressed,
+          testRecipientConfigured: isDev ? cfg.allowlistCount === 1 : null,
+          testRecipientMasked: isDev ? (cfg.allowlistMasked[0] ?? null) : null,
+          testRecipientSuppressed: isDev ? recipientSuppressed : null,
           deliveryMode: cfg.deliveryMode,
           productionDeliveryLocked: true,
-          maxTestSendBudget: cfg.maxTestSendBudget,
-          canSendControlledTest: disabledReasons.length === 0,
+          maxTestSendBudget: isDev ? cfg.maxTestSendBudget : null,
+          canSendControlledTest: isDev && disabledReasons.length === 0,
           disabledReasons,
           warnings,
-          lastSuccessfulControlledTest: lastTest?.updated_at ?? null,
+          lastSuccessfulControlledTest,
         },
+        deliveryOverview,
         budget,
         availableTypes: NOTIFICATION_TYPES,
         templateVersion: EMAIL_TEMPLATE_VERSION,
@@ -997,6 +1106,7 @@ export function registerNotificationRoutes(app: Express) {
                   ? "verified_delivered"
                   : "not_applicable",
         })),
+        deliveryEvents,
       });
     } catch {
       res.status(500).json({ message: "Unable to load notification status." });
