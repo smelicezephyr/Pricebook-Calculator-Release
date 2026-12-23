@@ -22,6 +22,13 @@ import { PricingStickyHeader } from "@/components/pricing/PricingStickyHeader";
 import { PricingFaqSection } from "@/components/pricing/PricingFaqSection";
 import { BackToTopButton } from "@/components/pricing/BackToTopButton";
 import {
+  CANONICAL_PRODUCTION_HOST,
+  CANONICAL_PRODUCTION_PRICING_URL,
+  buildCanonicalPricingInquiryUrl,
+  isAlternateProductionOrigin,
+  parseCanonicalPricingInquiryParams,
+} from "@/lib/canonicalPricingHost";
+import {
   COMMERCIAL_CATALOG_VERSION,
   COMMERCIAL_PLAN_CATALOG,
   COMMERCIAL_FEATURE_COMPARISON,
@@ -255,8 +262,18 @@ export default function Pricing() {
     };
   }, [activeModal]);
 
+  const alternateOrigin =
+    typeof window !== "undefined" && isAlternateProductionOrigin(window.location.hostname);
+  const autoOpenedFromQueryRef = useRef(false);
+
   const openInquiryModal = (kind: "founding_customer" | "enterprise" | "consultant_partner", preselectedPlan?: "starter" | "growth" | "pro") => {
     if (kind === "founding_customer" && !foundingWaitlistOpen) return;
+    if (alternateOrigin) {
+      // Direct visitors on recognized alternate production origins to https://pricebook-calc.com/pricing
+      // BEFORE entering any personal inquiry data; preserve only allowlisted inquiry/plan intent.
+      window.location.assign(buildCanonicalPricingInquiryUrl(kind, preselectedPlan));
+      return;
+    }
     lastTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setSubmitResult(null);
     setWaitlistConsent(false);
@@ -266,6 +283,22 @@ export default function Pricing() {
     if (preselectedPlan) setWaitlistPlan(preselectedPlan);
     setActiveModal(kind);
   };
+
+  useEffect(() => {
+    if (alternateOrigin || autoOpenedFromQueryRef.current || pricingQuery.isLoading) return;
+    if (typeof window === "undefined") return;
+    const { inquiryType, preselectedPlan } = parseCanonicalPricingInquiryParams(window.location.search);
+    if (!inquiryType) return;
+    autoOpenedFromQueryRef.current = true;
+    if (inquiryType !== "founding_customer" || foundingWaitlistOpen) {
+      openInquiryModal(inquiryType, preselectedPlan ?? undefined);
+    }
+    // Remove navigation-only inquiry/plan query params from the address bar cleanly
+    const cleaned = new URL(window.location.href);
+    cleaned.searchParams.delete("inquiry");
+    cleaned.searchParams.delete("plan");
+    window.history.replaceState({}, "", `${cleaned.pathname}${cleaned.search}${cleaned.hash}`);
+  }, [alternateOrigin, pricingQuery.isLoading, foundingWaitlistOpen]);
 
   const handleSelfServeAction = async (planId: ActivePlanId) => {
     if (planId === "enterprise") {
@@ -406,6 +439,23 @@ export default function Pricing() {
         foundingWaitlistOpen={foundingWaitlistOpen}
         onRequestSeat={() => openInquiryModal("founding_customer", "growth")}
       />
+
+      {alternateOrigin && (
+        <div
+          role="status"
+          data-testid="alternate-origin-canonical-banner"
+          className="bg-amber-50 border-b border-amber-200 px-4 py-2.5 text-center text-sm text-amber-950"
+        >
+          Public inquiry submissions are accepted exclusively on{" "}
+          <a
+            href={CANONICAL_PRODUCTION_PRICING_URL}
+            className="font-semibold underline underline-offset-2 hover:text-amber-800"
+          >
+            {CANONICAL_PRODUCTION_HOST}
+          </a>
+          . Selecting an inquiry option will continue there before you enter any information.
+        </div>
+      )}
 
       <main className="flex-1">
         {/* Overview Hero + Billing Interval Toggle & Plans */}

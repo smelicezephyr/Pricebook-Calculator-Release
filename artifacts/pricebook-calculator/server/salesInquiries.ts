@@ -306,40 +306,40 @@ export interface ProductionWaitlistReadiness {
 }
 
 /**
- * Validates dedicated production HMAC secret material (at least 256 bits / 32 bytes of entropy).
- * Rejects missing, malformed, short, or low-entropy placeholder values.
+ * Strictly validates dedicated production HMAC secret format:
+ * - Must be EXACTLY 64 hexadecimal characters representing 32 random bytes (256 bits).
+ * - Rejects missing, non-hex, wrong-length, or degenerate low-variety placeholder strings.
+ * - NOTE: Cryptographic randomness must be established at generation time using a CSPRNG
+ *   (e.g., 32 random bytes hex-encoded) and cannot be proven from string format alone.
+ * - Shared identically by runtime enforcement (resolveRateLimitHmacSecret) and Gate A readiness
+ *   (evaluateProductionWaitlistReadiness).
  */
 export function isValidProductionRateLimitSecret(raw: string | undefined): boolean {
   const trimmed = raw?.trim() ?? "";
-  if (!trimmed) return false;
-  // Reject obvious low-entropy / repeated-character placeholders
-  const uniqueChars = new Set(trimmed).size;
-  if (uniqueChars < 10) return false;
-  // Hex encoding: >= 64 hex chars = 32 bytes (256 bits)
-  if (/^[0-9a-f]+$/i.test(trimmed)) {
-    return trimmed.length >= 64;
+  if (!/^[0-9a-f]{64}$/i.test(trimmed)) {
+    return false;
   }
-  // Base64 / base64url encoding: >= 43 chars = >= 32 decoded bytes (256 bits)
-  if (/^[A-Za-z0-9+/_-]+={0,2}$/.test(trimmed)) {
-    const normalized = trimmed.replace(/-/g, "+").replace(/_/g, "/");
-    const byteLen = Buffer.from(normalized, "base64").byteLength;
-    return byteLen >= MIN_PRODUCTION_RATE_LIMIT_SECRET_BYTES;
+  // Reject trivial repeated-character hex placeholders (e.g. "0000...0000" or "aaaa...aaaa")
+  const uniqueHexChars = new Set(trimmed.toLowerCase()).size;
+  if (uniqueHexChars < 8) {
+    return false;
   }
-  // General UTF-8 high-entropy secret: >= 32 bytes
-  return Buffer.byteLength(trimmed, "utf8") >= MIN_PRODUCTION_RATE_LIMIT_SECRET_BYTES;
+  return true;
 }
 
 /**
  * Server-authoritative Gate A readiness check for opening the PRODUCTION public waitlist.
- * Fails closed whenever dedicated 256-bit rate-limit secret, explicit proxy hop configuration,
- * or explicit production privacy/notification readiness verification is unresolved.
+ * Fails closed whenever dedicated 64-hex-char (32-byte) rate-limit secret, explicit proxy hop
+ * configuration, or explicit production privacy/notification readiness verification is unresolved.
  */
 export function evaluateProductionWaitlistReadiness(
   env: NodeJS.ProcessEnv = process.env,
 ): ProductionWaitlistReadiness {
   const blockers: string[] = [];
   if (!isValidProductionRateLimitSecret(env.PUBLIC_INQUIRY_RATE_LIMIT_SECRET)) {
-    blockers.push("Dedicated PUBLIC_INQUIRY_RATE_LIMIT_SECRET (>= 256 bits of entropy) is not configured.");
+    blockers.push(
+      "Dedicated PUBLIC_INQUIRY_RATE_LIMIT_SECRET (exact 64-character hex string representing 32 random bytes) is not configured.",
+    );
   }
   const proxyHopsRaw = env.PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS?.trim() ?? "";
   if (!/^\d+$/.test(proxyHopsRaw) || Number(proxyHopsRaw) < 1 || Number(proxyHopsRaw) > 5) {
@@ -359,9 +359,10 @@ export const DEFAULT_RATE_MAX_PER_IP = 5;
 export const DEFAULT_RATE_MAX_PER_EMAIL = 3;
 export const DEFAULT_GLOBAL_RATE_MAX_15M = 30;
 export const DEFAULT_GLOBAL_RATE_MAX_HOURLY = 90;
+export const DEFAULT_GLOBAL_ATTEMPT_MAX_15M = 150;
 export const DEFAULT_TRUSTED_PROXY_HOPS = 1;
 export const MIN_RATE_LIMIT_SECRET_BYTES = 16;
-export const MIN_PRODUCTION_RATE_LIMIT_SECRET_BYTES = 32; // 256 bits
+export const MIN_PRODUCTION_RATE_LIMIT_SECRET_BYTES = 32; // 256 bits (64 hex chars)
 
 /**
  * Explicit allowlist of promotional campaign lifecycle states eligible to expose
@@ -695,6 +696,7 @@ let rateLimitOverridesForTests: {
   maxPerEmail?: number;
   globalMax15m?: number;
   globalMaxHourly?: number;
+  globalAttemptMax15m?: number;
   trustedProxyHops?: number | null;
 } | null = null;
 
@@ -709,6 +711,7 @@ export function setInquiryRateLimitConfigForTests(
     maxPerEmail?: number;
     globalMax15m?: number;
     globalMaxHourly?: number;
+    globalAttemptMax15m?: number;
     trustedProxyHops?: number | null;
   } | null,
 ) {
@@ -817,6 +820,15 @@ export function getRateLimitConfig(
       1,
       2000,
     );
+  const globalAttemptMax15m =
+    rateLimitOverridesForTests?.globalAttemptMax15m ??
+    parseBoundedIntConfig(
+      "PUBLIC_INQUIRY_GLOBAL_ATTEMPT_MAX_15M",
+      env.PUBLIC_INQUIRY_GLOBAL_ATTEMPT_MAX_15M,
+      Math.max(DEFAULT_GLOBAL_ATTEMPT_MAX_15M, globalMax15m * 5),
+      1,
+      5000,
+    );
 
   // In production, NEVER silently fall back to an assumed trusted proxy hop count.
   // Absent production configuration yields null (explicitly unconfigured).
@@ -846,7 +858,15 @@ export function getRateLimitConfig(
     );
   }
 
-  return { windowSeconds, maxPerIp, maxPerEmail, globalMax15m, globalMaxHourly, trustedProxyHops };
+  return {
+    windowSeconds,
+    maxPerIp,
+    maxPerEmail,
+    globalMax15m,
+    globalMaxHourly,
+    globalAttemptMax15m,
+    trustedProxyHops,
+  };
 }
 
 export function resolveRateLimitHmacSecret(
@@ -855,12 +875,12 @@ export function resolveRateLimitHmacSecret(
 ): string {
   const dedicated = env.PUBLIC_INQUIRY_RATE_LIMIT_SECRET;
 
-  // Production: strictly require a dedicated >= 256-bit PUBLIC_INQUIRY_RATE_LIMIT_SECRET.
+  // Production: strictly require a dedicated 64-hex-char (32-byte) PUBLIC_INQUIRY_RATE_LIMIT_SECRET.
   // Eliminate SESSION_SECRET fallback completely in production.
   if (environment === "production") {
     if (!isValidProductionRateLimitSecret(dedicated)) {
       throw new RateLimitConfigError(
-        "Production public inquiry rate limiting requires a dedicated PUBLIC_INQUIRY_RATE_LIMIT_SECRET with at least 256 bits of entropy.",
+        "Production public inquiry rate limiting requires a dedicated PUBLIC_INQUIRY_RATE_LIMIT_SECRET formatted as exactly 64 hexadecimal characters (32 random bytes).",
       );
     }
     return dedicated!.trim();
@@ -1113,12 +1133,26 @@ function emitBoundedIpResolutionDiagnostic(
   );
 }
 
+function hasIntermediaryForwardingSignals(headers: Request["headers"]): boolean {
+  return Boolean(
+    headers["x-forwarded-for"] ||
+      headers["forwarded"] ||
+      headers["via"] ||
+      headers["x-cloud-trace-context"] ||
+      headers["x-real-ip"] ||
+      headers["cf-connecting-ip"],
+  );
+}
+
 /**
  * Hardened client IP assessment (secondary control behind durable global & per-email limits):
  * - In production, NEVER falls back implicitly to an assumed trusted proxy hop count.
+ * - Does NOT classify a publicly routable socket peer as a verified direct client in production
+ *   when intermediary forwarding headers (X-Forwarded-For, Forwarded, Via, X-Cloud-Trace-Context,
+ *   X-Real-IP, CF-Connecting-IP) are present and proxy hops are unconfigured — preventing known
+ *   intermediary infrastructure with public IPs from being mistaken for an end user.
  * - Rejects unresolved, malformed, or internal/proxy-peer addresses as verified client identities.
  * - Normalizes equivalent IPv4 and IPv6 addresses and buckets IPv6 at /64 prefix granularity.
- * - Preserves direct public-IP resolution when not behind a local/internal proxy peer.
  */
 export function assessTrustedClientIp(
   req: Request,
@@ -1130,9 +1164,30 @@ export function assessTrustedClientIp(
   const xffHeader = req.headers["x-forwarded-for"];
   const xffRaw = Array.isArray(xffHeader) ? xffHeader.join(",") : xffHeader;
   const rawTokens = typeof xffRaw === "string" && xffRaw.trim().length > 0 ? xffRaw.split(",") : [];
+  const hasProxySignals = hasIntermediaryForwardingSignals(req.headers);
 
-  // Direct public socket peer (not an internal proxy): ignore X-Forwarded-For completely
+  // Determine effective hop configuration first
+  const hops =
+    trustedProxyHops !== undefined
+      ? trustedProxyHops
+      : environment === "production"
+        ? null
+        : typeof expressTrustProxy === "number" && Number.isInteger(expressTrustProxy) && expressTrustProxy >= 0
+          ? expressTrustProxy
+          : DEFAULT_TRUSTED_PROXY_HOPS;
+
+  // Direct public socket peer (not an internal proxy):
+  // In production, if intermediary forwarding signals are present and hops are unconfigured (null),
+  // do NOT treat the publicly routable peer as a verified direct client (it may be edge/CDN/GFE).
   if (socketIp && isIP(socketIp) !== 0 && !isTrustedProxyPeerAddress(socketIp)) {
+    if (environment === "production" && hasProxySignals && hops === null) {
+      return {
+        resolvedIp: null,
+        rateLimitBucketKeyInput: null,
+        status: "unconfigured_proxy_hops",
+        xffEntryCount: rawTokens.length,
+      };
+    }
     const bucketKey = normalizeClientIpForRateLimit(socketIp);
     return {
       resolvedIp: socketIp,
@@ -1143,15 +1198,6 @@ export function assessTrustedClientIp(
   }
 
   // Behind an internal proxy peer (e.g. 127.0.0.1)
-  const hops =
-    trustedProxyHops !== undefined
-      ? trustedProxyHops
-      : environment === "production"
-        ? null
-        : typeof expressTrustProxy === "number" && Number.isInteger(expressTrustProxy) && expressTrustProxy >= 0
-          ? expressTrustProxy
-          : DEFAULT_TRUSTED_PROXY_HOPS;
-
   if (hops === null) {
     return {
       resolvedIp: null,
@@ -1380,6 +1426,96 @@ async function consumeDurableRateBucket(params: {
   };
 }
 
+/**
+ * Atomically consumes both global accepted-inquiry buckets (15-minute and 60-minute) inside a
+ * single PostgreSQL transaction. If EITHER ceiling is exceeded, rolls back cleanly so neither
+ * bucket leaks phantom increments on a rejected request, and row-level locks prevent concurrent
+ * requests from exceeding either ceiling.
+ */
+async function consumeGlobalAcceptanceBucketsAtomically(params: {
+  scopeKey15m: string;
+  scopeKey60m: string;
+  environment: InquiryEnvironment;
+  max15m: number;
+  maxHourly: number;
+  nowMs: number;
+}): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+  if (durableRateBucketOverrideForTests) {
+    const r15 = await durableRateBucketOverrideForTests({
+      scopeKey: params.scopeKey15m,
+      environment: params.environment,
+      maxHits: params.max15m,
+      windowSeconds: DEFAULT_RATE_WINDOW_SECONDS,
+      nowMs: params.nowMs,
+    });
+    if (!r15.allowed) return r15;
+    return durableRateBucketOverrideForTests({
+      scopeKey: params.scopeKey60m,
+      environment: params.environment,
+      maxHits: params.maxHourly,
+      windowSeconds: GLOBAL_HOURLY_WINDOW_SECONDS,
+      nowMs: params.nowMs,
+    });
+  }
+
+  const nowDate = new Date(params.nowMs);
+  const win15Ms = DEFAULT_RATE_WINDOW_SECONDS * 1000;
+  const start15Ms = Math.floor(params.nowMs / win15Ms) * win15Ms;
+  const start15 = new Date(start15Ms);
+  const exp15 = new Date(start15Ms + win15Ms);
+
+  const win60Ms = GLOBAL_HOURLY_WINDOW_SECONDS * 1000;
+  const start60Ms = Math.floor(params.nowMs / win60Ms) * win60Ms;
+  const start60 = new Date(start60Ms);
+  const exp60 = new Date(start60Ms + win60Ms);
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    // Always acquire global:15m then global:60m in deterministic order (deadlock-free)
+    const { rows: [row15] } = await client.query<{ hit_count: number }>(
+      `INSERT INTO public_inquiry_rate_limits (scope_key, environment, window_start, expires_at, hit_count, updated_at)
+       VALUES ($1, $2, $3, $4, 1, $5)
+       ON CONFLICT (scope_key, environment, window_start)
+       DO UPDATE SET hit_count = public_inquiry_rate_limits.hit_count + 1, updated_at = $5
+       RETURNING hit_count`,
+      [params.scopeKey15m, params.environment, start15, exp15, nowDate],
+    );
+    if (Number(row15?.hit_count ?? 1) > params.max15m) {
+      await client.query("ROLLBACK");
+      return {
+        allowed: false,
+        retryAfterSeconds: Math.max(1, Math.ceil((exp15.getTime() - params.nowMs) / 1000)),
+      };
+    }
+
+    const { rows: [row60] } = await client.query<{ hit_count: number }>(
+      `INSERT INTO public_inquiry_rate_limits (scope_key, environment, window_start, expires_at, hit_count, updated_at)
+       VALUES ($1, $2, $3, $4, 1, $5)
+       ON CONFLICT (scope_key, environment, window_start)
+       DO UPDATE SET hit_count = public_inquiry_rate_limits.hit_count + 1, updated_at = $5
+       RETURNING hit_count`,
+      [params.scopeKey60m, params.environment, start60, exp60, nowDate],
+    );
+    if (Number(row60?.hit_count ?? 1) > params.maxHourly) {
+      await client.query("ROLLBACK");
+      return {
+        allowed: false,
+        retryAfterSeconds: Math.max(1, Math.ceil((exp60.getTime() - params.nowMs) / 1000)),
+      };
+    }
+
+    await client.query("COMMIT");
+    return { allowed: true, retryAfterSeconds: 0 };
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 export interface InquiryNotificationHook {
   notify: (payload: {
     inquiryId: number;
@@ -1508,41 +1644,32 @@ export function registerSalesInquiries(app: Express) {
 
       // 6. Validate rate-limit configuration & dedicated secret (production fails closed with 503 if unconfigured)
       const nowMs = rateLimitNowFn();
-      const rateCfg = getRateLimitConfig(rateLimitEnvForTests ?? process.env, environment);
-      // Pre-validate HMAC secret before consuming buckets so missing production secret fails closed cleanly
-      resolveRateLimitHmacSecret(rateLimitEnvForTests ?? process.env, environment);
-
-      // 7. Primary durable global inquiry rate limits (15-minute & hourly, independent of IP/email/browser)
       const activeEnv = rateLimitEnvForTests ?? process.env;
-      const global15mScopeKey = privacyHash("global", "15m", activeEnv, environment);
-      const globalHourlyScopeKey = privacyHash("global", "60m", activeEnv, environment);
-      let global15mRate: { allowed: boolean; retryAfterSeconds: number };
-      let globalHourlyRate: { allowed: boolean; retryAfterSeconds: number };
+      const rateCfg = getRateLimitConfig(activeEnv, environment);
+      // Pre-validate HMAC secret before consuming buckets so missing production secret fails closed cleanly
+      resolveRateLimitHmacSecret(activeEnv, environment);
+
+      // 7. Accessibility-safe honeypot check BEFORE any rate-limit bucket consumption:
+      // Honeypot bot submissions return an identical neutral 202 and NEVER consume global, IP, or email capacity.
+      if (data.websiteTrap && data.websiteTrap.trim().length > 0) {
+        return res.status(202).json({
+          accepted: true,
+          message: publicAck,
+        });
+      }
+
+      // 8. Global request-attempt flood protection (protects PostgreSQL workload without consuming accepted-inquiry capacity)
+      const globalAttemptScopeKey = privacyHash("global", "attempt:15m", activeEnv, environment);
       try {
-        global15mRate = await consumeDurableRateBucket({
-          scopeKey: global15mScopeKey,
+        const attemptRate = await consumeDurableRateBucket({
+          scopeKey: globalAttemptScopeKey,
           environment,
-          maxHits: rateCfg.globalMax15m,
+          maxHits: rateCfg.globalAttemptMax15m,
           windowSeconds: DEFAULT_RATE_WINDOW_SECONDS,
           nowMs,
         });
-        if (!global15mRate.allowed) {
-          res.setHeader("Retry-After", String(global15mRate.retryAfterSeconds));
-          return res.status(429).json({
-            code: "rate_limited",
-            message: "Too many requests right now. Please wait a few minutes and try again.",
-          });
-        }
-
-        globalHourlyRate = await consumeDurableRateBucket({
-          scopeKey: globalHourlyScopeKey,
-          environment,
-          maxHits: rateCfg.globalMaxHourly,
-          windowSeconds: GLOBAL_HOURLY_WINDOW_SECONDS,
-          nowMs,
-        });
-        if (!globalHourlyRate.allowed) {
-          res.setHeader("Retry-After", String(globalHourlyRate.retryAfterSeconds));
+        if (!attemptRate.allowed) {
+          res.setHeader("Retry-After", String(attemptRate.retryAfterSeconds));
           return res.status(429).json({
             code: "rate_limited",
             message: "Too many requests right now. Please wait a few minutes and try again.",
@@ -1556,11 +1683,12 @@ export function registerSalesInquiries(app: Express) {
         });
       }
 
-      // 8. Secondary per-IP rate limiting (hardened IPv4/IPv6 /64 normalization; never disables global or per-email limits)
+      // 9. Individual secondary per-IP rate limit (5 / 15m, IPv4 & IPv6 /64) BEFORE global acceptance capacity:
+      // Requests rejected here NEVER consume global accepted-inquiry capacity (30/15m or 90/hr).
       const ipAssessment = assessTrustedClientIp(req, rateCfg.trustedProxyHops, environment);
       let ipScopeKey: string | null = null;
       if (ipAssessment.rateLimitBucketKeyInput) {
-        ipScopeKey = privacyHash("ip", ipAssessment.rateLimitBucketKeyInput, rateLimitEnvForTests ?? process.env, environment);
+        ipScopeKey = privacyHash("ip", ipAssessment.rateLimitBucketKeyInput, activeEnv, environment);
         try {
           const ipRate = await consumeDurableRateBucket({
             scopeKey: ipScopeKey,
@@ -1587,20 +1715,13 @@ export function registerSalesInquiries(app: Express) {
         emitBoundedIpResolutionDiagnostic(environment, ipAssessment);
       }
 
-      // 9. Accessibility-safe honeypot check: return identical neutral acknowledgment without creating records
-      if (data.websiteTrap && data.websiteTrap.trim().length > 0) {
-        return res.status(202).json({
-          accepted: true,
-          message: publicAck,
-        });
-      }
-
-      // 10. Durable per-target-email rate limit (3 per 15 minutes)
+      // 10. Individual durable per-target-email rate limit (3 / 15m) BEFORE global acceptance capacity:
+      // Requests rejected here NEVER consume global accepted-inquiry capacity (30/15m or 90/hr).
       const emailNorm = data.businessEmail; // already trimmed + lowercased by schema transform
       const targetScopeKey = privacyHash(
         "target",
         `${data.inquiryType}:${emailNorm}`,
-        rateLimitEnvForTests ?? process.env,
+        activeEnv,
         environment,
       );
       try {
@@ -1613,6 +1734,34 @@ export function registerSalesInquiries(app: Express) {
         });
         if (!targetRate.allowed) {
           res.setHeader("Retry-After", String(targetRate.retryAfterSeconds));
+          return res.status(429).json({
+            code: "rate_limited",
+            message: "Too many requests right now. Please wait a few minutes and try again.",
+          });
+        }
+      } catch {
+        res.setHeader("Retry-After", "60");
+        return res.status(503).json({
+          code: "rate_limit_unavailable",
+          message: "Public inquiries are temporarily unavailable. Please try again shortly.",
+        });
+      }
+
+      // 11. Atomic durable global accepted-inquiry capacity (30 / 15m and 90 / 60m):
+      // Consumed ONLY after honeypot, per-IP, and per-email checks pass; rolled back cleanly if either ceiling is exceeded.
+      const global15mScopeKey = privacyHash("global", "15m", activeEnv, environment);
+      const globalHourlyScopeKey = privacyHash("global", "60m", activeEnv, environment);
+      try {
+        const globalAcceptRate = await consumeGlobalAcceptanceBucketsAtomically({
+          scopeKey15m: global15mScopeKey,
+          scopeKey60m: globalHourlyScopeKey,
+          environment,
+          max15m: rateCfg.globalMax15m,
+          maxHourly: rateCfg.globalMaxHourly,
+          nowMs,
+        });
+        if (!globalAcceptRate.allowed) {
+          res.setHeader("Retry-After", String(globalAcceptRate.retryAfterSeconds));
           return res.status(429).json({
             code: "rate_limited",
             message: "Too many requests right now. Please wait a few minutes and try again.",

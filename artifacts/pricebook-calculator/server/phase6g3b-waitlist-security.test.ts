@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import {
+  CANONICAL_PRODUCTION_PRICING_URL,
+  buildCanonicalPricingInquiryUrl,
+  isAlternateProductionOrigin,
+  parseCanonicalPricingInquiryParams,
+} from "../client/src/lib/canonicalPricingHost";
 import http from "node:http";
 import { readFileSync } from "node:fs";
 import express from "express";
@@ -2103,6 +2109,272 @@ test("Phase 6G.12D: Permanent diagnostic retirement, durable global 15m/hourly l
       `SELECT count(*)::int AS cnt FROM sales_inquiries WHERE business_email = 'outage@example.invalid'`,
     );
     assert.equal(outageRow.cnt, 0, "Failed rate-limit check must never create an inquiry record");
+  } finally {
+    setDurableRateBucketOverrideForTests(null);
+    setRateLimitEnvForTests(null);
+    setInquiryRateLimitConfigForTests(null);
+    setInquiryRateLimitClockForTests(null);
+    setInquiryEnvironmentForTests(null);
+    await srv.close();
+  }
+});
+
+test("Phase 6G.12D.1: Honeypot & individual-rejection capacity preservation, global attempt flood cap, atomic global 15m/hourly rollback, strict 64-hex secret parity, public-IP intermediary guard, and alternate-domain pricing navigation", async () => {
+  await resetWaitlistFixtures();
+  const srv = createTestServer({ trustProxy: true });
+  const base = await srv.listen();
+
+  const VALID_HEX_SECRET = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+  const VALID_HEX_UPPER = VALID_HEX_SECRET.toUpperCase();
+  const adminHeaders = () => ({
+    "content-type": "application/json",
+    origin: base,
+    "x-test-role": "owner",
+    "x-platform-csrf": "test-csrf-token",
+  });
+
+  try {
+    // 1. Strict 64-hex-char secret validation + 100% readiness/runtime parity
+    const secretVectors: Array<[string | undefined, boolean, string]> = [
+      [undefined, false, "undefined"],
+      ["", false, "empty"],
+      ["a".repeat(64), false, "degenerate repeated hex"],
+      ["0123456".repeat(9) + "0", false, "low-variety 7-char hex"],
+      [VALID_HEX_SECRET.slice(0, 63), false, "63 hex chars (too short)"],
+      [VALID_HEX_SECRET + "a", false, "65 hex chars (too long)"],
+      ["g".repeat(64), false, "non-hex 64 chars"],
+      ["ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", false, "arbitrary UTF-8 / base64 rejected"],
+      ["P@ssw0rd!With#Many$Unique%Chars&Length>=32Bytes!!", false, "arbitrary UTF-8 high-variety rejected"],
+      [VALID_HEX_SECRET, true, "exact 64-char lowercase hex"],
+      [VALID_HEX_UPPER, true, "exact 64-char uppercase hex"],
+    ];
+
+    for (const [candidate, expectedValid, label] of secretVectors) {
+      assert.equal(isValidProductionRateLimitSecret(candidate), expectedValid, `isValidProductionRateLimitSecret failed for ${label}`);
+
+      // Verify Gate A readiness and runtime resolver agree 100%
+      const readiness = evaluateProductionWaitlistReadiness({
+        PUBLIC_INQUIRY_RATE_LIMIT_SECRET: candidate,
+        PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS: "4",
+        PRODUCTION_WAITLIST_READINESS_VERIFIED: "true",
+      });
+      assert.equal(readiness.ready, expectedValid, `Readiness mismatch for ${label}`);
+
+      if (expectedValid) {
+        assert.equal(
+          resolveRateLimitHmacSecret({ PUBLIC_INQUIRY_RATE_LIMIT_SECRET: candidate }, "production"),
+          candidate!.trim(),
+        );
+      } else {
+        assert.throws(
+          () => resolveRateLimitHmacSecret({ PUBLIC_INQUIRY_RATE_LIMIT_SECRET: candidate }, "production"),
+          RateLimitConfigError,
+          `Runtime resolver must reject ${label}`,
+        );
+      }
+    }
+
+    // 2. Publicly routable intermediary peer with forwarding headers MUST NOT be classified as verified_direct in production
+    for (const [hdrName, hdrVal] of [
+      ["x-forwarded-for", "203.0.113.77"],
+      ["forwarded", "for=203.0.113.77"],
+      ["via", "1.1 google"],
+      ["x-cloud-trace-context", "105445aa7843bc8bf206b120001000/1;o=1"],
+      ["cf-connecting-ip", "203.0.113.77"],
+    ]) {
+      const assess = assessTrustedClientIp(
+        {
+          socket: { remoteAddress: "35.191.0.1" }, // publicly routable intermediary (e.g. GFE/proxy)
+          headers: { [hdrName]: hdrVal },
+          app: { get: () => 1 },
+        } as any,
+        null,
+        "production",
+      );
+      assert.equal(assess.resolvedIp, null, `Public peer with ${hdrName} must not be classified as verified client`);
+      assert.equal(assess.status, "unconfigured_proxy_hops");
+    }
+
+    // 3. Alternate-domain pricing navigation helper & Pricing.tsx wiring
+    assert.equal(isAlternateProductionOrigin("www.pricebook-calc.com"), true);
+    assert.equal(isAlternateProductionOrigin("pricebook-calc.replit.app"), true);
+    assert.equal(isAlternateProductionOrigin("notify.pricebook-calc.com"), true);
+    assert.equal(isAlternateProductionOrigin("pricebook-calc.com"), false);
+    assert.equal(isAlternateProductionOrigin("localhost"), false);
+    assert.equal(isAlternateProductionOrigin("127.0.0.1"), false);
+    assert.equal(isAlternateProductionOrigin("abc123.replit.dev"), false);
+
+    assert.equal(
+      buildCanonicalPricingInquiryUrl("founding_customer", "pro"),
+      `${CANONICAL_PRODUCTION_PRICING_URL}?inquiry=founding_customer&plan=pro`,
+    );
+    assert.equal(
+      buildCanonicalPricingInquiryUrl("enterprise"),
+      `${CANONICAL_PRODUCTION_PRICING_URL}?inquiry=enterprise`,
+    );
+    assert.equal(
+      buildCanonicalPricingInquiryUrl("consultant_partner", "growth"),
+      `${CANONICAL_PRODUCTION_PRICING_URL}?inquiry=consultant_partner`,
+      "Plan parameter must only attach to founding_customer",
+    );
+    assert.deepEqual(
+      parseCanonicalPricingInquiryParams("?inquiry=founding_customer&plan=growth&email=leak@example.com&next=https://evil.test"),
+      { inquiryType: "founding_customer", preselectedPlan: "growth" },
+    );
+    assert.deepEqual(parseCanonicalPricingInquiryParams("?inquiry=evil_type&plan=pro"), {
+      inquiryType: null,
+      preselectedPlan: null,
+    });
+    const pricingSrc = readFileSync("client/src/pages/Pricing.tsx", "utf8");
+    assert.ok(pricingSrc.includes("isAlternateProductionOrigin"));
+    assert.ok(pricingSrc.includes("buildCanonicalPricingInquiryUrl"));
+    assert.ok(pricingSrc.includes("alternate-origin-canonical-banner"));
+
+    // 4. Honeypot & individual rejection capacity preservation + atomic global limits
+    setInquiryEnvironmentForTests("development");
+    assert.equal(
+      (await fetch(`${base}/api/platform-admin/waitlist/availability`, {
+        method: "PATCH",
+        headers: adminHeaders(),
+        body: JSON.stringify({
+          publicWaitlistOpen: true,
+          expectedEnvironment: "development",
+          reason: "Phase 6G.12D.1 capacity preservation test",
+          confirmChange: true,
+        }),
+      })).status,
+      200,
+    );
+
+    const t0 = Date.parse("2026-12-23T19:00:00.000Z");
+    setInquiryRateLimitClockForTests(() => t0);
+    setInquiryRateLimitConfigForTests({
+      globalMax15m: 3,
+      globalMaxHourly: 4,
+      globalAttemptMax15m: 25,
+      maxPerIp: 2,
+      maxPerEmail: 1,
+    });
+
+    // 4a. Send 10 honeypot bot submissions -> ALL return neutral 202 and consume ZERO DB rate-limit buckets!
+    for (let i = 0; i < 10; i++) {
+      const botRes = await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": `198.51.100.${10 + i}` },
+        body: JSON.stringify(
+          validFoundingPayload({
+            businessEmail: `bot-${i}@example.invalid`,
+            companyName: `Bot Co ${i}`,
+            websiteTrap: "https://spam.example.invalid",
+          }),
+        ),
+      });
+      assert.equal(botRes.status, 202);
+    }
+    const { rows: [bucketsAfterBots] } = await pool.query(`SELECT count(*)::int AS cnt FROM public_inquiry_rate_limits`);
+    assert.equal(bucketsAfterBots.cnt, 0, "Honeypot submissions must consume ZERO rate-limit buckets");
+
+    // 4b. Trigger individual email rejection (maxPerEmail=1) and individual IP rejection (maxPerIp=2)
+    // First legitimate request from IP .50 / email A -> ACCEPTED (uses 1 of 3 global 15m slots)
+    assert.equal(
+      (await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.50" },
+        body: JSON.stringify(validFoundingPayload({ businessEmail: "repeat@example.invalid", companyName: "Repeat HVAC" })),
+      })).status,
+      202,
+    );
+    // Repeated email rejection from DIFFERENT IP .51 (4x) -> all 429, MUST NOT consume global acceptance capacity!
+    for (let i = 0; i < 4; i++) {
+      const r = await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": `198.51.100.${51 + i}` },
+        body: JSON.stringify(validFoundingPayload({ businessEmail: "repeat@example.invalid", companyName: "Repeat HVAC" })),
+      });
+      assert.equal(r.status, 429);
+    }
+    // Second legitimate request from IP .50 / email B -> ACCEPTED (uses 2 of 3 global 15m slots, exhausts IP .50 maxPerIp=2)
+    assert.equal(
+      (await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.50" },
+        body: JSON.stringify(validFoundingPayload({ businessEmail: "second-ip50@example.invalid", companyName: "IP50 HVAC" })),
+      })).status,
+      202,
+    );
+    // Repeated IP .50 rejection with distinct emails (4x) -> all 429, MUST NOT consume the 3rd global 15m slot!
+    for (let i = 0; i < 4; i++) {
+      const r = await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.50" },
+        body: JSON.stringify(validFoundingPayload({ businessEmail: `ip50-blocked-${i}@example.invalid`, companyName: `Blocked ${i}` })),
+      });
+      assert.equal(r.status, 429);
+    }
+
+    // 4c. Legitimate 3rd visitor from fresh IP .80 / fresh email MUST STILL BE ACCEPTED (global capacity preserved!)
+    const thirdLegit = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.80" },
+      body: JSON.stringify(validFoundingPayload({ businessEmail: "third-legit@example.invalid", companyName: "Third Legit HVAC" })),
+    });
+    assert.equal(thirdLegit.status, 202, "3rd global acceptance slot must be preserved despite prior honeypot & individual rejections");
+
+    // 4d. 4th distinct visitor in same 15m window -> blocked by global 15m ceiling (3)
+    const fourthBlocked = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.81" },
+      body: JSON.stringify(validFoundingPayload({ businessEmail: "fourth-blocked@example.invalid", companyName: "Fourth Blocked HVAC" })),
+    });
+    assert.equal(fourthBlocked.status, 429);
+
+    // 4e. Advance 16m: 1 slot left in hourly ceiling (globalMaxHourly=4). Fire 4 concurrent distinct visitors -> EXACTLY 1 accepted, 3 rejected!
+    setInquiryRateLimitClockForTests(() => t0 + 16 * 60 * 1000);
+    const hourlyRace = await Promise.all(
+      [1, 2, 3, 4].map((n) =>
+        fetch(`${base}/api/public/inquiries`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-forwarded-for": `198.51.100.${200 + n}` },
+          body: JSON.stringify(validFoundingPayload({ businessEmail: `race-${n}@example.invalid`, companyName: `Race Co ${n}` })),
+        }),
+      ),
+    );
+    assert.equal(hourlyRace.filter((r) => r.status === 202).length, 1, "Atomic hourly transaction must admit exactly 1 remaining slot");
+    assert.equal(hourlyRace.filter((r) => r.status === 429).length, 3);
+
+    // 4f. Global request-attempt flood ceiling stops excessive non-honeypot attempts fail-closed
+    setInquiryRateLimitClockForTests(() => t0 + 70 * 60 * 1000);
+    setInquiryRateLimitConfigForTests({
+      globalMax15m: 30,
+      globalMaxHourly: 90,
+      globalAttemptMax15m: 2,
+      maxPerIp: 5,
+      maxPerEmail: 1,
+    });
+    // 2 attempts consume globalAttemptMax15m=2; 3rd attempt blocked at attempt ceiling!
+    assert.equal(
+      (await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.220" },
+        body: JSON.stringify(validFoundingPayload({ businessEmail: "flood-a@example.invalid", companyName: "Flood A" })),
+      })).status,
+      202,
+    );
+    assert.equal(
+      (await fetch(`${base}/api/public/inquiries`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.221" },
+        body: JSON.stringify(validFoundingPayload({ businessEmail: "flood-a@example.invalid", companyName: "Flood A" })),
+      })).status,
+      429,
+    );
+    const attemptFloodBlocked = await fetch(`${base}/api/public/inquiries`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.222" },
+      body: JSON.stringify(validFoundingPayload({ businessEmail: "flood-fresh@example.invalid", companyName: "Flood Fresh" })),
+    });
+    assert.equal(attemptFloodBlocked.status, 429, "Global request-attempt ceiling must cap DB workload");
+    assert.ok(Number(attemptFloodBlocked.headers.get("retry-after")) >= 1);
   } finally {
     setDurableRateBucketOverrideForTests(null);
     setRateLimitEnvForTests(null);
