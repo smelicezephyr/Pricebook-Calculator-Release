@@ -1,4 +1,5 @@
 import test from "node:test";
+import { INQUIRY_DISCLOSURE_VERSION } from "@shared/inquiryConsent";
 import assert from "node:assert/strict";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { createServer } from "node:http";
@@ -545,7 +546,7 @@ test("Phase 6G.12E.4B/4D: Production-representative Clerk fail-closed hardening,
         method: "POST",
         headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.77" },
         body: JSON.stringify({
-          inquiryType: "founding_customer",
+          inquiryType: "founding_customer", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION,
           firstName: "Test",
           lastName: "User",
           businessEmail: "closed@example.invalid",

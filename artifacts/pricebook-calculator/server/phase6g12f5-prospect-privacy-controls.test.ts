@@ -1,4 +1,5 @@
 import test from "node:test";
+import { INQUIRY_DISCLOSURE_VERSION } from "@shared/inquiryConsent";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -267,7 +268,7 @@ test("Phase 6G.12F.5A — Cross-inquiry, cross-company, case/whitespace-normaliz
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        inquiryType: "enterprise",
+        inquiryType: "enterprise", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION,
         firstName: "Alex",
         lastName: "Smith",
         businessEmail: "  Alex.Smith@MultiCo.Invalid ",
@@ -295,7 +296,7 @@ test("Phase 6G.12F.5A — Cross-inquiry, cross-company, case/whitespace-normaliz
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        inquiryType: "enterprise",
+        inquiryType: "enterprise", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION,
         firstName: "Alex",
         lastName: "Smith",
         businessEmail: "alex.smith@multico.invalid",
@@ -358,7 +359,7 @@ test("Phase 6G.12F.5A — Concurrent public submission and admin marketing withd
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          inquiryType: "enterprise",
+          inquiryType: "enterprise", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION,
           firstName: "Race",
           lastName: "Tester",
           businessEmail: "RACE-CHECK@EXAMPLE.INVALID",
@@ -822,7 +823,7 @@ test("Phase 6G.12F.5B — duplicate submission racing withdrawal of the same row
     for (let n = 0; n < 6; n++) {
       await resetInquiryRateLimitsForTests();
       const payload = {
-        inquiryType: "enterprise", firstName: "Dee", lastName: "Dup",
+        inquiryType: "enterprise", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION, firstName: "Dee", lastName: "Dup",
         businessEmail: `dup-race-${n}@example.invalid`, companyName: "Dup Co",
         tenantCountLabel: "5–10 locations", requirements: "Synthetic duplicate race",
         contactConsent: true, marketingConsent: true,
@@ -862,7 +863,7 @@ test("Phase 6G.12F.5B — tables without triggers (publish-style copy) report pa
       const submitted = await fetch(`${srv.base}/api/public/inquiries`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          inquiryType: "enterprise", firstName: "No", lastName: "Trigger",
+          inquiryType: "enterprise", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION, firstName: "No", lastName: "Trigger",
           businessEmail: "notrigger@example.invalid", companyName: "Second Co",
           tenantCountLabel: "5–10 locations", requirements: "Synthetic partial schema",
           contactConsent: true, marketingConsent: true,

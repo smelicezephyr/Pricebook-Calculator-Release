@@ -21,6 +21,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { PricingStickyHeader } from "@/components/pricing/PricingStickyHeader";
 import { PricingFaqSection } from "@/components/pricing/PricingFaqSection";
 import { BackToTopButton } from "@/components/pricing/BackToTopButton";
+import { InquiryConsent } from "@/components/pricing/InquiryConsent";
+import { INQUIRY_DISCLOSURE_VERSION } from "@shared/inquiryConsent";
 import {
   CANONICAL_PRODUCTION_HOST,
   CANONICAL_PRODUCTION_PRICING_URL,
@@ -188,7 +190,7 @@ export default function Pricing() {
   // Inquiry modals (Founding Waitlist, Enterprise, Consultant Partner) + Footer legal/support dialog
   const [activeModal, setActiveModal] = useState<null | "founding_customer" | "enterprise" | "consultant_partner" | "privacy" | "terms" | "support">(null);
   const [waitlistPlan, setWaitlistPlan] = useState<"starter" | "growth" | "pro">("growth");
-  const [waitlistConsent, setWaitlistConsent] = useState(false);
+  const [contactConsent, setContactConsent] = useState(false);
   const [marketingConsent, setMarketingConsent] = useState(false);
   const [websiteTrap, setWebsiteTrap] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -276,7 +278,7 @@ export default function Pricing() {
     }
     lastTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setSubmitResult(null);
-    setWaitlistConsent(false);
+    setContactConsent(false);
     setMarketingConsent(false);
     setWebsiteTrap("");
     setTenantCountLabel(defaultTenantCountForInquiryType(kind));
@@ -336,6 +338,7 @@ export default function Pricing() {
     setSubmitting(true);
     setSubmitResult(null);
     try {
+      const consent = { contactConsent, marketingConsent, acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION };
       const payload =
         activeModal === "founding_customer"
           ? {
@@ -351,8 +354,7 @@ export default function Pricing() {
               additionalProTenants: waitlistPlan === "pro" ? proExtraTenants : 0,
               annualRevenueRange,
               requirements,
-              contactConsent: waitlistConsent,
-              marketingConsent,
+              ...consent,
               websiteTrap,
             }
           : activeModal === "enterprise"
@@ -366,7 +368,7 @@ export default function Pricing() {
                 tenantCountLabel,
                 annualRevenueRange,
                 requirements,
-                marketingConsent,
+                ...consent,
                 websiteTrap,
               }
             : {
@@ -379,7 +381,7 @@ export default function Pricing() {
                 currentClientTenants: partnerClientTenants,
                 anticipatedClientTenants: anticipatedClientTenants.trim() ? Number(anticipatedClientTenants) : null,
                 requirements,
-                marketingConsent,
+                ...consent,
                 websiteTrap,
               };
 
@@ -1279,44 +1281,6 @@ export default function Pricing() {
                             </select>
                           </div>
                         </div>
-                        {/* Privacy & Consent Disclosure */}
-                        <div className="rounded-lg border border-slate-200 bg-slate-50/80 p-3 text-[11px] leading-4 text-slate-600 space-y-1.5" data-testid="waitlist-privacy-disclosure">
-                          <p className="font-semibold text-slate-800">How we use your waitlist information</p>
-                          <p>
-                            We collect your name, business email, company details, and plan preferences solely to evaluate pre-launch interest and notify you about Founding Customer or commercial enrollment availability.
-                          </p>
-                          <p>
-                            Submitting this request does not create an account, guarantee a promotional allocation, or create any payment obligation. To request correction or removal of your details, email{" "}
-                            <span className="font-medium text-slate-800">pricebook.calc@gmail.com</span>.
-                          </p>
-                        </div>
-                        <label htmlFor="inq-contact-consent" className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-white p-3 text-xs text-slate-700 cursor-pointer">
-                          <input
-                            id="inq-contact-consent"
-                            type="checkbox"
-                            required
-                            checked={waitlistConsent}
-                            onChange={(e) => setWaitlistConsent(e.target.checked)}
-                            className="mt-0.5 h-4 w-4 shrink-0"
-                            data-testid="checkbox-waitlist-consent"
-                          />
-                          <span>
-                            <strong>Required:</strong> I agree that Pricebook Calc may contact me regarding waitlist availability and enrollment opportunities. I understand no account or payment obligation is created today.
-                          </span>
-                        </label>
-                        <label htmlFor="inq-marketing-consent" className="flex items-start gap-2.5 rounded-lg border border-slate-200/80 bg-slate-50/50 p-3 text-xs text-slate-600 cursor-pointer">
-                          <input
-                            id="inq-marketing-consent"
-                            type="checkbox"
-                            checked={marketingConsent}
-                            onChange={(e) => setMarketingConsent(e.target.checked)}
-                            className="mt-0.5 h-4 w-4 shrink-0"
-                            data-testid="checkbox-marketing-consent"
-                          />
-                          <span>
-                            Optional: Send me occasional product updates and launch announcements from Pricebook Calc.
-                          </span>
-                        </label>
                       </>
                     ) : activeModal === "enterprise" ? (
                       <>
@@ -1407,6 +1371,14 @@ export default function Pricing() {
                         placeholder="Share your trades, ServiceTitan structure, and key margin or automation goals..."
                       />
                     </div>
+
+                    <InquiryConsent
+                      kind={activeModal}
+                      contactConsent={contactConsent}
+                      onContactConsentChange={setContactConsent}
+                      marketingConsent={marketingConsent}
+                      onMarketingConsentChange={setMarketingConsent}
+                    />
 
                     {submitResult && !submitResult.ok && (
                       <p className="text-xs font-medium text-red-700" role="alert" data-testid="inquiry-error">

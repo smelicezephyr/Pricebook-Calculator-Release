@@ -1,4 +1,5 @@
 import test from "node:test";
+import { INQUIRY_DISCLOSURE_VERSION } from "@shared/inquiryConsent";
 import assert from "node:assert/strict";
 import express from "express";
 import { createServer } from "node:http";
@@ -248,7 +249,7 @@ test("P6B-3. Founding Customer waitlist submission, duplicate protection, notifi
       method: "POST",
       headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.55" },
       body: JSON.stringify({
-        inquiryType: "founding_customer",
+        inquiryType: "founding_customer", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION,
         firstName: "Sam",
         lastName: "Rivera",
         businessEmail: `${tag}@example.invalid`,

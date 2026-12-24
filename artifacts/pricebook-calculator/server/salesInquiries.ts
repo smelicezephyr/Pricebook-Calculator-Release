@@ -19,6 +19,7 @@ import {
 } from "./consentLifecycle";
 import { MARKETING_EXPORT_LOCK, isMarketingExportLocked } from "./marketingExportLock";
 import { PROVISIONAL_RETENTION_POLICY } from "@shared/retentionPolicy";
+import { INQUIRY_DISCLOSURE_VERSION } from "@shared/inquiryConsent";
 
 export const PRIVACY_REQUEST_TYPES = [
   "access",
@@ -419,7 +420,8 @@ export function buildInquiriesCsv(
 
 export type InquiryEnvironment = "development" | "production";
 
-export const PUBLIC_WAITLIST_DISCLOSURE_VERSION = "2026-04-prelaunch-v1" as const;
+/** Current disclosure version, for all inquiry types and for owner-recorded reconsent. */
+export const PUBLIC_WAITLIST_DISCLOSURE_VERSION = INQUIRY_DISCLOSURE_VERSION;
 export const PRODUCTION_WAITLIST_OPEN_PHRASE = "OPEN PRODUCTION PUBLIC WAITLIST" as const;
 export const PRODUCTION_CANONICAL_INQUIRY_HOST = "pricebook-calc.com" as const;
 
@@ -719,7 +721,17 @@ const baseInquiryFields = {
   ),
   // Accessibility-safe honeypot spam trap: real users leave this empty
   websiteTrap: z.string().max(200).optional().default(""),
+};
+
+// Shared by all three inquiry types. Contact consent is never inferred; marketing is optional.
+const inquiryConsentFields = {
+  contactConsent: z.literal(true, {
+    errorMap: () => ({ message: "Please confirm contact consent and privacy acknowledgment." }),
+  }),
   marketingConsent: z.boolean().optional().default(false),
+  acknowledgedDisclosureVersion: z.literal(INQUIRY_DISCLOSURE_VERSION, {
+    errorMap: () => ({ message: "This form has been updated. Please refresh the page, review the disclosure and submit again." }),
+  }),
 };
 
 export const enterpriseInquirySchema = z
@@ -730,7 +742,7 @@ export const enterpriseInquirySchema = z
     jobTitle: safeOptionalSingleLineText(100),
     tenantCountLabel: safeSingleLineText(1, 60, "Select or enter your ServiceTitan tenant count"),
     annualRevenueRange: safeOptionalSingleLineText(60),
-    contactConsent: z.boolean().optional().default(true),
+    ...inquiryConsentFields,
   })
   .strict();
 
@@ -742,7 +754,7 @@ export const partnerInquirySchema = z
     companyWebsite: websiteUrlOptionalSchema,
     currentClientTenants: z.number().int().min(0).max(500),
     anticipatedClientTenants: z.number().int().min(0).max(500).nullable().optional().default(null),
-    contactConsent: z.boolean().optional().default(true),
+    ...inquiryConsentFields,
   })
   .strict();
 
@@ -759,10 +771,7 @@ export const foundingWaitlistSchema = z
     additionalProTenants: z.number().int().min(0).max(50).optional().default(0),
     annualRevenueRange: safeOptionalSingleLineText(60),
     requirements: safeMultiLineText(0, 2000).optional().default(""),
-    contactConsent: z.literal(true, {
-      errorMap: () => ({ message: "Please confirm contact consent and privacy acknowledgment." }),
-    }),
-    marketingConsent: z.boolean().optional().default(false),
+    ...inquiryConsentFields,
     websiteTrap: z.string().max(200).optional().default(""),
     inquiryType: z.literal("founding_customer"),
   })
@@ -2360,14 +2369,14 @@ export function registerSalesInquiries(app: Express) {
                     isFounding ? data.interestedPlanId : null,
                     isFounding ? data.preferredInterval : null,
                     isFounding && data.interestedPlanId === "pro" ? data.additionalProTenants : 0,
-                    isFounding ? true : Boolean(data.contactConsent),
+                    data.contactConsent,
                     effectiveMarketingConsent,
                     submittedMarketingConsent,
                     activeSuppression ? activeSuppression.suppressed_at : null,
                     activeSuppression ? activeSuppression.actor_user_id : null,
                     activeSuppression ? activeSuppression.actor_name : null,
                     activeSuppression ? "Suppressed by active environment marketing withdrawal" : null,
-                    PUBLIC_WAITLIST_DISCLOSURE_VERSION,
+                    data.acknowledgedDisclosureVersion,
                     campaignId,
                     campaignVersionId,
                     dedupHash,
@@ -2418,9 +2427,9 @@ export function registerSalesInquiries(app: Express) {
                     isFounding ? data.interestedPlanId : null,
                     isFounding ? data.preferredInterval : null,
                     isFounding && data.interestedPlanId === "pro" ? data.additionalProTenants : 0,
-                    isFounding ? true : Boolean(data.contactConsent),
+                    data.contactConsent,
                     effectiveMarketingConsent,
-                    PUBLIC_WAITLIST_DISCLOSURE_VERSION,
+                    data.acknowledgedDisclosureVersion,
                     campaignId,
                     campaignVersionId,
                     dedupHash,

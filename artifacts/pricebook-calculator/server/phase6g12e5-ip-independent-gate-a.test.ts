@@ -1,4 +1,5 @@
 import test from "node:test";
+import { INQUIRY_DISCLOSURE_VERSION } from "@shared/inquiryConsent";
 import assert from "node:assert/strict";
 import express from "express";
 import { createServer, request as httpRequest } from "node:http";
@@ -233,7 +234,7 @@ test("Phase 6G.12E.5: Explicit IP-independent Gate A readiness, runtime enforcem
 
     // Submit 3 enterprise inquiries with the same email (succeeds) and 4th hits per-email ceiling (429)
     const makePayload = (email: string, company: string) => ({
-      inquiryType: "enterprise",
+      inquiryType: "enterprise", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION,
       firstName: "Jane",
       lastName: "Owner",
       businessEmail: email,

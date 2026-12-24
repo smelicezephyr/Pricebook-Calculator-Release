@@ -1,4 +1,5 @@
 import test from "node:test";
+import { INQUIRY_DISCLOSURE_VERSION } from "@shared/inquiryConsent";
 import assert from "node:assert/strict";
 import express from "express";
 import { createServer } from "node:http";
@@ -276,7 +277,7 @@ test("P6-4 (P5-005 & P5-006). Enterprise & Consultant Partner inquiry capture, s
       method: "POST",
       headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.10" },
       body: JSON.stringify({
-        inquiryType: "enterprise",
+        inquiryType: "enterprise", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION, contactConsent: true,
         firstName: "Jordan",
         lastName: "Taylor",
         businessEmail: `${tag}-ent@example.invalid`,
@@ -304,7 +305,7 @@ test("P6-4 (P5-005 & P5-006). Enterprise & Consultant Partner inquiry capture, s
       method: "POST",
       headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.10" },
       body: JSON.stringify({
-        inquiryType: "enterprise",
+        inquiryType: "enterprise", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION, contactConsent: true,
         firstName: "Jordan",
         lastName: "Taylor",
         businessEmail: `${tag}-ent@example.invalid`,
@@ -330,7 +331,7 @@ test("P6-4 (P5-005 & P5-006). Enterprise & Consultant Partner inquiry capture, s
       method: "POST",
       headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.11" },
       body: JSON.stringify({
-        inquiryType: "consultant_partner",
+        inquiryType: "consultant_partner", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION, contactConsent: true,
         firstName: "Alex",
         lastName: "Morgan",
         businessEmail: `${tag}-partner@example.invalid`,
@@ -355,7 +356,7 @@ test("P6-4 (P5-005 & P5-006). Enterprise & Consultant Partner inquiry capture, s
       method: "POST",
       headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.12" },
       body: JSON.stringify({
-        inquiryType: "enterprise",
+        inquiryType: "enterprise", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION, contactConsent: true,
         firstName: "Bot",
         lastName: "Spam",
         businessEmail: `bot-${tag}@example.invalid`,

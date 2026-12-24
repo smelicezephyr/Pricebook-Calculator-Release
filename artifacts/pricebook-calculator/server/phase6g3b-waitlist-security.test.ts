@@ -1,4 +1,5 @@
 import test from "node:test";
+import { INQUIRY_DISCLOSURE_VERSION } from "@shared/inquiryConsent";
 import assert from "node:assert/strict";
 import http from "node:http";
 import {
@@ -120,7 +121,7 @@ function createTestServer(opts: { trustProxy?: boolean | number } = {}) {
 
 function validFoundingPayload(overrides: Record<string, unknown> = {}) {
   return {
-    inquiryType: "founding_customer",
+    inquiryType: "founding_customer", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION,
     firstName: "Taylor",
     lastName: "Brooks",
     businessEmail: "Taylor.Brooks@AcmeHVAC.example.invalid",
@@ -198,7 +199,7 @@ test("6G3B-01..07. Waitlist availability defaults, fail-closed, precedence, audi
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        inquiryType: "enterprise",
+        inquiryType: "enterprise", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION, contactConsent: true,
         firstName: "Morgan",
         lastName: "Lee",
         businessEmail: "morgan@ent-group.example.invalid",
@@ -213,7 +214,7 @@ test("6G3B-01..07. Waitlist availability defaults, fail-closed, precedence, audi
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        inquiryType: "consultant_partner",
+        inquiryType: "consultant_partner", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION, contactConsent: true,
         firstName: "Casey",
         lastName: "Diaz",
         businessEmail: "casey@advisory.example.invalid",
@@ -500,7 +501,7 @@ test("6G3B-14..15. Enumeration-safe duplicates, concurrent duplicate safety, and
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        inquiryType: "enterprise",
+        inquiryType: "enterprise", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION, contactConsent: true,
         firstName: "Taylor",
         lastName: "Brooks",
         businessEmail: "taylor.brooks@acmehvac.example.invalid",
@@ -1405,7 +1406,7 @@ test("Phase 6G.11A: Structured prospect pipeline, concurrency, commercial locks,
       method: "POST",
       headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.12" },
       body: JSON.stringify({
-        inquiryType: "enterprise",
+        inquiryType: "enterprise", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION, contactConsent: true,
         firstName: "Morgan",
         lastName: "Enterprise",
         businessEmail: "ent6g11@example.invalid",
@@ -1960,7 +1961,7 @@ test("Phase 6G.12D: Permanent diagnostic retirement, durable global 15m/hourly l
       base,
       "/api/public/inquiries",
       "www.pricebook-calc.com",
-      validFoundingPayload({ inquiryType: "enterprise", businessEmail: "noncanon@example.invalid" }),
+      validFoundingPayload({ inquiryType: "enterprise", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION, contactConsent: true, businessEmail: "noncanon@example.invalid" }),
     );
     assert.equal(nonCanonRes.status, 403);
     assert.equal(nonCanonRes.json.code, "canonical_host_required");
@@ -1972,7 +1973,7 @@ test("Phase 6G.12D: Permanent diagnostic retirement, durable global 15m/hourly l
       "/api/public/inquiries",
       "pricebook-calc.com",
       {
-        inquiryType: "enterprise",
+        inquiryType: "enterprise", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION,
         firstName: "Jane",
         lastName: "Ops",
         businessEmail: "secfail@example.invalid",
@@ -2070,7 +2071,7 @@ test("Phase 6G.12D: Permanent diagnostic retirement, durable global 15m/hourly l
       "/api/public/inquiries",
       "pricebook-calc.com",
       {
-        inquiryType: "enterprise",
+        inquiryType: "enterprise", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION,
         firstName: "Iso",
         lastName: "Prod",
         businessEmail: "iso-prod@example.invalid",
@@ -2097,7 +2098,7 @@ test("Phase 6G.12D: Permanent diagnostic retirement, durable global 15m/hourly l
       "/api/public/inquiries",
       "pricebook-calc.com",
       {
-        inquiryType: "enterprise",
+        inquiryType: "enterprise", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION,
         firstName: "Outage",
         lastName: "Check",
         businessEmail: "outage@example.invalid",
@@ -2433,7 +2434,7 @@ test("Phase 6G.12E.2: Secret-transition deduplication compatibility, shared atom
         method: "POST",
         headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.10" },
         body: JSON.stringify({
-          inquiryType: "enterprise",
+          inquiryType: "enterprise", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION, contactConsent: true,
           firstName: "Ent",
           lastName: "Before",
           businessEmail: "ent-transition@example.invalid",
@@ -2450,7 +2451,7 @@ test("Phase 6G.12E.2: Secret-transition deduplication compatibility, shared atom
         method: "POST",
         headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.11" },
         body: JSON.stringify({
-          inquiryType: "consultant_partner",
+          inquiryType: "consultant_partner", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION, contactConsent: true,
           firstName: "Part",
           lastName: "Before",
           businessEmail: "partner-transition@example.invalid",
@@ -2500,7 +2501,7 @@ test("Phase 6G.12E.2: Secret-transition deduplication compatibility, shared atom
         method: "POST",
         headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.10" },
         body: JSON.stringify({
-          inquiryType: "enterprise",
+          inquiryType: "enterprise", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION, contactConsent: true,
           firstName: "Ent",
           lastName: "After",
           businessEmail: "ent-transition@example.invalid",
@@ -2517,7 +2518,7 @@ test("Phase 6G.12E.2: Secret-transition deduplication compatibility, shared atom
         method: "POST",
         headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.11" },
         body: JSON.stringify({
-          inquiryType: "consultant_partner",
+          inquiryType: "consultant_partner", acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION, contactConsent: true,
           firstName: "Part",
           lastName: "After",
           businessEmail: "partner-transition@example.invalid",

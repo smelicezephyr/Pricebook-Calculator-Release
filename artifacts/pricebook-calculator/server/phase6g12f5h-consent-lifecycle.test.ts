@@ -1,4 +1,5 @@
 import test from "node:test";
+import { INQUIRY_DISCLOSURE_VERSION } from "@shared/inquiryConsent";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -62,7 +63,7 @@ async function withApp(run: (api: Api) => Promise<void>) {
       admin: (p, body, extra, method) => send(`/api/platform-admin/${p}`, body, extra, method),
       submit: (email, company, inquiryType = "enterprise") =>
         send("/api/public/inquiries", {
-          inquiryType, firstName: "Sam", lastName: "Synthetic", businessEmail: email, companyName: company,
+          inquiryType, acknowledgedDisclosureVersion: INQUIRY_DISCLOSURE_VERSION, firstName: "Sam", lastName: "Synthetic", businessEmail: email, companyName: company,
           requirements: "Synthetic lifecycle submission", contactConsent: true, marketingConsent: true,
           ...(inquiryType === "enterprise" ? { tenantCountLabel: "5–10 locations" } : { currentClientTenants: 3 }),
         }),

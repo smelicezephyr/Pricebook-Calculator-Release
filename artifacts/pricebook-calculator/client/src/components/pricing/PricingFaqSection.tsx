@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/accordion";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { PUBLIC_CONTACT_EMAIL } from "@shared/publicContact";
 
 export interface RawFaqItem {
   q: string;
@@ -448,11 +449,11 @@ export function PricingFaqSection({
               <Mail className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>Email us directly at </span>
               <a
-                href="mailto:pricebook.calc@gmail.com"
+                href={`mailto:${PUBLIC_CONTACT_EMAIL}`}
                 className="font-semibold text-white underline underline-offset-2 hover:text-blue-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 rounded-sm"
                 data-testid="faq-contact-email"
               >
-                pricebook.calc@gmail.com
+                {PUBLIC_CONTACT_EMAIL}
               </a>
             </p>
           </div>
