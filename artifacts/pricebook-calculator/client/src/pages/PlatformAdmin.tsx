@@ -1474,11 +1474,13 @@ export default function PlatformAdmin() {
   const verifiedRoleLabel = user?.platformRole === "super_admin" ? "Platform Super Admin" : "Platform Account";
 
   const handleSignOut = async () => {
+    if (!confirmDiscardUnsaved()) return;
     clearAuthSessionMarker();
     await signOut({ redirectUrl: `${basePath}/` });
   };
 
   const handlePreviewCustomer = async () => {
+    if (!confirmDiscardUnsaved()) return;
     try {
       await customerBillingRequest("/preview", { enabled: true });
       window.location.assign(import.meta.env.BASE_URL);
@@ -1750,7 +1752,7 @@ export default function PlatformAdmin() {
                 </DropdownMenuItem>
                 {canUseApp && (
                   <DropdownMenuItem asChild>
-                    <Link href="/" className="cursor-pointer flex items-center gap-2">
+                    <Link href="/" className="cursor-pointer flex items-center gap-2" onClick={(event) => { if (!confirmDiscardUnsaved()) event.preventDefault(); }}>
                       <ArrowLeft size={14} />
                       <span>Back to app</span>
                     </Link>

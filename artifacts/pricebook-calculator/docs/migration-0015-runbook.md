@@ -97,6 +97,26 @@ deleted. Privacy correction or deletion requests must also cover `inquiry_test_r
 Records already counted before classification are only excluded from figures calculated afterwards. Past exports and
 emails are not recalled.
 
+## Development acceptance
+Reported by the owner on 2026-12-24, on development prospect #24. Recorded as reported; no database was queried to
+confirm it.
+
+| Check | Result |
+| --- | --- |
+| Mark as test record | Passed |
+| Remove the classification | Passed |
+| Privacy records, suppression and consent preserved | Passed |
+| Commercial stage preserved | Passed |
+| Classification history kept | Passed |
+
+Usability finding: after marking #24, its detail panel stayed open beside a commercial list that held only #23. The
+panel now says when the open record is not in the current list and offers the view that holds it. It never selects
+another record. This change has automated tests only; the owner has not yet accepted it.
+
+Draft protection: switching record or admin section, the in-page "Back to app" links, sign out, "Preview as customer",
+closing or reloading the tab, and one press of the browser Back button ask before discarding. Choosing an older entry
+from the browser's history list does not.
+
 ## Rollback to the previously published build (`a2a1401`)
 Tested on a disposable database with that build's own code. Never remove 0015 objects as part of a code rollback.
 

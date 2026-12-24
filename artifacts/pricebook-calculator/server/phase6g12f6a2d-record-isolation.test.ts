@@ -29,7 +29,7 @@ const g = globalThis as any;
 for (const key of Object.getOwnPropertyNames(win)) {
   if (!(key in g)) Object.defineProperty(g, key, { configurable: true, get: () => win[key] });
 }
-for (const key of ["window", "document", "navigator", "Event", "CustomEvent", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame"]) {
+for (const key of ["window", "document", "navigator", "Event", "CustomEvent", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "dispatchEvent", "addEventListener", "removeEventListener"]) {
   const value = key === "window" ? win : typeof win[key] === "function" && /^[a-z]/.test(key) ? win[key].bind(win) : win[key];
   Object.defineProperty(g, key, { configurable: true, writable: true, value });
 }
@@ -39,33 +39,61 @@ win.HTMLElement.prototype.hasPointerCapture = () => false;
 win.HTMLElement.prototype.releasePointerCapture = () => {};
 g.IS_REACT_ACT_ENVIRONMENT = false;
 
-async function loadPanel() {
-  const clientSrc = path.resolve(process.cwd(), "client/src");
-  const built = await esbuild.build({
-    stdin: {
-      contents: `
-        import React from "react";
-        import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-        import Panel from "./components/platform/SalesPartnershipsPanel";
-        export * from "@testing-library/react";
-        const clients = [];
-        export function dispose() { for (const c of clients.splice(0)) c.clear(); }
-        export function element() {
-          const client = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } });
-          clients.push(client);
-          return React.createElement(QueryClientProvider, { client }, React.createElement(Panel));
-        }`,
-      resolveDir: clientSrc,
-      loader: "tsx",
-    },
-    bundle: true, write: false, platform: "node", format: "cjs", jsx: "automatic",
-    // Everything is bundled: the project tsconfig points "react" at its type declarations, which must not apply here.
-    tsconfigRaw: {},
-    alias: { "@": clientSrc, "@shared": path.resolve(process.cwd(), "shared") },
-  });
-  const mod = { exports: {} as any };
-  new Function("require", "module", "exports", built.outputFiles[0].text)(createRequire(import.meta.url), mod, mod.exports);
-  return mod.exports as { element: () => any; [k: string]: any };
+// Built once: the unsaved-changes module listens to the shared window, so there must be only one copy.
+let ui: Promise<{ element: (page: Page) => any; [k: string]: any }> | undefined;
+type Page = "panel" | "admin";
+
+function loadUi() {
+  return (ui ??= (async () => {
+    const clientSrc = path.resolve(process.cwd(), "client/src");
+    const built = await esbuild.build({
+      stdin: {
+        contents: `
+          import React from "react";
+          import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+          import { Route, Switch } from "wouter";
+          import Panel from "./components/platform/SalesPartnershipsPanel";
+          import PlatformAdmin from "./pages/PlatformAdmin";
+          import { TooltipProvider } from "./components/ui/tooltip";
+          export * from "@testing-library/react";
+          const clients = [];
+          export function dispose() { for (const c of clients.splice(0)) c.clear(); }
+          const app = () => React.createElement(TooltipProvider, null, React.createElement(Switch, null,
+            React.createElement(Route, { path: "/platform-admin", component: PlatformAdmin }),
+            React.createElement(Route, { path: "/" }, React.createElement("h1", null, "Customer app home"))));
+          export function element(page) {
+            const client = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } });
+            clients.push(client);
+            return React.createElement(QueryClientProvider, { client }, page === "admin" ? app() : React.createElement(Panel));
+          }`,
+        resolveDir: clientSrc,
+        loader: "tsx",
+      },
+      bundle: true, write: false, platform: "node", format: "cjs", jsx: "automatic",
+      alias: { "@": clientSrc, "@shared": path.resolve(process.cwd(), "shared") },
+      define: { "import.meta.env.BASE_URL": '"/"', "import.meta.env": '{"BASE_URL":"/"}' },
+      // Everything is bundled: the project tsconfig points "react" at its type declarations, which must not apply here.
+      tsconfigRaw: {},
+      plugins: [{
+        // Only the identity provider is replaced; the admin page itself is the real one.
+        name: "signed-in-owner",
+        setup(build) {
+          build.onResolve({ filter: /^(@clerk\/react|@\/contexts\/AuthContext)$/ }, (a) => ({ path: a.path, namespace: "stub" }));
+          build.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
+            contents: `
+              export const useClerk = () => ({ signOut: async () => {} });
+              export const clearAuthSessionMarker = () => {};
+              export const useAuth = () => ({ user: { name: "owner", email: "owner@example.invalid", platformRole: "super_admin",
+                appStatus: "active", isPlatformOwner: true, workspace: { status: "active", onboardingStatus: "complete" } } });`,
+            loader: "js",
+          }));
+        },
+      }],
+    });
+    const mod = { exports: {} as any };
+    new Function("require", "module", "exports", built.outputFiles[0].text)(createRequire(import.meta.url), mod, mod.exports);
+    return mod.exports;
+  })());
 }
 
 // ---------------------------------------------------------------------------------------------- server
@@ -80,7 +108,7 @@ interface Ctx {
   confirms: string[]; answer: { discard: boolean };
 }
 
-async function withPanel(run: (ctx: Ctx) => Promise<void>, role = "owner", show = true) {
+async function withPanel(run: (ctx: Ctx) => Promise<void>, role = "owner", show: Page | false = "panel") {
   await initializeBillingFoundation();
   setInquiryEnvironmentForTests("development");
   setRateLimitEnvForTests({ NODE_ENV: "development", PUBLIC_INQUIRY_RATE_LIMIT_MODE: "ip_independent", PUBLIC_INQUIRY_RATE_LIMIT_SECRET: SECRET });
@@ -155,9 +183,9 @@ async function withPanel(run: (ctx: Ctx) => Promise<void>, role = "owner", show 
   const answer = { discard: true };
   win.confirm = (message: string) => { confirms.push(message); return answer.discard; };
 
-  const { element, dispose, render, cleanup, screen, fireEvent, waitFor } = await loadPanel();
+  const { element, dispose, render, cleanup, screen, fireEvent, waitFor } = await loadUi();
   try {
-    if (show) render(element());
+    if (show) render(element(show));
     await run({
       screen, fire: fireEvent, log, call, hold, confirms, answer,
       waitFor: (fn: () => unknown) => waitFor(fn, { timeout: 8000 }),
@@ -554,6 +582,179 @@ it("record lookups refuse unauthorized and cross-environment access", async () =
     assert.equal((await c.call(`/api/platform-admin/inquiries/${alpha}`)).status, 404);
     assert.equal((await c.call("/api/platform-admin/inquiries/held-submissions")).body.total, 0);
   }, "owner", false);
+});
+
+// ---------------------------------------------------------------- records outside the current list
+const notice = (c: Ctx) => c.screen.queryByTestId("outside-list-notice") as HTMLElement | null;
+const listed = (c: Ctx) => c.screen.queryAllByTestId(/^inquiry-row-/).map((e: HTMLElement) => e.dataset.testid);
+
+async function classify(c: Ctx, confirm: string) {
+  c.fire.click(field(c, "button-test-classification"));
+  type(c, c.screen.getByLabelText("Classification reason"), "Synthetic classification");
+  c.fire.click(c.screen.getByRole("checkbox"));
+  c.fire.click(c.screen.getByText(confirm, { selector: "button" }));
+}
+
+it("a record that leaves the current list is flagged, stays selected, and keeps its drafts", async () => {
+  const { alpha, bravo } = await pair();
+  await withPanel(async (c) => {
+    await openRow(c, alpha, "Alpha Co");
+    assert.ok(!notice(c));
+    type(c, field(c, "input-internal-note"), "Alpha unsaved note");
+
+    await classify(c, "Mark as test");
+    await c.waitFor(() => assert.ok(notice(c)));
+    assert.match(notice(c)!.textContent!, /test record, and you are viewing Commercial records/);
+    assert.deepEqual(listed(c), [`inquiry-row-${bravo}`]);
+    assert.equal(heading(c), "Alpha Co", "no other prospect is selected automatically");
+    assert.equal(field(c, "input-internal-note").value, "Alpha unsaved note");
+
+    c.fire.click(c.screen.getByText("View in Test records"));
+    await c.waitFor(() => assert.deepEqual(listed(c), [`inquiry-row-${alpha}`]));
+    assert.ok(!notice(c));
+    assert.equal(field(c, "input-internal-note").value, "Alpha unsaved note");
+
+    // The list reloads before the record does: nothing is explained from a stale record.
+    const slowRecord = c.hold((m, u) => m === "GET" && u.endsWith(`/inquiries/${alpha}`));
+    await classify(c, "Remove classification");
+    await c.waitFor(() => assert.ok(slowRecord.arrived() > 0 && listed(c).length === 0));
+    await settle();
+    assert.ok(!notice(c));
+    slowRecord.release();
+    await c.waitFor(() => assert.ok(notice(c)));
+    assert.match(notice(c)!.textContent!, /commercial record, and you are viewing Test records/);
+    c.fire.click(c.screen.getByText("View in Commercial records"));
+    await c.waitFor(() => assert.ok(listed(c).includes(`inquiry-row-${alpha}`)));
+    assert.ok(!notice(c));
+
+    type(c, c.screen.getByPlaceholderText(/search/i), "nothing-matches-this");
+    await c.waitFor(() => assert.match(notice(c)?.textContent ?? "", /current search and filters/));
+    assert.equal(heading(c), "Alpha Co");
+    c.fire.click(c.screen.getByText("Clear search and filters"));
+    await c.waitFor(() => assert.ok(listed(c).includes(`inquiry-row-${alpha}`)));
+    assert.equal((c.screen.getByPlaceholderText(/search/i) as HTMLInputElement).value, "");
+    assert.equal(field(c, "input-internal-note").value, "Alpha unsaved note");
+    assert.equal(c.confirms.length, 0, "changing the list never asks to discard, because nothing is discarded");
+    assert.deepEqual(writes(c).map((s) => s.url.replace(String(alpha), "A")),
+      ["/api/platform-admin/inquiries/A/test-classification", "/api/platform-admin/inquiries/A/test-classification/remove"]);
+  });
+});
+
+it("a record older than the list limit is explained without offering a filter that cannot help", async () => {
+  const old = await seed("Old Co", { daysAgo: 400, test: true });
+  await held(old, "Old repeat");
+  await pool.query("UPDATE sales_inquiries SET is_test_record = FALSE WHERE id = $1", [old]);
+  for (let i = 0; i < 200; i++) await seed(`Newer Co ${i}`);
+  await withPanel(async (c) => {
+    await openHeld(c, old);
+    await shows(c, "Old Co");
+    await c.waitFor(() => assert.match(notice(c)?.textContent ?? "", /newest 200 records/));
+    assert.equal(notice(c)!.querySelectorAll("button").length, 0);
+  });
+});
+
+// ---------------------------------------------------------------- leaving the Sales section
+const tick = () => new Promise((r) => setTimeout(r, 100));
+async function back() { win.history.back(); await tick(); }
+
+/** Arrives at the admin page from the customer app, as a person would, then opens a prospect with a draft. */
+async function inAdmin(run: (c: Ctx, alpha: number, bravo: number) => Promise<void>) {
+  const { alpha, bravo } = await pair();
+  win.history.pushState(null, "", "/");
+  win.history.pushState(null, "", "/platform-admin");
+  await withPanel(async (c) => {
+    c.fire.click(await c.screen.findByTestId("tab-sales"));
+    await openRow(c, alpha, "Alpha Co");
+    await run(c, alpha, bravo);
+  }, "owner", "admin");
+}
+const atHome = (c: Ctx) => Boolean(c.screen.queryByText("Customer app home"));
+
+it("switching admin sections or leaving for the app asks before discarding a draft", async () => {
+  await inAdmin(async (c, alpha) => {
+    // Nothing unsaved: no question.
+    c.fire.click(field(c, "tab-overview"));
+    missing(c, "sales-partnerships-panel");
+    c.fire.click(field(c, "tab-sales"));
+    await openRow(c, alpha, "Alpha Co");
+    assert.equal(c.confirms.length, 0);
+
+    type(c, scoping(c.screen), "Section switch draft");
+    c.answer.discard = false;
+    c.fire.click(field(c, "tab-overview"));
+    assert.match(c.confirms.at(-1)!, /Discard unsaved changes for #\d+ Alpha Co\?/);
+    assert.equal(scoping(c.screen).value, "Section switch draft");
+    c.fire.click(field(c, "link-back-to-app"));
+    assert.equal(c.confirms.length, 2);
+    assert.equal(win.location.pathname, "/platform-admin");
+    assert.equal(scoping(c.screen).value, "Section switch draft");
+
+    // Clicking the section already shown is not leaving it.
+    c.fire.click(field(c, "tab-sales"));
+    assert.equal(c.confirms.length, 2);
+
+    c.answer.discard = true;
+    c.fire.click(field(c, "tab-overview"));
+    missing(c, "sales-partnerships-panel");
+    c.fire.click(field(c, "tab-sales"));
+    await openRow(c, alpha, "Alpha Co");
+    assert.equal(scoping(c.screen).value, "Alpha saved");
+    assert.equal(writes(c).length, 0);
+    assert.equal((await record(alpha)).internal_notes, "Alpha saved");
+  });
+});
+
+it("browser Back with a draft asks first; keeping stays on the record, discarding leaves", async () => {
+  await inAdmin(async (c, alpha, bravo) => {
+    type(c, scoping(c.screen), "Back button draft");
+    c.answer.discard = false;
+    for (const attempt of [1, 2]) {
+      await back();
+      assert.equal(c.confirms.length, attempt);
+      assert.equal(win.location.pathname, "/platform-admin");
+      assert.equal(heading(c), "Alpha Co");
+      assert.equal(scoping(c.screen).value, "Back button draft");
+    }
+    // The guard survives moving to another record.
+    c.answer.discard = true;
+    await openRow(c, bravo, "Bravo Co");
+    type(c, field(c, "input-internal-note"), "Bravo draft");
+    c.answer.discard = false;
+    await back();
+    assert.match(c.confirms.at(-1)!, /Bravo Co/);
+    assert.equal(field(c, "input-internal-note").value, "Bravo draft");
+
+    c.answer.discard = true;
+    const asked = c.confirms.length;
+    await back();
+    await c.waitFor(() => assert.ok(atHome(c)));
+    assert.equal(c.confirms.length, asked + 1);
+    assert.equal(win.location.pathname, "/");
+    assert.equal(writes(c).length, 0);
+    assert.equal((await record(alpha)).internal_notes, "Alpha saved");
+  });
+});
+
+it("browser Back needs a single press once a draft is saved, undone or left behind", async () => {
+  for (const settleDraft of [
+    async (c: Ctx) => type(c, scoping(c.screen), "Alpha saved"),
+    async (c: Ctx) => {
+      c.fire.click(save(c));
+      // The message appears first; the draft is released once the saved record has reloaded.
+      await c.waitFor(() => assert.ok(/Inquiry updated/.test(panel(c).textContent!) && !save(c).disabled));
+    },
+    async (c: Ctx) => { c.fire.click(field(c, "tab-overview")); },
+  ]) {
+    await reset();
+    await inAdmin(async (c) => {
+      type(c, scoping(c.screen), "Draft to settle");
+      await settleDraft(c);
+      const asked = c.confirms.length;
+      await back();
+      await c.waitFor(() => assert.ok(atHome(c)));
+      assert.equal(c.confirms.length, asked, "nothing unsaved, so no question");
+    });
+  }
 });
 
 test.after(async () => {

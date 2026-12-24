@@ -7,6 +7,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { paGet, paSend, fmtDate, errorText } from "@/lib/platformAdmin";
 import { setUnsavedChanges } from "@/lib/unsavedChanges";
+import OutsideListNotice, { type ListingState } from "./OutsideListNotice";
 import PrivacyFulfillmentDialog from "./PrivacyFulfillmentDialog";
 import TestRecordSection, { type TestHistoryEntry } from "./TestRecordSection";
 import ConsentActionDialog, { type ConsentAction } from "./ConsentActionDialog";
@@ -35,6 +36,9 @@ interface Context {
   marketingRecoveryRequired: boolean;
   marketingDisclosureVersion: string;
   governanceReady: boolean;
+  listing: ListingState;
+  /** Closes the record after its draft was deliberately discarded. */
+  onDiscard: () => void;
 }
 
 interface RecordResponse {
@@ -59,7 +63,9 @@ export default function ProspectDetail(props: Context & { id: number }) {
   });
   const data = q.data;
   if (data && data.environment === environment && data.inquiry.id === id) {
-    return <ProspectRecord {...props} data={data} />;
+    // The list and the record reload separately; explain an absence only when both are current.
+    const listing = { ...props.listing, settled: props.listing.settled && !q.isFetching && !q.isError };
+    return <ProspectRecord {...props} listing={listing} data={data} />;
   }
   return (
     <p className="text-sm text-muted-foreground py-12 text-center" role="status" data-testid="prospect-detail-status">
@@ -71,7 +77,7 @@ export default function ProspectDetail(props: Context & { id: number }) {
 /** All editing state for one record lives here. The parent rebuilds this for each record, so none can carry over. */
 function ProspectRecord({
   data, environment, canManagePrivacyFulfillment, consentLifecycleReady: lifecycleReady,
-  marketingRecoveryRequired: recoveryRequired, marketingDisclosureVersion, governanceReady,
+  marketingRecoveryRequired: recoveryRequired, marketingDisclosureVersion, governanceReady, listing, onDiscard,
 }: Context & { data: RecordResponse }) {
   const qc = useQueryClient();
   const selected = data.inquiry;
@@ -114,9 +120,9 @@ function ProspectRecord({
     [newNoteText, prospectTransitionReason, withdrawReason, newPrivacyReason].some((text) => text.trim() !== "");
   const description = `#${selected.id} ${selected.company_name}`;
   useEffect(() => {
-    setUnsavedChanges(unsaved ? description : null);
+    setUnsavedChanges(unsaved ? description : null, onDiscard);
     return () => setUnsavedChanges(null);
-  }, [unsaved, description]);
+  }, [unsaved, description, onDiscard]);
 
   const handleFoundingTransition = async (nextStage: FoundingStage) => {
     const currentStage = (selected.acquisition_stage ?? "seat_requested") as FoundingStage;
@@ -278,6 +284,7 @@ function ProspectRecord({
 
   return (
     <>
+      <OutsideListNotice listing={listing} isTest={Boolean(selected.is_test_record)} reference={selected.id} />
       {/* 1. Identity & Company */}
       <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-4">
         <div className="min-w-0 flex-1">

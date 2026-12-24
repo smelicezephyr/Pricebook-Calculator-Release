@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   RefreshCw,
@@ -218,6 +218,16 @@ export default function SalesPartnershipsPanel() {
     setSelectedId(id);
   };
   useWarnBeforeUnload();
+  const closeRecord = useCallback(() => setSelectedId(null), []);
+  const showSelectedInList = (isTest: boolean) => {
+    setTypeFilter("all");
+    setStageFilter("all");
+    setPlanFilter("all");
+    setIntervalFilter("all");
+    setMarketingFilter("all");
+    setSearch("");
+    setRecordView((view) => (view === "all" ? "all" : isTest ? "test" : "commercial"));
+  };
 
   const submitWaitlistAvailability = async (nextOpen: boolean, prodPhrase?: string) => {
     if (!targetEnv) {
@@ -955,6 +965,14 @@ export default function SalesPartnershipsPanel() {
               marketingRecoveryRequired={Boolean(context.marketingRecoveryRequired)}
               marketingDisclosureVersion={context.marketingDisclosureVersion ?? ""}
               governanceReady={Boolean(context.inquiryGovernanceReady)}
+              onDiscard={closeRecord}
+              listing={{
+                settled: Boolean(q.data) && !q.isFetching,
+                listed: inquiries.some((row) => row.id === selectedId),
+                view: recordView,
+                filtered: [typeFilter, stageFilter, planFilter, intervalFilter, marketingFilter].some((f) => f !== "all") || search.trim() !== "",
+                show: showSelectedInList,
+              }}
             />
           ) : (
             <p className="text-sm text-muted-foreground py-12 text-center">
