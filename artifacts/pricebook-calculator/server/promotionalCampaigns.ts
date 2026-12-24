@@ -1,4 +1,5 @@
 import type { Express } from "express";
+import { isTestRecordSql } from "./inquiryGovernance";
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { pool } from "./db";
@@ -582,6 +583,15 @@ export async function reserveFoundingMembership(params: {
     };
   }
 
+  if (params.inquiryId) {
+    const { rows: [excluded] } = await pool.query(
+      `SELECT 1 FROM sales_inquiries WHERE id = $1 AND ${isTestRecordSql()}`, [params.inquiryId]);
+    if (excluded) {
+      return { reserved: false, code: "test_record_excluded",
+        reason: "Test records cannot receive promotional allocations.", remainingCapacity: 0 };
+    }
+  }
+
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -844,6 +854,9 @@ export async function prepareScopedFoundingInvitation(params: {
   actorUserId: number | null;
   actorName: string;
 }): Promise<{ enrollmentId: number; expiresAt: Date; tokenPreview: string; deliveryMode: "suppressed" }> {
+  const { rows: [excluded] } = await pool.query(
+    `SELECT 1 FROM sales_inquiries WHERE id = $1 AND ${isTestRecordSql()}`, [params.inquiryId]);
+  if (excluded) throw new Error("Test records cannot receive promotional invitations.");
   const rawToken = randomBytes(32).toString("base64url");
   const tokenHash = sha256(rawToken);
   const expiresAt = new Date(Date.now() + DEFAULT_INVITATION_TTL_MS);
@@ -1187,7 +1200,7 @@ export function registerPromotionalCampaignRoutes(app: Express) {
            COUNT(*) FILTER (WHERE inquiry_type = 'founding_customer')::int AS total_waitlist,
            COUNT(*) FILTER (WHERE inquiry_type = 'founding_customer' AND qualification_status = 'qualified')::int AS qualified_orgs
          FROM sales_inquiries
-         WHERE environment = $1`,
+         WHERE environment = $1 AND NOT ${isTestRecordSql()}`,
         [currentEnv],
       );
 

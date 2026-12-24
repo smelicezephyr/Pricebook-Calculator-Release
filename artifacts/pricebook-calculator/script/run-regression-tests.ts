@@ -221,6 +221,9 @@ async function applyDisposableSchemaAndMigrations(params: {
       const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, file), "utf8");
       await client.query(sql);
     }
+    // Suites written before channel controls submit Enterprise and Partner inquiries. Open both in the
+    // disposable template only; the 6A.2 suite sets the state it needs and checks the closed default.
+    await client.query("UPDATE public_inquiry_channels SET is_open = TRUE");
   } finally {
     await client.end();
   }

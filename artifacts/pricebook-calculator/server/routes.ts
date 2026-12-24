@@ -187,9 +187,10 @@ export async function registerRoutes(
   // and live read-only launch flags (never exposes credentials or activates Stripe Checkout).
   app.get("/api/public/pricing", async (_req, res) => {
     try {
-      const [{ evaluateFoundingWaitlistAvailability }, { evaluatePublicFoundingCampaignStatus }] = await Promise.all([
+      const [{ evaluateFoundingWaitlistAvailability }, { evaluatePublicFoundingCampaignStatus }, { evaluateInquiryChannel }] = await Promise.all([
         import("./salesInquiries"),
         import("./promotionalCampaigns"),
+        import("./inquiryGovernance"),
       ]);
       const availability = await evaluateFoundingWaitlistAvailability();
       const campaign = await evaluatePublicFoundingCampaignStatus({
@@ -197,8 +198,17 @@ export async function registerRoutes(
         customerCheckoutEnabled: availability.otherCommercialFlags.customerCheckoutEnabled,
         foundingWaitlistOpen: availability.foundingWaitlistOpen,
       });
+      const [enterprise, partner] = await Promise.all([
+        evaluateInquiryChannel(availability.environment, "enterprise"),
+        evaluateInquiryChannel(availability.environment, "consultant_partner"),
+      ]);
       res.setHeader("Cache-Control", "no-store");
       res.json({
+        inquiries: {
+          foundingOpen: availability.foundingWaitlistOpen,
+          enterpriseOpen: enterprise.effectiveOpen,
+          consultantPartnerOpen: partner.effectiveOpen,
+        },
         catalogVersion: COMMERCIAL_CATALOG_VERSION,
         plans: COMMERCIAL_PLAN_CATALOG,
         featureComparison: COMMERCIAL_FEATURE_COMPARISON,

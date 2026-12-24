@@ -129,6 +129,8 @@ interface PricingFaqSectionProps {
   campaignPresentationState?: FoundingCampaignPresentationState;
   onRequestSeat: () => void;
   onContactEnterprise: () => void;
+  enterpriseOpen?: boolean;
+  partnerOpen?: boolean;
 }
 
 export function PricingFaqSection({
@@ -138,6 +140,8 @@ export function PricingFaqSection({
   campaignPresentationState,
   onRequestSeat,
   onContactEnterprise,
+  enterpriseOpen = false,
+  partnerOpen = false,
 }: PricingFaqSectionProps) {
   const [searchQuery, setSearchQuery] = useState("");
   const [expandedIds, setExpandedIds] = useState<string[]>([]);
@@ -489,7 +493,11 @@ export function PricingFaqSection({
                   Founding Customer enrollment is coming soon
                 </span>
                 <p className="mt-0.5 text-[11px] text-slate-300">
-                  Seat requests will open shortly. Enterprise &amp; Partner inquiries are open.
+                  Seat requests will open shortly.{" "}
+                  {enterpriseOpen && partnerOpen ? "Enterprise & Partner inquiries are open."
+                    : enterpriseOpen ? "Enterprise inquiries are open. Consultant Partner applications are currently closed."
+                    : partnerOpen ? "Consultant Partner applications are open. Enterprise inquiries are currently closed."
+                    : "Enterprise inquiries and Consultant Partner applications are currently closed."}
                 </p>
               </div>
             )}

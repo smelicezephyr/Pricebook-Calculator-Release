@@ -295,6 +295,15 @@ export async function scheduleNotification(params: {
   const mode = params.overrideModeForTest && params.overrideModeForTest !== "production"
     ? params.overrideModeForTest
     : cfg.deliveryMode;
+  // No commercial email is ever scheduled for an inquiry classified as a test record.
+  const inquiryRef = /^inquiry:(\d+)$/.exec(params.correlationId ?? "");
+  if (inquiryRef) {
+    const { rows: [test] } = await pool.query(
+      `SELECT 1 FROM sales_inquiries WHERE id = $1 AND COALESCE((to_jsonb(sales_inquiries) ->> 'is_test_record')::boolean, FALSE)`,
+      [Number(inquiryRef[1])],
+    );
+    if (test) throw new Error("test_record_excluded: no email is scheduled for test records");
+  }
   const recipientNorm = params.recipientEmail.trim().toLowerCase();
   const recipientHash = sha256(recipientNorm);
   const masked = maskEmail(recipientNorm);

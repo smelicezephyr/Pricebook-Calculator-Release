@@ -2065,7 +2065,12 @@ test("Phase 6G.12D: Permanent diagnostic retirement, durable global 15m/hourly l
 
     // 6. Environment isolation: production global buckets are isolated from exhausted development global buckets
     setInquiryEnvironmentForTests("production");
-    setRateLimitEnvForTests({ PUBLIC_INQUIRY_RATE_LIMIT_SECRET: STRONG_PROD_SECRET });
+    // Enterprise is accepted in production only with verified readiness (Phase 6G.12F.6A.2).
+    setRateLimitEnvForTests({
+      PUBLIC_INQUIRY_RATE_LIMIT_SECRET: STRONG_PROD_SECRET,
+      PUBLIC_INQUIRY_RATE_LIMIT_MODE: "ip_independent",
+      PRODUCTION_WAITLIST_READINESS_VERIFIED: "true",
+    });
     const prodIsolated = await postWithExactHost(
       base,
       "/api/public/inquiries",

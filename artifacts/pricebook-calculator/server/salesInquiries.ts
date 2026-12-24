@@ -20,6 +20,18 @@ import {
 import { MARKETING_EXPORT_LOCK, isMarketingExportLocked } from "./marketingExportLock";
 import { PROVISIONAL_RETENTION_POLICY } from "@shared/retentionPolicy";
 import { INQUIRY_DISCLOSURE_VERSION } from "@shared/inquiryConsent";
+import { INQUIRY_CHANNEL_CLOSED } from "@shared/inquiryChannels";
+import {
+  InquiryChannelClosedError,
+  assertInquiryChannelStillOpen,
+  describeInquiryChannels,
+  evaluateInquiryChannel,
+  isInquiryChannelSwitchedOn,
+  getInquiryGovernanceReady,
+  inquiryOpeningBlockers,
+  isTestRecordSql,
+  registerInquiryGovernance,
+} from "./inquiryGovernance";
 
 export const PRIVACY_REQUEST_TYPES = [
   "access",
@@ -933,6 +945,7 @@ export function setInquiryRateLimitConfigForTests(
 }
 
 let rateLimitEnvForTests: NodeJS.ProcessEnv | null = null;
+export const currentRateLimitEnv = (): NodeJS.ProcessEnv => rateLimitEnvForTests ?? process.env;
 export function setRateLimitEnvForTests(env: NodeJS.ProcessEnv | null) {
   rateLimitEnvForTests = env;
 }
@@ -1818,6 +1831,7 @@ async function acceptAndPersistInquiryAtomically(params: {
       upserted = await params.persistInquiry(client as any);
     } catch (persistErr: any) {
       await client.query("ROLLBACK").catch(() => {});
+      if (persistErr instanceof InquiryChannelClosedError) throw persistErr;
       const wrapped: any = new Error(persistErr?.message ?? "Inquiry persistence failed");
       wrapped.code = "INQUIRY_PERSISTENCE_FAILED";
       throw wrapped;
@@ -2108,10 +2122,11 @@ export function registerSalesInquiries(app: Express) {
         const availability = await evaluateFoundingWaitlistAvailability();
         if (!availability.foundingWaitlistOpen) {
           return res.status(403).json({
-            code: "waitlist_closed",
-            message: "The Founding Customer waitlist is not currently accepting requests.",
+            ...INQUIRY_CHANNEL_CLOSED.founding_customer,
           });
         }
+      } else if (!(await isInquiryChannelSwitchedOn(environment, rawType))) {
+        return res.status(403).json(INQUIRY_CHANNEL_CLOSED[rawType]);
       }
 
       const parsed = publicInquirySchema.safeParse(req.body);
@@ -2130,6 +2145,12 @@ export function registerSalesInquiries(app: Express) {
       const rateCfg = getRateLimitConfig(activeEnv, environment);
       // Pre-validate HMAC secret before consuming buckets so missing production secret fails closed cleanly
       resolveRateLimitHmacSecret(activeEnv, environment);
+
+      // Switched on is not enough: production readiness and database protections must still hold.
+      if (data.inquiryType !== "founding_customer" &&
+          !(await evaluateInquiryChannel(environment, data.inquiryType)).effectiveOpen) {
+        return res.status(403).json(INQUIRY_CHANNEL_CLOSED[data.inquiryType]);
+      }
 
       // 7. Accessibility-safe honeypot check BEFORE any rate-limit bucket consumption:
       // Honeypot bot submissions return an identical neutral 202 and NEVER consume global, IP, or email capacity.
@@ -2287,6 +2308,8 @@ export function registerSalesInquiries(app: Express) {
           maxHourly: rateCfg.globalMaxHourly,
           nowMs,
           persistInquiry: async (txClient) => {
+            await assertInquiryChannelStillOpen(txClient, environment, data.inquiryType);
+            const governanceReady = await getInquiryGovernanceReady(txClient);
             const privacySchema = await getProspectPrivacySchema();
             const emailHash = marketingSuppressionEmailHash(emailNorm);
             let activeSuppression: {
@@ -2436,6 +2459,15 @@ export function registerSalesInquiries(app: Express) {
                     ipScopeKey,
                   ],
                 );
+            // A repeat that matches a test record may be a real prospect: keep it for the owner to review.
+            if (governanceReady && !row.inserted) {
+              await txClient.query(
+                `INSERT INTO inquiry_test_record_submissions (environment, inquiry_id, submission)
+                 SELECT environment, id, $2::jsonb FROM sales_inquiries WHERE id = $1 AND is_test_record`,
+                [row.id, JSON.stringify({ ...data, websiteTrap: undefined, marketingConsentApplied: false,
+                  marketingSuppressed: Boolean(activeSuppression) })],
+              );
+            }
             return row;
           },
         });
@@ -2455,6 +2487,9 @@ export function registerSalesInquiries(app: Express) {
         }
         upserted = txResult.upserted;
       } catch (txErr: any) {
+        if (txErr instanceof InquiryChannelClosedError) {
+          return res.status(403).json(INQUIRY_CHANNEL_CLOSED[txErr.channel]);
+        }
         if (txErr?.code === "INQUIRY_PERSISTENCE_FAILED") {
           return res.status(500).json({
             code: "inquiry_unavailable",
@@ -2587,6 +2622,14 @@ export function registerSalesInquiries(app: Express) {
             });
           }
           const readiness = evaluateProductionWaitlistReadiness();
+          const blockers = readiness.ready ? await inquiryOpeningBlockers(environment) : [];
+          if (blockers.length) {
+            return res.status(409).json({
+              code: "database_protections_incomplete",
+              message: "Production public waitlist cannot be opened until required protections are in place.",
+              blockers,
+            });
+          }
           if (!readiness.ready) {
             return res.status(409).json({
               code: "production_readiness_incomplete",
@@ -2704,9 +2747,12 @@ export function registerSalesInquiries(app: Express) {
       interval?: unknown;
       marketingConsent?: unknown;
       q?: unknown;
+      view?: unknown;
     },
   ) {
+    const view = input.view === "test" || input.view === "all" ? input.view : "commercial";
     const where: string[] = [`environment = $1`];
+    if (view !== "all") where.push(`${view === "test" ? "" : "NOT "}${isTestRecordSql()}`);
     const params: unknown[] = [environment];
 
     const typeFilter =
@@ -2810,7 +2856,12 @@ export function registerSalesInquiries(app: Express) {
         interval: req.query.interval,
         marketingConsent: req.query.marketingConsent,
         q: req.query.q,
+        view: req.query.view,
       });
+      const governanceReady = await getInquiryGovernanceReady();
+      const testCols = governanceReady
+        ? ", is_test_record, test_classified_at, test_classified_by_name, test_classification_reason"
+        : "";
 
       const privacySchema = await getProspectPrivacySchema();
       const privacySchemaReady = privacySchema.state === "complete";
@@ -2834,7 +2885,7 @@ export function registerSalesInquiries(app: Express) {
                     contact_consent, marketing_consent, consent_recorded_at, disclosure_version,
                     duplicate_submission_count, last_duplicate_at,
                     qualification_status, campaign_id, campaign_version_id,
-                    linked_workspace_id, linked_subscription_id, created_at, updated_at${privacySelectCols}${lifecycleCols}
+                    linked_workspace_id, linked_subscription_id, created_at, updated_at${privacySelectCols}${lifecycleCols}${testCols}
                FROM sales_inquiries
                ${clause}
               ORDER BY created_at DESC
@@ -2859,13 +2910,13 @@ export function registerSalesInquiries(app: Express) {
                     COUNT(*) FILTER (WHERE inquiry_type = 'enterprise')::int AS enterprise,
                     COUNT(*) FILTER (WHERE inquiry_type = 'consultant_partner')::int AS consultant_partner
                FROM sales_inquiries
-              WHERE environment = $1`,
+              WHERE environment = $1 AND NOT ${isTestRecordSql()}`,
             [environment],
           ),
           pool.query<{ qualification_status: string | null; status: string | null }>(
             `SELECT qualification_status, status
                FROM sales_inquiries
-              WHERE environment = $1 AND inquiry_type = 'founding_customer'`,
+              WHERE environment = $1 AND inquiry_type = 'founding_customer' AND NOT ${isTestRecordSql()}`,
             [environment],
           ),
           pool.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM promotional_enrollments`),
@@ -2946,7 +2997,7 @@ export function registerSalesInquiries(app: Express) {
             ...row,
             acquisition_stage: stage,
             acquisition_stage_label: FOUNDING_STAGE_LABELS[stage],
-            allowed_next_stages: withdrawn ? [] : FOUNDING_TRANSITIONS[stage],
+            allowed_next_stages: withdrawn || raw.is_test_record ? [] : FOUNDING_TRANSITIONS[stage],
           };
         }
         return {
@@ -2956,6 +3007,21 @@ export function registerSalesInquiries(app: Express) {
           allowed_next_stages: [],
         };
       });
+
+      const { channels, history: channelHistory } = await describeInquiryChannels(environment, availability);
+      const { rows: [testCount] } = await pool.query(
+        `SELECT COUNT(*)::int AS n FROM sales_inquiries WHERE environment = $1 AND ${isTestRecordSql()}`, [environment]);
+      const testHistory = governanceReady
+        ? (await pool.query(
+            `SELECT id, inquiry_id, action, actor_name, reason, created_at FROM inquiry_test_classification_events
+              WHERE environment = $1 ORDER BY id DESC LIMIT 500`, [environment])).rows
+        : [];
+      const testSubmissions = governanceReady
+        ? (await pool.query(
+            `SELECT id, inquiry_id, submission, submitted_at, reviewed_at, reviewed_by_name, review_note
+               FROM inquiry_test_record_submissions WHERE environment = $1
+              ORDER BY (reviewed_at IS NULL) DESC, id DESC LIMIT 200`, [environment])).rows
+        : [];
 
       const c = countsRes.rows[0] ?? { total: 0, founding_customer: 0, enterprise: 0, consultant_partner: 0 };
       const isOwner = Boolean(req.user?.isPlatformOwner);
@@ -2974,6 +3040,12 @@ export function registerSalesInquiries(app: Express) {
         inquiryProtection,
         availability,
         availabilityAudit: availabilityAuditRes.rows,
+        channels,
+        channelHistory,
+        inquiryGovernanceReady: governanceReady,
+        testRecordCount: Number(testCount.n),
+        testHistory,
+        testSubmissions,
         counts: {
           total: Number(c.total ?? 0),
           foundingCustomer: Number(c.founding_customer ?? 0),
@@ -3026,7 +3098,8 @@ export function registerSalesInquiries(app: Express) {
       try {
         await client.query("BEGIN");
         const { rows: [existing] } = await client.query(
-          `SELECT id, environment, inquiry_type, status, qualification_status, internal_notes, updated_at${withdrawalCols}
+          `SELECT id, environment, inquiry_type, status, qualification_status, internal_notes, updated_at${withdrawalCols},
+                  ${isTestRecordSql()} AS is_test_record
              FROM sales_inquiries
             WHERE id = $1 AND environment = $2
               FOR UPDATE`,
@@ -3051,6 +3124,17 @@ export function registerSalesInquiries(app: Express) {
         }
 
         const effectiveReason = (parsed.data.reason ?? parsed.data.auditNote ?? "").trim();
+
+        if (existing.is_test_record && (
+          (parsed.data.acquisitionStage !== undefined &&
+            parsed.data.acquisitionStage !== normalizeFoundingStage(existing.qualification_status, existing.status)) ||
+          (parsed.data.status !== undefined && parsed.data.status !== existing.status))) {
+          await client.query("ROLLBACK");
+          return res.status(409).json({
+            code: "test_record_excluded",
+            message: "Test records stay out of the commercial pipeline. Remove the test classification first.",
+          });
+        }
 
         // Withdrawn prospects cannot move until explicitly reopened. Notes remain available.
         if (isInquiryCurrentlyWithdrawn(existing)) {
@@ -3315,6 +3399,8 @@ export function registerSalesInquiries(app: Express) {
   });
 
   // Platform Super Admin: Safe, environment-scoped, formula-neutralized & audited CSV export
+  registerInquiryGovernance(app);
+
   app.post("/api/platform-admin/inquiries/export", requireSuperAdmin, platformCsrf, async (req, res) => {
     try {
       res.setHeader("Cache-Control", "no-store");
@@ -3368,6 +3454,7 @@ export function registerSalesInquiries(app: Express) {
         interval: d.interval === "all" ? undefined : d.interval,
         marketingConsent: d.marketingConsent === "all" ? undefined : d.marketingConsent,
         q: d.q,
+        view: "commercial",
       });
 
       // Unconditional server-side consent & cross-inquiry suppression enforcement for Marketing-Safe exports

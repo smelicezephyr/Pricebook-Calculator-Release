@@ -31,6 +31,8 @@ import {
 } from "@/components/ui/dialog";
 import { paGet, paSend, paDownloadCsv, fmtDate, errorText } from "@/lib/platformAdmin";
 import PrivacyFulfillmentDialog from "./PrivacyFulfillmentDialog";
+import { ChannelHistory, InquiryChannelCards, type ChannelChange, type ChannelState } from "./InquiryChannels";
+import TestRecordSection, { TestRecordBadge, type HeldSubmission, type TestHistoryEntry } from "./TestRecordSection";
 import ConsentActionDialog, { type ConsentAction } from "./ConsentActionDialog";
 import MarketingRecoveryPanel, { type RecoveryEvidence } from "./MarketingRecoveryPanel";
 import {
@@ -58,6 +60,10 @@ interface SalesInquiryRow {
   acquisition_stage?: FoundingStage | null;
   acquisition_stage_label?: string | null;
   allowed_next_stages?: FoundingStage[];
+  is_test_record?: boolean;
+  test_classified_at?: string | null;
+  test_classified_by_name?: string | null;
+  test_classification_reason?: string | null;
   first_name: string;
   last_name: string;
   business_email: string;
@@ -190,17 +196,6 @@ interface InquiryProtectionSummary {
   abuseResponseGuidance: string;
 }
 
-interface AvailabilityAuditRow {
-  id: number;
-  actor_user_id: number | null;
-  actor_name: string | null;
-  action: string;
-  reason: string;
-  before: { publicWaitlistOpen?: boolean; environment?: string } | null;
-  after: { publicWaitlistOpen?: boolean; environment?: string } | null;
-  created_at: string;
-}
-
 interface PipelineMetrics {
   totalUniqueFoundingProspects: number;
   seatRequested: number;
@@ -224,7 +219,6 @@ interface InquiriesResponse {
   productionReadiness?: ProductionWaitlistReadiness;
   inquiryProtection?: InquiryProtectionSummary | null;
   availability?: WaitlistAvailability;
-  availabilityAudit?: AvailabilityAuditRow[];
   counts?: {
     total: number;
     foundingCustomer: number;
@@ -235,6 +229,12 @@ interface InquiriesResponse {
   inquiries: SalesInquiryRow[];
   audit: SalesInquiryAuditRow[];
   privacyRequests?: PrivacyRequestRow[];
+  channels?: ChannelState[];
+  channelHistory?: ChannelChange[];
+  inquiryGovernanceReady?: boolean;
+  testRecordCount?: number;
+  testHistory?: TestHistoryEntry[];
+  testSubmissions?: HeldSubmission[];
 }
 
 const PRIVACY_REQUEST_TYPE_LABELS: Record<PrivacyRequestType, string> = {
@@ -322,6 +322,7 @@ export default function SalesPartnershipsPanel() {
   const [intervalFilter, setIntervalFilter] = useState<string>("all");
   const [marketingFilter, setMarketingFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
+  const [recordView, setRecordView] = useState<"commercial" | "test" | "all">("commercial");
   const [selectedId, setSelectedId] = useState<number | null>(null);
 
   // Individual prospect transition state (strictly isolated from global waitlist availability)
@@ -374,9 +375,10 @@ export default function SalesPartnershipsPanel() {
   if (intervalFilter !== "all") queryParams.set("interval", intervalFilter);
   if (marketingFilter !== "all") queryParams.set("marketingConsent", marketingFilter);
   if (search.trim()) queryParams.set("q", search.trim());
+  if (recordView !== "commercial") queryParams.set("view", recordView);
 
   const q = useQuery<InquiriesResponse>({
-    queryKey: ["platform-admin", "inquiries", typeFilter, stageFilter, planFilter, intervalFilter, marketingFilter, search],
+    queryKey: ["platform-admin", "inquiries", typeFilter, stageFilter, planFilter, intervalFilter, marketingFilter, search, recordView],
     queryFn: () => paGet(`/inquiries${queryParams.toString() ? `?${queryParams.toString()}` : ""}`),
   });
 
@@ -384,7 +386,6 @@ export default function SalesPartnershipsPanel() {
   const allAudit = q.data?.audit ?? [];
   const availability = q.data?.availability;
   const productionReadiness = q.data?.productionReadiness;
-  const availabilityAudit = q.data?.availabilityAudit ?? [];
   const counts = q.data?.counts ?? {
     total: inquiries.length,
     foundingCustomer: inquiries.filter((i) => i.inquiry_type === "founding_customer").length,
@@ -720,7 +721,7 @@ export default function SalesPartnershipsPanel() {
           <div className="space-y-1">
             <h3 className="text-sm font-semibold text-foreground">Safe Environment-Scoped CSV Export</h3>
             <p className="text-xs text-muted-foreground">
-              Scoped strictly to <strong className="uppercase">{targetEnv ?? "UNKNOWN"}</strong> with active filters applied ({inquiries.length} matching unique prospect{inquiries.length === 1 ? "" : "s"} currently displayed). Timestamps are exported in ISO 8601 UTC; formula injection is neutralized; hashes and credentials are excluded; export activity is audited without storing exported PII.
+              Scoped strictly to <strong className="uppercase">{targetEnv ?? "UNKNOWN"}</strong> with active filters applied; test records are always excluded ({inquiries.length} matching unique prospect{inquiries.length === 1 ? "" : "s"} currently displayed). Timestamps are exported in ISO 8601 UTC; formula injection is neutralized; hashes and credentials are excluded; export activity is audited without storing exported PII.
             </p>
             {exportProfile === "marketing" && (
               <p className="text-xs font-medium text-blue-950 bg-blue-100/80 border border-blue-200 rounded-md px-2.5 py-1.5">
@@ -794,7 +795,7 @@ export default function SalesPartnershipsPanel() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <ShieldCheck size={16} className="text-blue-700 shrink-0" aria-hidden="true" />
-            <h3 className="text-sm font-semibold truncate">Public Waitlist Availability &amp; Environment Scope</h3>
+            <h3 className="text-sm font-semibold truncate">Public Inquiry Availability</h3>
           </div>
           <span
             className="inline-flex items-center rounded-full border border-border bg-muted px-2.5 py-0.5 text-[11px] font-medium uppercase tracking-wide shrink-0"
@@ -803,6 +804,11 @@ export default function SalesPartnershipsPanel() {
             Environment: {targetEnv ?? "UNKNOWN"}
           </span>
         </div>
+
+        <InquiryChannelCards channels={q.data?.channels ?? []} environment={targetEnv} canManage={canManageWaitlist} />
+        <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+          Founding Customer campaign eligibility
+        </p>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <div className="rounded-lg border border-border/70 bg-muted/30 p-3">
@@ -828,6 +834,7 @@ export default function SalesPartnershipsPanel() {
             <p className="text-[11px] text-muted-foreground">Environment Request Counts</p>
             <p className="mt-0.5 text-xs font-medium tabular-nums" data-testid="waitlist-env-counts">
               {counts.total} unique · {counts.foundingCustomer} waitlist · {counts.enterprise} enterprise · {counts.consultantPartner} partner
+              <span className="block text-muted-foreground" data-testid="test-record-count">{q.data?.testRecordCount ?? 0} test records (counted separately)</span>
             </p>
           </div>
         </div>
@@ -1056,23 +1063,7 @@ export default function SalesPartnershipsPanel() {
           </p>
         )}
 
-        {availabilityAudit.length > 0 && (
-          <div className="border-t border-border/60 pt-2.5 space-y-1">
-            <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-              Recent Waitlist Availability Audit
-            </p>
-            <div className="space-y-1 max-h-28 overflow-y-auto">
-              {availabilityAudit.slice(0, 5).map((entry) => (
-                <p key={entry.id} className="text-[11px] text-muted-foreground">
-                  <span className="font-medium text-foreground">{entry.actor_name ?? "Platform Admin"}</span>{" "}
-                  changed waitlist{" "}
-                  <strong>{entry.before?.publicWaitlistOpen ? "Open" : "Closed"}</strong> →{" "}
-                  <strong>{entry.after?.publicWaitlistOpen ? "Open" : "Closed"}</strong> ({fmtDate(entry.created_at)}) — {entry.reason}
-                </p>
-              ))}
-            </div>
-          </div>
-        )}
+        <ChannelHistory history={q.data?.channelHistory ?? []} channels={q.data?.channels ?? []} />
       </div>
 
       {/* Production Waitlist Opening Typed Confirmation Dialog (Section 13) */}
@@ -1167,6 +1158,22 @@ export default function SalesPartnershipsPanel() {
             </div>
           ))}
         </div>
+      </div>
+
+      {(q.data?.testSubmissions ?? []).some((t) => !t.reviewed_at) && (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950" role="status" data-testid="held-submission-banner">
+          <span className="font-semibold">A new submission matches a test record and needs your review.</span>
+          <Button type="button" size="sm" variant="outline" className="h-7 text-xs" onClick={() => setRecordView("test")}>Show test records</Button>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Commercial or test records">
+        {([["commercial", "Commercial records"], ["test", `Test records (${q.data?.testRecordCount ?? 0})`], ["all", "All records"]] as const).map(([value, label]) => (
+          <Button key={value} type="button" size="sm" variant={recordView === value ? "default" : "outline"}
+            onClick={() => { setRecordView(value); setSelectedId(null); }} data-testid={`filter-record-view-${value}`} className="h-8 text-xs">
+            {label}
+          </Button>
+        ))}
       </div>
 
       {/* Quick inquiry-type shortcuts */}
@@ -1276,6 +1283,7 @@ export default function SalesPartnershipsPanel() {
                           <Users size={14} className="text-indigo-700 shrink-0" />
                         )}
                         <span className="font-semibold text-sm break-words">{row.company_name}</span>
+                        {row.is_test_record && <TestRecordBadge />}
                         <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-700 shrink-0">
                           {row.inquiry_type === "founding_customer"
                             ? "Founding Waitlist"
@@ -1381,6 +1389,18 @@ export default function SalesPartnershipsPanel() {
                 </p>
                 <p className="text-foreground whitespace-pre-wrap break-words">{selected.requirements || "None submitted."}</p>
               </div>
+
+              {targetEnv && (
+                <TestRecordSection
+                  key={selected.id}
+                  inquiry={selected}
+                  environment={targetEnv}
+                  canManage={canManagePrivacyFulfillment}
+                  ready={Boolean(q.data?.inquiryGovernanceReady)}
+                  history={(q.data?.testHistory ?? []).filter((h) => h.inquiry_id === selected.id)}
+                  submissions={(q.data?.testSubmissions ?? []).filter((t) => t.inquiry_id === selected.id)}
+                />
+              )}
 
               {/* Compact Privacy & Consent Section (Phase 6G.12F.5 Part B.3) */}
               <div className="rounded-lg border border-border/70 bg-muted/15 p-3 text-xs space-y-2.5" data-testid="prospect-privacy-section">

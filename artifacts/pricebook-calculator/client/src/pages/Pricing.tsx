@@ -23,6 +23,7 @@ import { PricingFaqSection } from "@/components/pricing/PricingFaqSection";
 import { BackToTopButton } from "@/components/pricing/BackToTopButton";
 import { InquiryConsent } from "@/components/pricing/InquiryConsent";
 import { INQUIRY_DISCLOSURE_VERSION } from "@shared/inquiryConsent";
+import { INQUIRY_CHANNEL_CLOSED } from "@shared/inquiryChannels";
 import {
   CANONICAL_PRODUCTION_HOST,
   CANONICAL_PRODUCTION_PRICING_URL,
@@ -143,6 +144,10 @@ interface PublicPricingResponse {
   waitlist?: {
     foundingOpen: boolean;
   };
+  inquiries?: {
+    enterpriseOpen: boolean;
+    consultantPartnerOpen: boolean;
+  };
   campaign?: {
     key: string;
     configured: boolean;
@@ -242,6 +247,14 @@ export default function Pricing() {
   const campaignEnded = campaignStatus === "ended";
   const campaignPaused = campaignStatus === "paused";
   const campaignCapacityExhausted = Boolean(campaign?.capacityExhausted);
+  // Anything not explicitly reported open is closed. The server enforces the same rule on every submission.
+  const enterpriseOpen = pricingQuery.data?.inquiries?.enterpriseOpen === true;
+  const partnerOpen = pricingQuery.data?.inquiries?.consultantPartnerOpen === true;
+  const channelOpen = { founding_customer: foundingWaitlistOpen, enterprise: enterpriseOpen, consultant_partner: partnerOpen };
+  const closedNotice = (kind: "enterprise" | "consultant_partner", className: string) =>
+    !pricingQuery.isLoading && !channelOpen[kind]
+      ? <p className={className} data-testid={`closed-note-${kind}`}>{INQUIRY_CHANNEL_CLOSED[kind].message}</p>
+      : null;
 
   useEffect(() => {
     if (campaignEnded && pricingMode === "founding") {
@@ -284,6 +297,7 @@ export default function Pricing() {
     setTenantCountLabel(defaultTenantCountForInquiryType(kind));
     if (preselectedPlan) setWaitlistPlan(preselectedPlan);
     setActiveModal(kind);
+    void pricingQuery.refetch(); // Availability may have changed since the page loaded.
   };
 
   useEffect(() => {
@@ -294,6 +308,8 @@ export default function Pricing() {
     autoOpenedFromQueryRef.current = true;
     if (inquiryType !== "founding_customer" || foundingWaitlistOpen) {
       openInquiryModal(inquiryType, preselectedPlan ?? undefined);
+    } else {
+      setActiveModal(inquiryType); // Shows the closed notice instead of ignoring the link.
     }
     // Remove navigation-only inquiry/plan query params from the address bar cleanly
     const cleaned = new URL(window.location.href);
@@ -392,6 +408,8 @@ export default function Pricing() {
       });
       const data = await res.json();
       if (!res.ok) {
+        // A stale page learns the channel closed: refresh availability so the form is replaced by the notice.
+        if (res.status === 403) void pricingQuery.refetch();
         setSubmitResult({ ok: false, message: data?.message ?? "Please check the required fields and try again." });
       } else {
         setSubmitResult({ ok: true, message: data?.message ?? "Thank you. Your inquiry has been received." });
@@ -608,8 +626,8 @@ export default function Pricing() {
                       </p>
                       <p className="mt-1 text-[11px] leading-4 text-slate-300">
                         {campaignPaused
-                          ? "Waitlist requests are temporarily paused while we prepare the next enrollment window. Review plans below or submit an Enterprise or Partner inquiry."
-                          : "Seat requests will become available shortly. Review plans and pricing today, or submit an Enterprise or Consultant Partner inquiry below."}
+                          ? "Founding Customer requests are currently closed while we prepare the next enrollment window. Review plans below."
+                          : "Founding Customer requests are currently closed. Review plans and pricing today."}
                       </p>
                     </div>
                   )}
@@ -824,6 +842,7 @@ export default function Pricing() {
                     <div className="mt-6 space-y-2.5 pt-4 border-t border-slate-100">
                       <p className="text-[11px] leading-4 text-slate-500">{tier.onboardingFeeNote}</p>
                       {isEnterprise ? (
+                        <>
                         <Button
                           type="button"
                           onClick={() => openInquiryModal("enterprise")}
@@ -833,6 +852,8 @@ export default function Pricing() {
                         >
                           Contact Sales <ArrowRight className="h-4 w-4" />
                         </Button>
+                        {closedNotice("enterprise", "mt-2 text-center text-xs text-slate-600")}
+                        </>
                       ) : checkoutOpen ? (
                         <Button
                           type="button"
@@ -1089,6 +1110,7 @@ export default function Pricing() {
               >
                 Apply for Partner Program <ArrowRight className="h-4 w-4" />
               </Button>
+              {closedNotice("consultant_partner", "text-center text-xs text-slate-300")}
             </div>
           </div>
         </section>
@@ -1100,6 +1122,8 @@ export default function Pricing() {
           checkoutOpen={checkoutOpen}
           onRequestSeat={() => openInquiryModal("founding_customer", "growth")}
           onContactEnterprise={() => openInquiryModal("enterprise")}
+          enterpriseOpen={enterpriseOpen}
+          partnerOpen={partnerOpen}
         />
       </main>
 
@@ -1189,6 +1213,16 @@ export default function Pricing() {
                       <CheckCircle2 className="h-4 w-4 text-emerald-600" aria-hidden="true" /> Request Received
                     </div>
                     <p className="text-xs leading-5">{submitResult.message}</p>
+                    <Button type="button" size="sm" variant="outline" onClick={() => setActiveModal(null)}>
+                      Return to Pricing
+                    </Button>
+                  </div>
+                ) : !channelOpen[activeModal] ? (
+                  <div className="mt-5 space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700" role="status" data-testid="inquiry-closed">
+                    <p className="font-semibold text-slate-950">
+                      {pricingQuery.isLoading ? "Checking availability…" : INQUIRY_CHANNEL_CLOSED[activeModal].message}
+                    </p>
+                    {!pricingQuery.isLoading && <p className="text-xs leading-5">The program details remain available on this page. Please check back later.</p>}
                     <Button type="button" size="sm" variant="outline" onClick={() => setActiveModal(null)}>
                       Return to Pricing
                     </Button>
@@ -1415,7 +1449,9 @@ export default function Pricing() {
               <div className="space-y-3 text-sm text-slate-700">
                 <h3 className="text-lg font-bold text-slate-950">Contact Support</h3>
                 <p className="text-xs leading-5">
-                  Existing workspace customers can sign in to their workspace for support and billing management. For Enterprise or Consultant Partner questions, use the inquiry forms directly on this pricing page.
+                  Existing workspace customers can sign in to their workspace for support and billing management. {enterpriseOpen || partnerOpen
+                    ? "Open inquiry forms for Enterprise and Consultant Partner questions are on this pricing page."
+                    : "Enterprise inquiries and Consultant Partner applications are currently closed."}
                 </p>
                 <Button asChild size="sm" variant="outline">
                   <Link href="/login">Go to Sign In</Link>
