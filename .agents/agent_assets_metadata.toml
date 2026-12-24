@@ -280,3 +280,17 @@ mtime_ms = 1798127388458
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/37e985d9-fdcb-4bf4-a458-08cad89d2174/c67eb449-dc42-4275-b520-d6c6e7110d22"
 storage_version_token = "1798127423223238"
 content_type = "image/jpeg"
+
+[[outputs]]
+id = "SJTFtB1e25YSvqT6q8S6W"
+uri = "file://screenshots/phase6a2/admin-outside-list-mobile.jpg"
+type = "image"
+title = "Notice for a record outside the list (mobile)"
+description = "Made-up data"
+logical_id = "028d9952-0670-4327-bec6-2e8e2c8f48ae"
+content_hash = "sha256:f5239d89c7966a4fbc3ea6216482eb1825ba633fed754e1f5cd01e79da7a1e16"
+size = 37001
+mtime_ms = 1798131716594
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/028d9952-0670-4327-bec6-2e8e2c8f48ae/05cfe478-e137-4eda-8de7-d8177e1d0769"
+storage_version_token = "1798132077866369"
+content_type = "image/jpeg"
