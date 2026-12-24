@@ -9,8 +9,9 @@ Policy: [database-change-policy.md](database-change-policy.md). Depends on 0012,
 | File | SHA-256 |
 | --- | --- |
 | `migrations/0015_phase6g12f6a2_inquiry_controls_and_test_records.sql` | `b3fb3c6c608932d39c6cb00ae6035d5e1a550e69b3fdebc2a91dbc3e9df63ecb` |
-| `migrations/operator-only/production_0015_deploy.sql` | `02ea9d452ad863d545ba05a69f1ce4a3a04d50d9e6befa64ecf66e0852fb2d0b` |
-| `migrations/operator-only/production_0015_verify.sql` | `1474df04107441bd6177cc5054625da8f325038dd69072831b0e41868c4d4ff4` |
+| `migrations/operator-only/production_0015_preflight.sql` | `16c971d56c7c1b03af6ccb92e87db605b0993a0b37d7af0d43764812599c2e9a` |
+| `migrations/operator-only/production_0015_deploy.sql` | `10eb7dfac03e8cafa5e388f973a3077b6e4f0b87c55a2dbae0c2c190b5fdbc39` |
+| `migrations/operator-only/production_0015_verify.sql` | `9c838e20f07ca0d9e723456cbc2c813d58957ba64cfc52632c98a9cce4d29bd2` |
 
 ## Contents
 - `public_inquiry_channels`: four rows (two environments, Enterprise and Consultant Partner), all closed. Founding
@@ -29,41 +30,49 @@ No existing value changes. No backfill. Nothing is classified or opened.
    `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f migrations/0015_phase6g12f6a2_inquiry_controls_and_test_records.sql`
    and restart the app. Do this before Publish: otherwise Publish compares a development database without these
    objects with a production database that has them, and may propose dropping them.
-2. **Production database**: confirm a recovery point and note its time. Note the inquiry count. In the SQL console,
-   run the whole of `production_0015_deploy.sql` as one script. It has no `BEGIN`/`COMMIT` and is a single atomic
-   statement. Any failed check undoes everything.
-3. Run `production_0015_verify.sql` (read-only mode is fine). All nine rows must show `true`, and the inquiry count
-   must be at least the noted one.
-4. **Publish promptly.** Between steps 2 and 4 the currently published site still shows the Enterprise and Partner
+2. **Production preflight** (read-only mode): run `production_0015_preflight.sql` and keep the whole result. Every
+   `AUTOMATED` row must be `true`. It records the recovery timestamp, inquiry and consent counts, configuration and the
+   campaign fingerprint. Confirm a recovery point at or before that time. Stop on any `false`.
+3. **Production database**: in the SQL console, run the whole of `production_0015_deploy.sql` as one script. It has no
+   `BEGIN`/`COMMIT` and is a single atomic statement. Any failed check undoes everything. It never changes a setting.
+   Then replace `PASTE_CAMPAIGN_FINGERPRINT_FROM_PREFLIGHT` in `production_0015_verify.sql` with the preflight value and
+   run it (read-only mode is fine). All 14 `AUTOMATED` rows must be `true`. Row 15 is information only: compare the
+   inquiry count with the preflight (new inquiries may arrive).
+4. **Publish promptly.** Between steps 3 and 4 the currently published site still shows the Enterprise and Partner
    forms, but the database refuses them, so a visitor sees a generic "unable to record" error. Nothing is stored.
 5. **Stop if Publish proposes any database change.** Do not approve it.
 6. Check the public pricing page shows all three channels closed, and Platform Admin shows the same.
 7. The owner classifies the two acceptance records by hand, if wanted. Nothing does this automatically.
 
 Deploy script preconditions: database `neondb`; the 54 post-0014 tables; the post-0014 `sales_inquiries` columns; the
-12 earlier protections enabled with unchanged bodies; no 0015 object. Postconditions: existing rows of inquiries,
-audit, privacy, suppression, consent, launch state, campaign, enrollment and outbox tables identical; 57 tables; four
-closed channels; nothing classified; all 17 protections enabled.
+12 earlier protections enabled with unchanged bodies; the 0014 marker; the Founding waitlist and all five commercial
+launch flags closed; the Founding campaign present; no 0015 object. Postconditions: existing rows of inquiries, audit,
+privacy, suppression, consent, launch state, campaign, enrollment and outbox tables identical; 57 tables; four closed
+channels; nothing classified; all 17 protections enabled.
 
 ## Opening a channel in production
 Platform Owner, recent sign-in, reason, confirmation and the channel phrase
-(`OPEN PRODUCTION ENTERPRISE INQUIRIES` or `OPEN PRODUCTION PARTNER APPLICATIONS`). It also requires the same readiness
-as the Founding Customer waitlist, **including `PRODUCTION_WAITLIST_READINESS_VERIFIED`**, plus all database
-protections. Until the owner sets that, both channels stay closed and cannot be opened. Closing needs no phrase and no
-readiness. Readiness lost later closes the channel to the public automatically; the switch itself is left as set.
+(`OPEN PRODUCTION PUBLIC WAITLIST` for Founding Customer as before, `OPEN PRODUCTION ENTERPRISE INQUIRIES` or
+`OPEN PRODUCTION PARTNER APPLICATIONS`). All three require readiness, **including
+`PRODUCTION_WAITLIST_READINESS_VERIFIED`**, valid inquiry protection configuration and the 0012 to 0015 protections.
+
+Readiness is checked continuously, not only at opening. If anything is lost later, all affected channels stop accepting
+submissions, the admin screens show **Blocked**, and the configured switches are kept. Accepting resumes when readiness
+returns, so close a switch if the channel should stay closed. Closing needs no phrase and no readiness. Development does
+not require production readiness.
 
 ## Concurrency
 A submission transaction holds a shared lock on its channel row until commit, and the insert trigger takes the same
 lock. A closure waits for submissions already in flight, which are accepted. Every submission starting after the
 closure commits is refused, duplicates included.
 
-## Availability decision (Enterprise and Partner)
-| 0015 complete | Switch | Production readiness and protections | Result |
-| --- | --- | --- | --- |
-| No, or unreadable | any | any | Closed |
-| Yes | off | any | Closed (Blocked if something would prevent opening) |
-| Yes | on | production, any missing | Blocked, refused |
-| Yes | on | complete, or development with valid inquiry protection configuration | Open |
+## Availability decision (all three channels)
+| Switch (and Founding campaign rules) | Production readiness and protections | Result |
+| --- | --- | --- |
+| Off or campaign ineligible | any | Closed (Blocked if something would also prevent opening) |
+| On | production, anything missing, incomplete or invalid | Blocked, refused, switch kept |
+| On | complete | Open |
+| On | development | Open (Enterprise and Partner also need 0015 and valid inquiry protection configuration) |
 
 ## Test record matrix
 | Area | Test record |
@@ -80,6 +89,10 @@ closure commits is refused, duplicates included.
 Classification is refused when a record has a workspace or subscription link, any promotional enrollment, a
 commercially locked stage, status Won, or queued or unreconciled email. Nothing is released or deleted to allow it.
 
+Every unreviewed repeat submission is listed at the top of Sales & Waitlist with a link to its record, with no cap,
+including after the classification is removed. The 200 most recent reviewed ones are also kept on screen; none are
+deleted. Privacy correction or deletion requests must also cover `inquiry_test_record_submissions`.
+
 Records already counted before classification are only excluded from figures calculated afterwards. Past exports and
 emails are not recalled.
 
@@ -95,13 +108,14 @@ Tested on a disposable database with that build's own code. Never remove 0015 ob
 | Test records: repeat submission | Only the duplicate counter rises; **contents are not held for review** |
 | Test records: confirmation or follow-up email | Not blocked. Production email is suppressed |
 | Availability controls | None for Enterprise and Partner |
+| Founding Customer after readiness is lost | **Stays open** if the switch is on. No database rule blocks it |
 
 So a code rollback is not exclusion-safe: while rolled back, do not export or rely on totals. To close a channel from
 an older build, the switch has to be changed with an approved SQL statement.
 
 ## Release governance
-**Minimum compatible release for a normal production rollback:** the first published build that contains commit
-`14becfc`. Record its publication here once it exists. Until a second such build is published, there is no normal
+**Minimum compatible release for a normal production rollback:** the first published build that contains the
+6G.12F.6A.2C hardening checkpoint (not merely `14becfc`). Record its publication here once it exists. Until a second such build is published, there is no normal
 rollback target after 0015: fix forward.
 
 `a2a1401` and every earlier build are **emergency only**, because they do not fully enforce test-record reporting and

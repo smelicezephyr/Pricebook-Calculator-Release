@@ -822,6 +822,9 @@ export interface WaitlistAvailabilityState {
   publicWaitlistOpen: boolean;
   campaignWaitlistEnabled: boolean;
   campaignLifecycleState: string | null;
+  /** Switch and campaign precedence only. Production readiness is not considered. */
+  foundingSwitchedOn: boolean;
+  /** What the public gets: switched on and, in production, ready and protected. */
   foundingWaitlistOpen: boolean;
   configLoaded: boolean;
   otherCommercialFlags: {
@@ -830,6 +833,13 @@ export interface WaitlistAvailabilityState {
     liveBillingEnabled: boolean;
     productionEnforcementEnabled: boolean;
   };
+}
+
+/** Admin reporting: in production this includes the database protections, not only the Gate A settings. */
+async function reportedProductionReadiness(): Promise<ProductionWaitlistReadiness> {
+  if (resolveInquiryEnvironment() !== "production") return evaluateProductionWaitlistReadiness();
+  const blockers = await inquiryOpeningBlockers("production");
+  return { ready: blockers.length === 0, blockers };
 }
 
 /**
@@ -851,6 +861,7 @@ export async function evaluateFoundingWaitlistAvailability(): Promise<WaitlistAv
     publicWaitlistOpen: false,
     campaignWaitlistEnabled: false,
     campaignLifecycleState: null,
+    foundingSwitchedOn: false,
     foundingWaitlistOpen: false,
     configLoaded: false,
     otherCommercialFlags: {
@@ -889,17 +900,22 @@ export async function evaluateFoundingWaitlistAvailability(): Promise<WaitlistAv
     const publicWaitlistOpen = launch.public_waitlist_open === true;
     const campaignWaitlistEnabled = camp?.waitlist_enabled === true;
     const campaignLifecycleState = camp?.lifecycle_state ?? null;
-    const foundingWaitlistOpen =
+    const foundingSwitchedOn =
       publicWaitlistOpen &&
       campaignWaitlistEnabled &&
       campaignLifecycleState !== null &&
       ELIGIBLE_WAITLIST_CAMPAIGN_STATE_SET.has(campaignLifecycleState);
+    // Production fails closed for as long as readiness or a required protection is missing. The switch is kept.
+    const foundingWaitlistOpen =
+      foundingSwitchedOn &&
+      (environment !== "production" || (await inquiryOpeningBlockers(environment)).length === 0);
 
     return {
       environment,
       publicWaitlistOpen,
       campaignWaitlistEnabled,
       campaignLifecycleState,
+      foundingSwitchedOn,
       foundingWaitlistOpen,
       configLoaded: true,
       otherCommercialFlags: {
@@ -2118,9 +2134,11 @@ export function registerSalesInquiries(app: Express) {
       }
 
       // 5. Enforce independent public waitlist & campaign precedence server-side for Founding Customer requests
+      let foundingEffectivelyOpen = false;
       if (rawType === "founding_customer") {
         const availability = await evaluateFoundingWaitlistAvailability();
-        if (!availability.foundingWaitlistOpen) {
+        foundingEffectivelyOpen = availability.foundingWaitlistOpen;
+        if (!availability.foundingSwitchedOn) {
           return res.status(403).json({
             ...INQUIRY_CHANNEL_CLOSED.founding_customer,
           });
@@ -2147,8 +2165,10 @@ export function registerSalesInquiries(app: Express) {
       resolveRateLimitHmacSecret(activeEnv, environment);
 
       // Switched on is not enough: production readiness and database protections must still hold.
-      if (data.inquiryType !== "founding_customer" &&
-          !(await evaluateInquiryChannel(environment, data.inquiryType)).effectiveOpen) {
+      const effectivelyOpen = data.inquiryType === "founding_customer"
+        ? foundingEffectivelyOpen
+        : (await evaluateInquiryChannel(environment, data.inquiryType)).effectiveOpen;
+      if (!effectivelyOpen) {
         return res.status(403).json(INQUIRY_CHANNEL_CLOSED[data.inquiryType]);
       }
 
@@ -2566,7 +2586,7 @@ export function registerSalesInquiries(app: Express) {
       return res.json({
         availability,
         canManageWaitlistAvailability: isOwner,
-        productionReadiness: evaluateProductionWaitlistReadiness(),
+        productionReadiness: await reportedProductionReadiness(),
         inquiryProtection,
         audit,
       });
@@ -3016,11 +3036,17 @@ export function registerSalesInquiries(app: Express) {
             `SELECT id, inquiry_id, action, actor_name, reason, created_at FROM inquiry_test_classification_events
               WHERE environment = $1 ORDER BY id DESC LIMIT 500`, [environment])).rows
         : [];
+      // Every unreviewed submission is returned, with no cap and whether or not the record is still classified.
       const testSubmissions = governanceReady
         ? (await pool.query(
-            `SELECT id, inquiry_id, submission, submitted_at, reviewed_at, reviewed_by_name, review_note
-               FROM inquiry_test_record_submissions WHERE environment = $1
-              ORDER BY (reviewed_at IS NULL) DESC, id DESC LIMIT 200`, [environment])).rows
+            `SELECT h.id, h.inquiry_id, h.submission, h.submitted_at, h.reviewed_at, h.reviewed_by_name, h.review_note,
+                    i.company_name, i.business_email, i.is_test_record
+               FROM inquiry_test_record_submissions h JOIN sales_inquiries i ON i.id = h.inquiry_id
+              WHERE h.environment = $1
+                AND (h.reviewed_at IS NULL OR h.id IN (
+                  SELECT id FROM inquiry_test_record_submissions
+                   WHERE environment = $1 AND reviewed_at IS NOT NULL ORDER BY id DESC LIMIT 200))
+              ORDER BY (h.reviewed_at IS NULL) DESC, h.id DESC`, [environment])).rows
         : [];
 
       const c = countsRes.rows[0] ?? { total: 0, founding_customer: 0, enterprise: 0, consultant_partner: 0 };
@@ -3036,7 +3062,7 @@ export function registerSalesInquiries(app: Express) {
         marketingRecoveryRequired: consentLifecycleReady ? Boolean(await getOpenRecoveryHold(pool, environment)) : false,
         marketingDisclosureVersion: PUBLIC_WAITLIST_DISCLOSURE_VERSION,
         provisionalRetentionPolicy: PROVISIONAL_RETENTION_POLICY,
-        productionReadiness: evaluateProductionWaitlistReadiness(),
+        productionReadiness: await reportedProductionReadiness(),
         inquiryProtection,
         availability,
         availabilityAudit: availabilityAuditRes.rows,

@@ -336,6 +336,7 @@ interface PromotionsOverviewResponse {
     plannedMaxQualifyingOrgs: number;
     persistedMaxQualifyingOrgs: number | null;
     remainingCapacity: number | null;
+    effectivePublicWaitlistOpen?: boolean;
   };
   analytics: {
     totalWaitlistInquiries: number;
@@ -494,7 +495,10 @@ function OverviewSection({ onNavigate }: { onNavigate: (section: SectionId) => v
       id: "public_waitlist",
       label: "Public waitlist",
       enabled: launch?.publicWaitlistOpen,
-      enabledLabel: "Open",
+      // The switch can be on while missing readiness or campaign eligibility keeps the public channel closed.
+      enabledLabel: promotionsQ.data?.foundingStatus?.effectivePublicWaitlistOpen === false
+        ? "Switch on, not accepting"
+        : "Open",
       disabledLabel: "Closed",
     },
     {

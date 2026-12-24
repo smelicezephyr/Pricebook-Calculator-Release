@@ -32,7 +32,7 @@ import {
 import { paGet, paSend, paDownloadCsv, fmtDate, errorText } from "@/lib/platformAdmin";
 import PrivacyFulfillmentDialog from "./PrivacyFulfillmentDialog";
 import { ChannelHistory, InquiryChannelCards, type ChannelChange, type ChannelState } from "./InquiryChannels";
-import TestRecordSection, { TestRecordBadge, type HeldSubmission, type TestHistoryEntry } from "./TestRecordSection";
+import TestRecordSection, { HeldSubmissionAlert, TestRecordBadge, type HeldSubmission, type TestHistoryEntry } from "./TestRecordSection";
 import ConsentActionDialog, { type ConsentAction } from "./ConsentActionDialog";
 import MarketingRecoveryPanel, { type RecoveryEvidence } from "./MarketingRecoveryPanel";
 import {
@@ -1160,12 +1160,15 @@ export default function SalesPartnershipsPanel() {
         </div>
       </div>
 
-      {(q.data?.testSubmissions ?? []).some((t) => !t.reviewed_at) && (
-        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950" role="status" data-testid="held-submission-banner">
-          <span className="font-semibold">A new submission matches a test record and needs your review.</span>
-          <Button type="button" size="sm" variant="outline" className="h-7 text-xs" onClick={() => setRecordView("test")}>Show test records</Button>
-        </div>
-      )}
+      <HeldSubmissionAlert
+        submissions={q.data?.testSubmissions ?? []}
+        onOpen={(held) => {
+          // Clear the filters and search by address so the record is listed however old it is.
+          setTypeFilter("all"); setStageFilter("all"); setPlanFilter("all"); setIntervalFilter("all");
+          setMarketingFilter("all"); setRecordView("all"); setSearch(held.business_email);
+          setSelectedId(held.inquiry_id);
+        }}
+      />
 
       <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Commercial or test records">
         {([["commercial", "Commercial records"], ["test", `Test records (${q.data?.testRecordCount ?? 0})`], ["all", "All records"]] as const).map(([value, label]) => (

@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { INQUIRY_DISCLOSURE_VERSION } from "@shared/inquiryConsent";
 import { INQUIRY_CHANNEL_CLOSED, inquiryChannelOpenPhrase } from "@shared/inquiryChannels";
 import { pool } from "./db";
+import { registerRoutes } from "./routes";
 import { initializeBillingFoundation } from "./billingState";
 import {
   publicInquiryBodyMiddleware,
@@ -55,6 +56,7 @@ async function withApp(environment: Env, run: (api: Api) => Promise<void>) {
   });
   registerSalesInquiries(app);
   registerPromotionalCampaignRoutes(app);
+  await registerRoutes(createServer(app), app);
   const server = createServer(app);
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const port = (server.address() as any).port;
@@ -393,12 +395,208 @@ test("records with commercial activity cannot be marked as test, and nothing is 
   });
 });
 
+const PRODUCTION_BLOCKING: Array<[string, () => Promise<() => Promise<void>>]> = [
+  ["readiness sign-off removed", async () => {
+    setRateLimitEnvForTests({ ...PROD_ENV, PRODUCTION_WAITLIST_READINESS_VERIFIED: "false" });
+    return async () => setRateLimitEnvForTests(PROD_ENV);
+  }],
+  ["protection secret invalid", async () => {
+    setRateLimitEnvForTests({ ...PROD_ENV, PUBLIC_INQUIRY_RATE_LIMIT_SECRET: "short" });
+    return async () => setRateLimitEnvForTests(PROD_ENV);
+  }],
+  ...([
+    ["audit immutability (0012)", "billing_audit_logs", "trg_billing_audit_logs_immutable"],
+    ["marketing suppression (0013)", "sales_inquiries", "trg_sales_inquiries_marketing_suppression"],
+    ["consent lifecycle (0014)", "sales_inquiries", "trg_sales_inquiries_withdrawal_suppresses"],
+    ["test record guard (0015)", "sales_inquiries", "trg_sales_inquiries_test_record_guard"],
+  ] as const).map(([name, table, trigger]): [string, () => Promise<() => Promise<void>>] => [name, async () => {
+    await pool.query(`ALTER TABLE ${table} DISABLE TRIGGER ${trigger}`);
+    return async () => { await pool.query(`ALTER TABLE ${table} ENABLE TRIGGER ${trigger}`); };
+  }]),
+];
+
+test("production: losing readiness or a protection closes all three open channels everywhere, and restoring reopens them", async () => {
+  await withApp("production", async (api) => {
+    await setChannels("production", ALL(true));
+    const pricing = async () => (await api.get("/api/public/pricing")).body;
+    const cards = async () => (await api.get("/api/platform-admin/inquiries")).body;
+    for (const [index, [name, breakIt]] of PRODUCTION_BLOCKING.entries()) {
+      await resetInquiryRateLimitsForTests();
+      assert.deepEqual((await pricing()).inquiries, { foundingOpen: true, enterpriseOpen: true, consultantPartnerOpen: true }, name);
+      const restore = await breakIt();
+      try {
+        const open = await pricing();
+        assert.deepEqual(open.inquiries, { foundingOpen: false, enterpriseOpen: false, consultantPartnerOpen: false }, name);
+        assert.equal(open.waitlist.foundingOpen, false, name);
+        assert.equal(open.campaign.waitlistOpen, false, name);
+        // A page loaded earlier still shows the forms: the endpoint refuses and stores nothing.
+        const before = await total("sales_inquiries");
+        for (const kind of CHANNELS) {
+          const res = await api.submit(kind, `lost-${index}-${kind}@example.invalid`);
+          assert.ok([403, 503].includes(res.status), `${name} ${kind} ${res.status}`);
+        }
+        assert.equal(await total("sales_inquiries"), before, name);
+        const view = await cards();
+        for (const card of view.channels) {
+          assert.deepEqual([card.configuredOpen, card.effectiveOpen], [true, false], `${name} ${card.channel}`);
+          assert.ok(card.blockers.length > 0, `${name} ${card.channel}`);
+        }
+        assert.equal(view.availability.publicWaitlistOpen, true, "the configured switch is preserved");
+        assert.equal(view.availability.foundingWaitlistOpen, false);
+        assert.equal(view.productionReadiness.ready, false, name);
+        const report = (await api.get("/api/platform-admin/waitlist/availability")).body;
+        assert.equal(report.availability.foundingWaitlistOpen, false);
+        assert.equal(report.productionReadiness.ready, false);
+        const overview = (await api.get("/api/platform-admin/promotions")).body;
+        assert.equal(overview.foundingStatus.effectivePublicWaitlistOpen, false, name);
+      } finally {
+        await restore();
+      }
+      await resetInquiryRateLimitsForTests();
+      for (const kind of CHANNELS) {
+        assert.equal((await api.submit(kind, `back-${index}-${kind}@example.invalid`)).status, 202, `${name} restored ${kind}`);
+      }
+      assert.ok((await cards()).channels.every((c: any) => c.effectiveOpen && c.blockers.length === 0), name);
+    }
+  });
+});
+
+for (const [index, [name, breakIt]] of PRODUCTION_BLOCKING.entries()) {
+  test(`production emergency closure works for all three channels: ${name}`, async () => {
+    await withApp("production", async (api) => {
+      await setChannels("production", ALL(true));
+      const restore = await breakIt();
+      try {
+        for (const channel of ["enterprise", "consultant_partner"] as const) {
+          assert.equal((await api.send(channelUrl(channel), change("production", false), { method: "PATCH" })).status, 200, channel);
+        }
+        const founding = await api.send("/api/platform-admin/waitlist/availability",
+          { publicWaitlistOpen: false, expectedEnvironment: "production", reason: `Emergency close ${index}`, confirmChange: true },
+          { method: "PATCH" });
+        assert.equal(founding.status, 200);
+      } finally {
+        await restore();
+      }
+      const view = (await api.get("/api/platform-admin/inquiries")).body;
+      assert.ok(view.channels.every((c: any) => !c.configuredOpen && !c.effectiveOpen));
+    });
+  });
+}
+
+test("development Founding Customer availability does not depend on production readiness", async () => {
+  await withApp("development", async (api) => {
+    await setChannels("development", ALL(true));
+    await pool.query(`ALTER TABLE billing_audit_logs DISABLE TRIGGER trg_billing_audit_logs_immutable`);
+    try {
+      assert.equal((await api.submit("founding_customer", "dev-ready@example.invalid")).status, 202);
+      assert.equal((await api.get("/api/public/pricing")).body.inquiries.foundingOpen, true);
+    } finally {
+      await pool.query(`ALTER TABLE billing_audit_logs ENABLE TRIGGER trg_billing_audit_logs_immutable`);
+    }
+  });
+});
+
+test("held submissions stay listed and reviewable after classification removal, with no cap on unreviewed ones", async () => {
+  await withApp("development", async (api) => {
+    await setChannels("development", ALL(true));
+    assert.equal((await api.submit("enterprise", "held@example.invalid")).status, 202);
+    const [row] = await rows("held@example.invalid");
+    const url = `/api/platform-admin/inquiries/${row.id}/test-classification`;
+    assert.equal((await api.send(url, mark("development"))).status, 200);
+    assert.equal((await api.submit("enterprise", "held@example.invalid")).status, 202);
+    assert.equal((await api.send(`${url}/remove`, mark("development"))).status, 200);
+    // 250 unreviewed and 250 reviewed rows: all unreviewed are returned, reviewed ones are capped.
+    await pool.query(
+      `INSERT INTO inquiry_test_record_submissions (environment, inquiry_id, submission, reviewed_at)
+       SELECT 'development', $1, '{}'::jsonb, CASE WHEN n > 250 THEN now() END FROM generate_series(1, 500) n`, [row.id]);
+    const list = (await api.get("/api/platform-admin/inquiries")).body.testSubmissions.filter((s: any) => s.inquiry_id === row.id);
+    assert.equal(list.filter((s: any) => !s.reviewed_at).length, 251);
+    assert.equal(list.filter((s: any) => s.reviewed_at).length, 200);
+    const oldest = list.filter((s: any) => !s.reviewed_at).at(-1);
+    assert.deepEqual([oldest.business_email, oldest.is_test_record], ["held@example.invalid", false]);
+    assert.ok(oldest.submission.firstName, "the genuine submission is the oldest and still listed");
+    const found = (await api.get("/api/platform-admin/inquiries?view=all&q=held%40example.invalid")).body.inquiries;
+    assert.ok(found.some((i: any) => i.id === row.id));
+    const review = await api.send(`/api/platform-admin/inquiries/${row.id}/test-submissions/${oldest.id}/review`,
+      { expectedEnvironment: "development", reason: "Reviewed after removal" });
+    assert.equal(review.status, 200);
+    assert.deepEqual((await rows("held@example.invalid"))[0].marketing_consent, row.marketing_consent);
+  });
+});
+
+test("the verification script reports each failure and never passes the inquiry count", async () => {
+  const read = (f: string) => fs.readFileSync(path.resolve(process.cwd(), "migrations/operator-only", f), "utf8");
+  const client = await pool.connect();
+  try {
+    const verify = async (fingerprint?: string) => {
+      await client.query("SAVEPOINT v");
+      await client.query("SET LOCAL transaction_read_only = on");
+      const sql = read("production_0015_verify.sql").replace("'PASTE_CAMPAIGN_FINGERPRINT_FROM_PREFLIGHT'", `'${fingerprint ?? "not-replaced"}'`);
+      const result = (await client.query(sql)).rows as Array<{ check_name: string; check_type: string; passed: boolean | null; detail: string }>;
+      await client.query("ROLLBACK TO SAVEPOINT v");
+      return result;
+    };
+    await client.query("BEGIN");
+    await client.query(`UPDATE billing_launch_state SET public_waitlist_open = false, public_registration_open = false,
+      customer_checkout_enabled = false, live_billing_enabled = false, production_enforcement_enabled = false`);
+    await client.query(`UPDATE public_inquiry_channels SET is_open = false`);
+    await client.query(`UPDATE sales_inquiries SET is_test_record = false`);
+    await client.query(`DELETE FROM inquiry_test_record_submissions`);
+    await client.query(`ALTER TABLE inquiry_test_classification_events DISABLE TRIGGER USER`);
+    await client.query(`DELETE FROM inquiry_test_classification_events`);
+    await client.query(`ALTER TABLE inquiry_test_classification_events ENABLE TRIGGER USER`);
+    const fingerprint = (await verify()).find((r) => r.check_name.startsWith("13"))!.detail;
+    const baseline = await verify(fingerprint);
+    const number = (r: { check_name: string }) => r.check_name.slice(0, 2);
+    // This disposable database has a different name and table set from production.
+    const environmental = new Set(["01", "02", "09"]);
+    for (const r of baseline) {
+      if (number(r) === "15") assert.deepEqual([r.check_type, r.passed], ["INFORMATION ONLY", null]);
+      else {
+        assert.equal(r.check_type, "AUTOMATED");
+        if (!environmental.has(number(r))) assert.equal(r.passed, true, r.check_name);
+      }
+    }
+    assert.equal(baseline.length, 15);
+    const scenarios: Array<[string[], string]> = [
+      [["13"], "UPDATE promotional_campaigns SET enrollment_enabled = NOT enrollment_enabled"],
+      [["10", "12"], "UPDATE billing_launch_state SET public_waitlist_open = true"],
+      [["12"], "UPDATE billing_launch_state SET public_registration_open = true"],
+      [["12"], "UPDATE billing_launch_state SET customer_checkout_enabled = true"],
+      [["12"], "UPDATE billing_launch_state SET live_billing_enabled = true"],
+      [["12"], "UPDATE billing_launch_state SET production_enforcement_enabled = true"],
+      [["11"], "UPDATE public_inquiry_channels SET is_open = true WHERE environment = 'production' AND channel = 'enterprise'"],
+      [["14"], "UPDATE sales_inquiries SET is_test_record = true, test_classified_at = now(), test_classification_reason = 'x' WHERE id = (SELECT min(i.id) FROM sales_inquiries i WHERE NOT EXISTS (SELECT 1 FROM promotional_enrollments e WHERE e.inquiry_id = i.id) AND i.status = 'new' AND i.linked_workspace_id IS NULL AND i.qualification_status IS DISTINCT FROM 'invited')"],
+      [["07"], "ALTER TABLE sales_inquiries DISABLE TRIGGER trg_sales_inquiries_channel_open"],
+      [["08"], "ALTER TABLE billing_audit_logs DISABLE TRIGGER trg_billing_audit_logs_immutable"],
+      [["05"], "DROP FUNCTION consent_lifecycle_0014_installed()"],
+      [["03", "06"], "DROP FUNCTION inquiry_governance_0015_installed()"],
+      [["03"], "CREATE SCHEMA stray; CREATE TABLE stray.public_inquiry_channels (id int)"],
+      [["04"], "ALTER TABLE sales_inquiries DROP COLUMN test_classified_by_name"],
+    ];
+    for (const [expected, mutation] of scenarios) {
+      await client.query("SAVEPOINT scenario");
+      await client.query(mutation);
+      const failed = (await verify(fingerprint)).filter((r) => r.passed === false).map(number).filter((n) => !environmental.has(n));
+      assert.deepEqual(failed, expected, mutation);
+      await client.query("ROLLBACK TO SAVEPOINT scenario");
+    }
+    assert.equal((await verify()).find((r) => number(r) === "13")!.passed, false, "an unreplaced baseline never passes");
+    await client.query("ROLLBACK");
+  } finally {
+    await client.query("ROLLBACK").catch(() => {});
+    client.release();
+  }
+});
+
 test("the production deployment script embeds the reviewed migration byte for byte", () => {
   const read = (f: string) => fs.readFileSync(path.resolve(process.cwd(), "migrations", f), "utf8");
   const deploy = read("operator-only/production_0015_deploy.sql");
   assert.equal(deploy.split("$pbc_m0015$")[1], read("0015_phase6g12f6a2_inquiry_controls_and_test_records.sql"));
   assert.ok(!/^\s*(BEGIN|COMMIT);/m.test(deploy.replace(deploy.split("$pbc_m0015$")[1], "")));
-  assert.ok(!/query_to_xml|EXECUTE|INSERT|UPDATE |DELETE/.test(read("operator-only/production_0015_verify.sql")));
+  for (const file of ["operator-only/production_0015_verify.sql", "operator-only/production_0015_preflight.sql"]) {
+    assert.ok(!/query_to_xml|\bEXECUTE \$|\bINSERT |\bUPDATE |\bDELETE |\b(BEGIN|COMMIT);/.test(read(file)), file);
+  }
 });
 
 // Keep last: removes migration 0015 from this suite's disposable database.

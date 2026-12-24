@@ -683,8 +683,11 @@ test("6G3B-20..21. Development and production environment isolation & environmen
 
     // Submit same contact in production (canonical host + dedicated 256-bit secret) -> must NOT collide with development row
     setInquiryEnvironmentForTests("production");
+    // Production accepts Founding Customer requests only while readiness is verified (Phase 6G.12F.6A.2C).
     setRateLimitEnvForTests({
       PUBLIC_INQUIRY_RATE_LIMIT_SECRET: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      PUBLIC_INQUIRY_TRUSTED_PROXY_HOPS: "1",
+      PRODUCTION_WAITLIST_READINESS_VERIFIED: "true",
     });
     const prodRes = await postWithExactHost(
       base,

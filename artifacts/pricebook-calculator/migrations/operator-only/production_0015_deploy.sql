@@ -59,12 +59,27 @@ BEGIN
     RAISE EXCEPTION 'precondition_failed: 0012, 0013 or 0014 protections are missing, disabled or changed';
   END IF;
 
+  IF to_regprocedure('public.consent_lifecycle_0014_installed()') IS NULL THEN
+    RAISE EXCEPTION 'precondition_failed: the 0014 completion marker is missing';
+  END IF;
+
   -- Hold writers still so the before/after comparison is exact.
   LOCK TABLE public.sales_inquiries IN ACCESS EXCLUSIVE MODE;
   LOCK TABLE public.sales_inquiry_audit, public.platform_audit_logs, public.billing_audit_logs,
     public.prospect_privacy_requests, public.marketing_consent_suppressions, public.consent_lifecycle_events,
     public.billing_launch_state, public.promotional_campaigns, public.promotional_enrollments,
     public.notification_outbox IN SHARE MODE;
+  -- Checked under the locks. Nothing here is ever changed by this script.
+  IF (SELECT count(*) FROM public.billing_launch_state) <> 1
+     OR EXISTS (SELECT 1 FROM public.billing_launch_state WHERE id <> 1
+                 OR public_waitlist_open IS NOT FALSE OR public_registration_open IS NOT FALSE
+                 OR customer_checkout_enabled IS NOT FALSE OR live_billing_enabled IS NOT FALSE
+                 OR production_enforcement_enabled IS NOT FALSE) THEN
+    RAISE EXCEPTION 'precondition_failed: the Founding waitlist or a commercial launch setting is not closed';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM public.promotional_campaigns WHERE campaign_key = 'founding-customer-2026') THEN
+    RAISE EXCEPTION 'precondition_failed: the Founding Customer campaign is missing';
+  END IF;
   v_before := jsonb_build_object(
     'inquiries', (SELECT md5(coalesce(string_agg(x, '|' ORDER BY x COLLATE "C"), '')) || ':' || count(*)
                     FROM (SELECT (to_jsonb(s) - v_new_cols)::text AS x FROM public.sales_inquiries s) q),

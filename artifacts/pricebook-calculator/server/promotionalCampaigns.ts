@@ -1221,12 +1221,9 @@ export function registerPromotionalCampaignRoutes(app: Express) {
       const liveBillingEnabled = Boolean(launchRow?.live_billing_enabled);
       const productionEnforcementEnabled = Boolean(launchRow?.production_enforcement_enabled);
       const campaignWaitlistEnabled = Boolean(foundingCampaign?.waitlist_enabled);
-      const effectivePublicWaitlistOpen = Boolean(
-        foundingCampaign &&
-          foundingCampaign.lifecycle_state === "approved" &&
-          campaignWaitlistEnabled &&
-          globalPublicWaitlistOpen,
-      );
+      // Same rule as the public page and submission endpoint.
+      const { evaluateFoundingWaitlistAvailability } = await import("./salesInquiries");
+      const effectivePublicWaitlistOpen = (await evaluateFoundingWaitlistAvailability()).foundingWaitlistOpen;
 
       const envDisplay = currentEnv === "production" ? "Production" : "Development";
       const billingStatusLabel = liveBillingEnabled ? "Live Billing Active" : "Inactive / Test Mode";

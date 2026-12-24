@@ -173,8 +173,8 @@ export async function describeInquiryChannels(
   if (!["approved", "scheduled", "active"].includes(founding.campaignLifecycleState ?? "")) {
     foundingBlockers.push("The Founding Customer campaign is not approved.");
   }
-  // Gate readiness blocks opening. It does not change how an already open waitlist behaves.
-  if (!founding.publicWaitlistOpen && environment === "production") {
+  // Production readiness applies whether the switch is on or off: without it nothing is accepted.
+  if (environment === "production") {
     foundingBlockers.push(...(await inquiryOpeningBlockers(environment)));
   }
   const channels: Array<{ channel: string; label: string; configuredOpen: boolean; effectiveOpen: boolean; blockers: string[] }> = [{

@@ -12,6 +12,7 @@ export interface TestHistoryEntry {
 export interface HeldSubmission {
   id: number; inquiry_id: number; submission: Record<string, unknown>; submitted_at: string;
   reviewed_at: string | null; reviewed_by_name: string | null; review_note: string | null;
+  company_name: string; business_email: string; is_test_record: boolean;
 }
 interface Inquiry {
   id: number; is_test_record?: boolean; test_classified_at?: string | null;
@@ -29,6 +30,34 @@ interface Props {
 export const TEST_EXCLUSION_TEXT =
   "Excluded from commercial lists, totals, reports, exports, marketing, promotions, invitations and sales email. " +
   "Its history, consent evidence and privacy handling are unchanged.";
+
+/** Lists every unreviewed repeat submission, including those whose record is no longer classified. */
+export function HeldSubmissionAlert({ submissions, onOpen }: {
+  submissions: HeldSubmission[];
+  onOpen: (submission: HeldSubmission) => void;
+}) {
+  const pending = submissions.filter((s) => !s.reviewed_at);
+  if (!pending.length) return null;
+  return (
+    <div className="space-y-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950" role="status" data-testid="held-submission-banner">
+      <p className="font-semibold">
+        {pending.length === 1 ? "1 repeat submission needs your review." : `${pending.length} repeat submissions need your review.`}
+      </p>
+      <ul className="max-h-40 space-y-1 overflow-y-auto">
+        {pending.map((s) => (
+          <li key={s.id} className="flex flex-wrap items-center gap-2">
+            <span className="min-w-0 break-words">
+              #{s.inquiry_id} {s.company_name} · {when(s.submitted_at)} · {s.is_test_record ? "test record" : "classification removed"}
+            </span>
+            <Button type="button" size="sm" variant="outline" className="h-7 text-xs" onClick={() => onOpen(s)}>
+              Open record
+            </Button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
 
 export function TestRecordBadge() {
   return (
@@ -100,7 +129,11 @@ export default function TestRecordSection({ inquiry, environment, canManage, rea
           </dl>
           {s.reviewed_at ? <p>Review note: {s.review_note}</p> : (
             <>
-              <p>It has not changed this record and grants nothing. If it is genuine interest, remove the test classification or contact them.</p>
+              <p>
+                It has not changed this record and grants nothing. {isTest
+                  ? "If it is genuine interest, remove the test classification or contact them."
+                  : "The record is now commercial. If it is genuine interest, contact them."}
+              </p>
               {canManage && (
                 <Button type="button" size="sm" variant="outline" disabled={busy}
                   onClick={() => {
