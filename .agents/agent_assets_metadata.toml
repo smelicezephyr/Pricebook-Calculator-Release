@@ -154,3 +154,87 @@ mtime_ms = 1798057569904
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/76e577bd-643e-4811-8e89-d974a595d613/0205f8d7-8a23-49af-8219-ec952af42547"
 storage_version_token = "1798057802070241"
 content_type = "image/png"
+
+[[outputs]]
+id = "cMtofFG3DGL-jYbOjjSRw"
+uri = "file://screenshots/phase6a2/admin-availability-desktop.jpg"
+type = "image"
+title = "Admin: inquiry availability (desktop)"
+description = "Three channel controls, synthetic data"
+logical_id = "7de81734-64d0-4314-b473-65b2449b6731"
+content_hash = "sha256:15072051ec63349d1d17c61c7dbb0857cb6d3212e78b463c2722a6a297a6c7d0"
+size = 88310
+mtime_ms = 1798125489354
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/7de81734-64d0-4314-b473-65b2449b6731/5b505922-8931-4cc7-baec-bcb5f72620da"
+storage_version_token = "1798126176803707"
+content_type = "image/jpeg"
+
+[[outputs]]
+id = "jRDYLbJEvLkkbQa3XZdbZ"
+uri = "file://screenshots/phase6a2/admin-availability-mobile.jpg"
+type = "image"
+title = "Admin: inquiry availability (mobile)"
+description = "Same section at phone width"
+logical_id = "3d99ecbd-fe5e-4f2e-9aaf-6430d111bdd5"
+content_hash = "sha256:baba67b28e162aaaa8e64b97e2f682517a9088f4f8937930d299e740fa54ab59"
+size = 83785
+mtime_ms = 1798125497086
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/3d99ecbd-fe5e-4f2e-9aaf-6430d111bdd5/b1dd1e80-1c33-472e-a481-3ac6c8f46ea2"
+storage_version_token = "1798126177249217"
+content_type = "image/jpeg"
+
+[[outputs]]
+id = "HH4uUMT2TUzEz5h9IIywE"
+uri = "file://screenshots/phase6a2/admin-test-record-desktop.jpg"
+type = "image"
+title = "Admin: test record detail"
+description = "Badge, history and a held repeat submission"
+logical_id = "8aa8d3f3-c1c6-44fc-b9cb-a6634cf206e5"
+content_hash = "sha256:f71fe5936e0cc4899538cecdeb91d0f845d31b1c35bfe431cf3756a224925f94"
+size = 45166
+mtime_ms = 1798125490458
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/8aa8d3f3-c1c6-44fc-b9cb-a6634cf206e5/fb77cee9-b9f7-4879-b170-d658c9dbf7d2"
+storage_version_token = "1798126177642207"
+content_type = "image/jpeg"
+
+[[outputs]]
+id = "-9A6eWyg_WL-5AdFYIsWR"
+uri = "file://screenshots/phase6a2/admin-mark-dialog-mobile.jpg"
+type = "image"
+title = "Admin: Mark as Test confirmation (mobile)"
+description = "Confirmation dialog"
+logical_id = "8731b490-f231-49a4-8f5a-5ed6cdd9640a"
+content_hash = "sha256:602397515b70a7d200477e3a25be9a7c963fdb2671b34b6b2a6697053b0d6b66"
+size = 38692
+mtime_ms = 1798125499226
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/8731b490-f231-49a4-8f5a-5ed6cdd9640a/21a46607-56c2-4d6f-8d47-9060d65d74f3"
+storage_version_token = "1798126178022672"
+content_type = "image/jpeg"
+
+[[outputs]]
+id = "HUcoMjCwp2Gq9b75ozKUF"
+uri = "file://screenshots/phase6a2/public-closed-modal-mobile.jpg"
+type = "image"
+title = "Public: closed Enterprise form (mobile)"
+description = "What a deep link shows when closed"
+logical_id = "fe043dd0-f3ec-47ec-bfde-489332369a2f"
+content_hash = "sha256:18bec880a9a142e49958eb61ac837578e170931c3dbaf81b15e651b752ca3536"
+size = 54005
+mtime_ms = 1798125493210
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/fe043dd0-f3ec-47ec-bfde-489332369a2f/6b7fe879-5511-4756-9496-e326ef76ae94"
+storage_version_token = "1798126178386998"
+content_type = "image/jpeg"
+
+[[outputs]]
+id = "x7npakCUdyR5nfXjmvlFR"
+uri = "file://screenshots/phase6a2/public-closed-partner-desktop.jpg"
+type = "image"
+title = "Public: closed Partner program (desktop)"
+description = "Program details stay visible"
+logical_id = "6b552b70-a602-4ab6-a90d-1295a7c932fd"
+content_hash = "sha256:d46983fa78e185a8eb4b669d41e2f54158de42c7fc8fb30d8bc06cc94f5a6d9f"
+size = 79543
+mtime_ms = 1798125487138
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/6b552b70-a602-4ab6-a90d-1295a7c932fd/0ed035f2-4dc7-4c44-b1e6-5fe6916b91dc"
+storage_version_token = "1798126178752408"
+content_type = "image/jpeg"
