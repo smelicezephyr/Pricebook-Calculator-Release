@@ -266,3 +266,17 @@ mtime_ms = 1798126566253
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/5feb30ac-3858-499f-8361-c9d93ab36551/d70b720b-e70c-414d-ba42-41a1d119d646"
 storage_version_token = "1798126591087050"
 content_type = "image/jpeg"
+
+[[outputs]]
+id = "v3gFbNvYEzTqmJmEK2NdD"
+uri = "file://screenshots/phase6a2/admin-review-alert-mobile.jpg"
+type = "image"
+title = "Repeat submissions needing review (mobile)"
+description = "Synthetic data"
+logical_id = "37e985d9-fdcb-4bf4-a458-08cad89d2174"
+content_hash = "sha256:7ffc105b80a61cab63c656b918e233bede2bd7fbd8ce0fe7904de39a5ebf820f"
+size = 15936
+mtime_ms = 1798127388458
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/37e985d9-fdcb-4bf4-a458-08cad89d2174/c67eb449-dc42-4275-b520-d6c6e7110d22"
+storage_version_token = "1798127423223238"
+content_type = "image/jpeg"
