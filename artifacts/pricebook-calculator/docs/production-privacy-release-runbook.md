@@ -1,6 +1,18 @@
 # Production privacy release runbook (migrations 0013 + 0014, marketing export locked)
 
-Every production step needs explicit owner authorization. Nothing here has been run against production.
+Every production step needs explicit owner authorization.
+
+## Status: completed on 2026-12-24 (owner-confirmed)
+Recorded from the owner's report; not independently checked by the agent, which has no production access.
+- The owner applied 0013 and 0014 manually **before** publication. **Do not run either migration or the deploy file again.**
+- All 10 verification checks passed: 54 public tables, 12 protective triggers, 14 new inquiry columns, 11 new functions.
+- Zero inquiries and inquiry audit records; platform audit count 18; billing audit count 84.
+- Production was republished afterwards. The marketing export lock, notification suppression and commercial launch
+  protections were visually verified.
+- Readiness reported one blocker: privacy disclosure, retention policy and notification policy readiness. Rate limiting
+  reported `ip_independent`: 150 attempts, 30 acceptances and 3 per email per 15 minutes; 90 acceptances per hour.
+
+The procedure below is kept as the record of how it was done.
 
 ## Files (`migrations/operator-only/`)
 - `production_0013_0014_deploy.sql` — precondition checks, 0013, 0014, postcondition checks, one transaction.

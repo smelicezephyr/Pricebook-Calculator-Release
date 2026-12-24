@@ -1,7 +1,7 @@
 # Migration 0014 and consent recovery runbook
 
-Status: **applied to development** on 2026-12-23 (owner authorized; backup restore-tested first). **Not applied to
-production.** Each persistent step needs explicit owner approval. Policy: [database-change-policy.md](database-change-policy.md).
+Status: **applied to development** on 2026-12-23 (owner authorized; backup restore-tested first). **Applied to production** by
+the owner on 2026-12-24 (owner-confirmed; do not rerun). Each persistent step needs explicit owner approval. Policy: [database-change-policy.md](database-change-policy.md).
 Future independent recovery design: [independent-suppression-recovery.md](independent-suppression-recovery.md).
 
 **Production:** follow [production-privacy-release-runbook.md](production-privacy-release-runbook.md). It replaces the

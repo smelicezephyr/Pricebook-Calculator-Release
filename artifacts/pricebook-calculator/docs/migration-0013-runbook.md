@@ -1,6 +1,6 @@
 # Migration 0013 runbook (prospect privacy controls)
 
-Applied to the development database (Phase 6G.12F.5C, 2026-12-23). Not applied to production. Every step on a persistent database needs explicit owner approval.
+Applied to the development database (Phase 6G.12F.5C, 2026-12-23). Applied to production by the owner on 2026-12-24 (owner-confirmed); do not rerun. Every step on a persistent database needs explicit owner approval.
 
 ## Why this is not "just publish"
 Replit publishing compares development and production **tables and columns**. It does **not** copy functions or
