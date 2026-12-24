@@ -1,6 +1,8 @@
 # Migration 0015 runbook: inquiry channel controls and test records
 
-Status: **not applied to any persistent database, not published.** Every step below needs separate owner approval.
+Status: **applied to development** on 2026-12-24 (owner authorized; backup restore-tested and migration rehearsed first; do
+not rerun). **Not applied to production, not published.** Production steps need separate owner approval.
+Development recovery point: `.local/db-backups/dev-pre-0015-20261224T153237Z.dump` (private).
 Policy: [database-change-policy.md](database-change-policy.md). Depends on 0012, 0013 and 0014.
 
 ## Checksums (SHA-256)
@@ -96,6 +98,28 @@ Tested on a disposable database with that build's own code. Never remove 0015 ob
 
 So a code rollback is not exclusion-safe: while rolled back, do not export or rely on totals. To close a channel from
 an older build, the switch has to be changed with an approved SQL statement.
+
+## Release governance
+**Minimum compatible release for a normal production rollback:** the first published build that contains commit
+`14becfc`. Record its publication here once it exists. Until a second such build is published, there is no normal
+rollback target after 0015: fix forward.
+
+`a2a1401` and every earlier build are **emergency only**, because they do not fully enforce test-record reporting and
+export exclusions. (The 0014 restrictions in
+[production-privacy-release-runbook.md](production-privacy-release-runbook.md) also still apply.) While such a build
+is live:
+
+1. Before rolling back, the owner closes all three channels in Platform Admin, because the older build has no
+   Enterprise or Partner controls.
+2. Do not export any CSV, and do not use totals or pipeline figures.
+3. Do not invite, follow up or email from the older admin screens without checking the record's test classification.
+4. Do not remove or disable 0012 to 0015 objects.
+5. Repeat submissions that match test records are counted but not held for review.
+6. Publish a compatible build again as soon as possible, and review the period for missed repeat submissions
+   (`duplicate_submission_count`, `last_duplicate_at`).
+
+The production Marketing-Safe export lock (`server/marketingExportLock.ts`) and the production email block are
+unchanged by this release.
 
 ## Recovery
 - A deploy failure leaves nothing behind. Fix the cause and run the whole file again.
