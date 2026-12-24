@@ -238,3 +238,31 @@ mtime_ms = 1798125487138
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/6b552b70-a602-4ab6-a90d-1295a7c932fd/0ed035f2-4dc7-4c44-b1e6-5fe6916b91dc"
 storage_version_token = "1798126178752408"
 content_type = "image/jpeg"
+
+[[outputs]]
+id = "1wYORapau4s_tOpsz_npW"
+uri = "file://screenshots/phase6a2/dev-closed-enterprise-after-0015.jpg"
+type = "image"
+title = "Development: closed Enterprise form after 0015"
+description = "Live development preview"
+logical_id = "3dc89217-511e-4d6d-b6aa-048ed45f0aca"
+content_hash = "sha256:a9fe233ffc3620699ac879986a93b4554b3407bd8546bc27407214e04e4b9581"
+size = 78517
+mtime_ms = 1798126535594
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/3dc89217-511e-4d6d-b6aa-048ed45f0aca/3c1bb422-1014-46e9-9f8c-6c8c6c13c334"
+storage_version_token = "1798126590647432"
+content_type = "image/jpeg"
+
+[[outputs]]
+id = "3sDDFD6VMKKkALVTnxIwT"
+uri = "file://screenshots/phase6a2/admin-removal-dialog.jpg"
+type = "image"
+title = "Remove test classification dialog"
+description = "Synthetic data"
+logical_id = "5feb30ac-3858-499f-8361-c9d93ab36551"
+content_hash = "sha256:cb5a5e73dccc105b43594a7839cc22ce6fd6fef04a810cff300aac7063b2b131"
+size = 29057
+mtime_ms = 1798126566253
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/5feb30ac-3858-499f-8361-c9d93ab36551/d70b720b-e70c-414d-ba42-41a1d119d646"
+storage_version_token = "1798126591087050"
+content_type = "image/jpeg"
