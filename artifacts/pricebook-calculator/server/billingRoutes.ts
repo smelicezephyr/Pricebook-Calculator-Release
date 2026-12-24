@@ -1,4 +1,5 @@
 import { Router, type Express } from "express";
+import { SUPPORT_CONTACT_EMAIL } from "@shared/publicContact";
 import { z } from "zod";
 import { pool } from "./db";
 import { billingAudit, workspaceEntitlements, evaluateCoverage } from "./billingState";
@@ -235,7 +236,7 @@ export function registerCustomerBilling(app:Express){
       ? "This workspace is covered by an explicitly authorized complimentary Enterprise agreement. No Stripe subscription is required."
       : stripeRuntime.syncReady
         ? "Stripe test billing is connected. Owners can use Billing & Subscription below with explicitly approved pricing. No trials, automatic free access or live charges."
-        : "Stripe billing synchronization is temporarily unavailable. Contact support if you need assistance with workspace billing.";
+        : `Stripe billing synchronization is temporarily unavailable. Contact support at ${SUPPORT_CONTACT_EMAIL} if you need assistance with workspace billing.`;
     res.json({workspace:{id:req.workspace.id,name:req.workspace.name,owner},workspaces:workspaces.map(camel),entitlements,
       pricing:owner?subscription?.contracted_pricing??null:null,
       availablePlans:[],checkoutEnabled:stripeRuntime.syncReady&&stripeRuntime.webhookReady,

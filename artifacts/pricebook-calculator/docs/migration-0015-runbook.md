@@ -111,7 +111,7 @@ confirm it.
 
 Usability finding: after marking #24, its detail panel stayed open beside a commercial list that held only #23. The
 panel now says when the open record is not in the current list and offers the view that holds it. It never selects
-another record. This change has automated tests only; the owner has not yet accepted it.
+another record. The owner accepted this change on 2026-12-24.
 
 Draft protection: switching record or admin section, the in-page "Back to app" links, sign out, "Preview as customer",
 closing or reloading the tab, and one press of the browser Back button ask before discarding. Choosing an older entry
@@ -164,3 +164,10 @@ unchanged by this release.
   incomplete and closes Enterprise and Partner.
 - Restoring a database backup to a point before 0015 also removes later inquiries and classifications. Follow the
   consent recovery steps in [migration-0014-runbook.md](migration-0014-runbook.md).
+
+## Production acceptance (Phase 6G.12F.6A, completed)
+Reported by the owner; not independently checked from the repository.
+- Migration 0015 was deployed to production and verified.
+- The release was published and owner acceptance testing completed.
+- Both production acceptance inquiries are classified as test records. The commercial inquiry count was zero.
+- A production operational CSV export contained headers only and no customer records.

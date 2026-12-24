@@ -280,7 +280,7 @@ test("reconsent needs a new verified prospect request and preserves withdrawal a
     assert.equal((await post(reconsentBody(email), { "x-platform-csrf": "no" })).status, 403);
     for (const over of [
       { requestChannel: "admin_preference" }, { verificationMethod: "authenticated_admin_review" },
-      { disclosureVersion: "old" }, { confirmProspectRequested: false }, { requestReference: "a b" }, { requestedAt: undefined },
+      { disclosureVersion: "old" }, { disclosureVersion: "2026-12-inquiry-consent-v2" }, { confirmProspectRequested: false }, { requestReference: "a b" }, { requestedAt: undefined },
     ]) assert.equal((await post(reconsentBody(email, over))).status, 400, JSON.stringify(over));
     assert.equal((await post(reconsentBody("other@example.invalid"))).status, 409);
     assert.equal((await post(reconsentBody(email, { requestedAt: "2020-01-01T00:00:00.000Z" }))).status, 409);

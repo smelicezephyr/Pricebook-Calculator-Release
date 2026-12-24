@@ -23,6 +23,7 @@ import { PricingFaqSection } from "@/components/pricing/PricingFaqSection";
 import { BackToTopButton } from "@/components/pricing/BackToTopButton";
 import { InquiryConsent } from "@/components/pricing/InquiryConsent";
 import { INQUIRY_DISCLOSURE_VERSION } from "@shared/inquiryConsent";
+import { PRIVACY_CONTACT_EMAIL, SALES_CONTACT_EMAIL, SUPPORT_CONTACT_EMAIL } from "@shared/publicContact";
 import { INQUIRY_CHANNEL_CLOSED } from "@shared/inquiryChannels";
 import {
   CANONICAL_PRODUCTION_HOST,
@@ -1437,6 +1438,7 @@ export default function Pricing() {
                 <p className="text-xs leading-5">
                   Pricebook Calc isolates every customer organization in a private workspace, encrypts ServiceTitan API credentials at rest, and collects only the business contact information you voluntarily submit in sales or partner inquiries. Formal legal text is subject to owner and legal review prior to public launch.
                 </p>
+                <ContactLine label="Privacy, consent withdrawal, correction, access and deletion requests" email={PRIVACY_CONTACT_EMAIL} testId="privacy-contact-email" />
               </div>
             ) : activeModal === "terms" ? (
               <div className="space-y-3 text-sm text-slate-700">
@@ -1453,6 +1455,9 @@ export default function Pricing() {
                     ? "Open inquiry forms for Enterprise and Consultant Partner questions are on this pricing page."
                     : "Enterprise inquiries and Consultant Partner applications are currently closed."}
                 </p>
+                <ContactLine label="Technical and account help" email={SUPPORT_CONTACT_EMAIL} testId="support-contact-email" />
+                <ContactLine label="General and sales questions" email={SALES_CONTACT_EMAIL} testId="sales-contact-email" />
+                <ContactLine label="Privacy and consent requests" email={PRIVACY_CONTACT_EMAIL} testId="support-privacy-contact-email" />
                 <Button asChild size="sm" variant="outline">
                   <Link href="/login">Go to Sign In</Link>
                 </Button>
@@ -1462,6 +1467,17 @@ export default function Pricing() {
         </div>
       )}
     </div>
+  );
+}
+
+function ContactLine({ label, email, testId }: { label: string; email: string; testId: string }) {
+  return (
+    <p className="text-xs leading-5">
+      <span className="block font-semibold text-slate-800">{label}</span>
+      <a href={`mailto:${email}`} className="break-all font-medium text-blue-800 underline underline-offset-2" data-testid={testId}>
+        {email}
+      </a>
+    </p>
   );
 }
 

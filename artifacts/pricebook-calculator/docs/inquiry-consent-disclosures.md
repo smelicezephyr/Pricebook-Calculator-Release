@@ -3,7 +3,37 @@
 Wording and version live in `shared/inquiryConsent.ts`. Any wording change needs a new version; keep this history.
 Records are never re-labelled, and migration 0014 refuses to overwrite a stored version.
 
-## `2026-12-inquiry-consent-v2` (current)
+## `2026-12-inquiry-consent-v3` (current)
+The only wording change from v2 is the address in the contact and rights paragraph:
+
+> We may contact you about this request only with your agreement below. Marketing is a separate, optional choice. To
+> withdraw your request or marketing permission, correct your details, or ask to access or delete them, email
+> privacy@pricebook-calc.com. Withdrawing marketing permission does not affect your request.
+
+Heading, collection statements, no-commitment statement, both checkbox labels and their unchecked defaults are the
+same as v2. Forms still showing v1 or v2 are refused. Admin-recorded marketing reconsent must also cite v3.
+
+Records keep the version they were given. Existing prospects are **not** asked to reconsent because the address changed.
+`pricebook.calc@gmail.com` is named in the v1 and v2 disclosures, so requests may still arrive there: keep that inbox
+monitored.
+
+## `2026-12-inquiry-consent-v2` (historical)
+Heading "How we use your information". Contact and rights paragraph, verbatim:
+
+> We may contact you about this request only with your agreement below. Marketing is a separate, optional choice. To
+> withdraw your request or marketing permission, correct your details, or ask to access or delete them, email
+> pricebook.calc@gmail.com. Withdrawing marketing permission does not affect your request.
+
+No-commitment statement: "Submitting this form does not create an account, subscription, payment obligation,
+partnership or promotional allocation." Marketing checkbox (optional, unchecked): "Optional: Send me occasional product
+updates and launch announcements by email from Pricebook Calc."
+
+| Inquiry type | Collection statement | Required contact checkbox |
+| --- | --- | --- |
+| Founding Customer | "We collect your name, business email, company details and plan preferences to evaluate pre-launch interest and Founding Customer or commercial enrollment availability." | "I agree that Pricebook Calc may contact me about waitlist availability and enrollment opportunities." |
+| Enterprise | "We collect your name, business email, company details, ServiceTitan tenant count and requirements to scope a possible Enterprise agreement." | "I agree that Pricebook Calc may contact me about my Enterprise inquiry." |
+| Consultant Partner | "We collect your name, business email, consulting company details, client tenant counts and requirements to review your interest in the Consultant Partner Program." | "I agree that Pricebook Calc may contact me about my Consultant Partner Program inquiry." |
+
 All three forms show the same component: a type-specific collection statement, the no-account / no-subscription /
 no-payment / no-partnership / no-allocation statement, withdrawal, correction, access and deletion instructions, a
 required unchecked contact checkbox and an optional unchecked marketing checkbox. The server requires
@@ -45,7 +75,8 @@ evaluation checks the dedicated secret. The secret is therefore configured, and 
 submissions are **accepted in production now**, independently of Gate A. No production submission was made to test this.
 
 ## Contact addresses and legal pages
-- Public address: `pricebook.calc@gmail.com`, defined once in `shared/publicContact.ts`.
+- Addresses are defined once in `shared/publicContact.ts`: `hello@pricebook-calc.com` (general and sales),
+  `support@pricebook-calc.com` (technical and account help), `privacy@pricebook-calc.com` (privacy and consent requests).
 - Email reply-to and sender are separate deployment settings (`RESEND_REPLY_TO`, `RESEND_FROM_EMAIL`).
 - `/privacy` and `/terms` do not exist. Set `href` in `LEGAL_DOCUMENTS` only when approved text is live. The footer
   dialogs on the pricing page are interim notes, not finalized policies.

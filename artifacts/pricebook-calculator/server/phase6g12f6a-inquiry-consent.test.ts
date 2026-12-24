@@ -170,5 +170,5 @@ test("all three forms use one disclosure component with unchecked choices", () =
   const component = read("client/src/components/pricing/InquiryConsent.tsx");
   assert.equal(component.split("required\n").length - 1, 1, "only contact consent is required");
   assert.equal(/defaultChecked/.test(component + page), false);
-  assert.deepEqual([...INQUIRY_DISCLOSURE_VERSION_HISTORY], [V1, INQUIRY_DISCLOSURE_VERSION]);
+  assert.deepEqual([...INQUIRY_DISCLOSURE_VERSION_HISTORY], [V1, "2026-12-inquiry-consent-v2", INQUIRY_DISCLOSURE_VERSION]);
 });

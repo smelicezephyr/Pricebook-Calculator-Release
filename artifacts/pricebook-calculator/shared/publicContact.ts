@@ -1,5 +1,13 @@
-/** The one public contact address currently published. Do not add another until the owner has verified it. */
-export const PUBLIC_CONTACT_EMAIL = "pricebook.calc@gmail.com";
+/**
+ * Published contact addresses, one per purpose. Each inbox is owner-verified for receiving.
+ * Do not add another until the owner has verified it.
+ */
+/** General questions and sales. */
+export const SALES_CONTACT_EMAIL = "hello@pricebook-calc.com";
+/** Technical and account help. */
+export const SUPPORT_CONTACT_EMAIL = "support@pricebook-calc.com";
+/** Privacy, consent withdrawal, correction, access and deletion. Shown in the consent disclosure. */
+export const PRIVACY_CONTACT_EMAIL = "privacy@pricebook-calc.com";
 
 /**
  * Permanent legal pages. Neither is published: no route exists and nothing links to them.

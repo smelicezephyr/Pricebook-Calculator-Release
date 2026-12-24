@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from "react";
+import { SUPPORT_CONTACT_EMAIL } from "@shared/publicContact";
 import { useClerk } from "@clerk/react";
 import { Check, Copy, LogOut, ShieldOff, Ban } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -99,7 +100,10 @@ export function AccountBlocked({ kind }: { kind: "account" | "workspace" }) {
           ? "Your account has been suspended by a platform administrator. Calculators, saved quotes, and ServiceTitan tools are unavailable until it is reactivated."
           : `The workspace${user?.workspace ? ` "${user.workspace.name}"` : ""} has been suspended by a platform administrator. Its calculators, quotes, and ServiceTitan connections are unavailable until it is reactivated.`}
       </p>
-      <p className="text-sm text-muted-foreground">Contact Pricebook Calc support if you believe this is a mistake.</p>
+      <p className="text-sm text-muted-foreground">
+        If you believe this is a mistake, contact Pricebook Calc support at{" "}
+        <a href={`mailto:${SUPPORT_CONTACT_EMAIL}`} className="break-all font-medium underline">{SUPPORT_CONTACT_EMAIL}</a>.
+      </p>
     </GateShell>
   );
 }
