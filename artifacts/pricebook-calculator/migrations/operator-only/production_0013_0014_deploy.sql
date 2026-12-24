@@ -1,6 +1,7 @@
 -- PRODUCTION DEPLOYMENT: migrations 0013 then 0014, all or nothing. Do not edit: a test compares it with the sources.
 -- Requires explicit owner authorization. Read docs/production-privacy-release-runbook.md first.
--- Run the WHOLE file as one script. It refuses to run on an unexpected database and runs only once.
+-- Run the WHOLE file as one script. It runs only once, and only in a database named neondb that matches the
+-- reviewed baseline, including NO rows in sales_inquiries or sales_inquiry_audit.
 -- The migration text between the pbc_m0013 and pbc_m0014 markers is byte-for-byte the reviewed source:
 --   0013 sha256 95a955c2b9c79db030526bb185d2b1aa75656a02a094143808a3ddfd4f0d07a6
 --   0014 sha256 23b4224bd0893c54d20c1d478876783f11782a0dfad5bd86881a82707182f8fd
@@ -14,10 +15,26 @@ DECLARE
   v_before jsonb;
   v_after jsonb;
   v_count bigint;
+  v_funcs text[] := ARRAY['enforce_marketing_consent_suppression','protect_marketing_consent_suppressions','protect_consent_evidence','require_reconsent_evidence','guard_withdrawn_inquiry_pipeline','suppress_marketing_email','suppress_marketing_on_inquiry_withdrawal','protect_marketing_on_email_change','withhold_consent_for_unconfirmed_corrected_address','preserve_original_consent_evidence','consent_lifecycle_0014_installed'];
+  v_outside_before text[];
+  v_outside_after text[];
 BEGIN
   PERFORM set_config('lock_timeout', '10s', true);
+  -- For this transaction only. Unqualified names in the migrations resolve to public; pg_temp is listed last so a
+  -- temporary object cannot shadow an application table. (pg_catalog is always searched first implicitly.)
+  PERFORM set_config('search_path', 'public, pg_temp', true);
 
   -- ── Preconditions (read only) ─────────────────────────────────────────
+  IF current_database() IS DISTINCT FROM 'neondb' THEN
+    RAISE EXCEPTION 'precondition_failed: wrong database (expected neondb, connected to %)', current_database();
+  END IF;
+  IF current_schema() IS DISTINCT FROM 'public' OR NOT has_schema_privilege('public', 'CREATE') THEN
+    RAISE EXCEPTION 'precondition_failed: schema resolution (public is not the schema where objects would be created)';
+  END IF;
+  -- The empty-table checks below need a fresh snapshot after the locks are taken.
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'precondition_failed: transaction isolation must be read committed';
+  END IF;
   IF current_setting('server_version_num')::int < 110000 THEN
     RAISE EXCEPTION 'precondition_failed: PostgreSQL 11 or newer is required';
   END IF;
@@ -30,7 +47,7 @@ BEGIN
   IF EXISTS (SELECT 1 FROM unnest(v_new_tables) n WHERE to_regclass('public.' || n) IS NOT NULL)
      OR EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
                  AND table_name = 'sales_inquiries' AND column_name = ANY (v_new_cols))
-     OR EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname = ANY (ARRAY['enforce_marketing_consent_suppression','protect_marketing_consent_suppressions','protect_consent_evidence','require_reconsent_evidence','guard_withdrawn_inquiry_pipeline','suppress_marketing_email','suppress_marketing_on_inquiry_withdrawal','protect_marketing_on_email_change','withhold_consent_for_unconfirmed_corrected_address','preserve_original_consent_evidence','consent_lifecycle_0014_installed'])) THEN
+     OR EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname = ANY (v_funcs)) THEN
     RAISE EXCEPTION 'precondition_failed: 0013 or 0014 objects already exist (already applied, or published first)';
   END IF;
   IF (SELECT array_agg(tablename::text ORDER BY tablename::text COLLATE "C") FROM pg_tables WHERE schemaname = 'public')
@@ -56,6 +73,19 @@ BEGIN
   -- Hold writers still so the before/after comparison is exact.
   LOCK TABLE public.sales_inquiries IN ACCESS EXCLUSIVE MODE;
   LOCK TABLE public.sales_inquiry_audit, public.platform_audit_logs, public.billing_audit_logs IN SHARE MODE;
+  -- The reviewed production baseline has no prospect records. Checked under the locks, so none can arrive.
+  IF EXISTS (SELECT 1 FROM public.sales_inquiries) THEN
+    RAISE EXCEPTION 'precondition_failed: sales_inquiries is not empty';
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.sales_inquiry_audit) THEN
+    RAISE EXCEPTION 'precondition_failed: sales_inquiry_audit is not empty';
+  END IF;
+  v_outside_before := (SELECT coalesce(array_agg(o.id), '{}') FROM (
+        SELECT relnamespace AS ns, 'relation ' || oid AS id FROM pg_class
+        UNION ALL SELECT pronamespace, 'function ' || oid FROM pg_proc
+        UNION ALL SELECT typnamespace, 'type ' || oid FROM pg_type) o
+      JOIN pg_namespace n ON n.oid = o.ns
+     WHERE n.nspname <> 'public' AND n.nspname !~ '^pg_toast' AND (n.nspname !~ '^pg_temp' OR n.oid = pg_my_temp_schema()));
   v_before := jsonb_build_object(
     'inquiries', (SELECT md5(coalesce(string_agg(x, '|' ORDER BY x COLLATE "C"), '')) || ':' || count(*)
                     FROM (SELECT (to_jsonb(s) - v_new_cols)::text AS x FROM public.sales_inquiries s) q),
@@ -539,6 +569,18 @@ $pbc_m0014$;
   END IF;
   IF (SELECT count(*) FROM pg_tables WHERE schemaname = 'public') <> 54 THEN
     RAISE EXCEPTION 'postcondition_failed: expected 54 public tables';
+  END IF;
+  IF (SELECT count(*) FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname = ANY (v_funcs)) <> 11 THEN
+    RAISE EXCEPTION 'postcondition_failed: the 11 new functions are not all in the public schema';
+  END IF;
+  v_outside_after := (SELECT coalesce(array_agg(o.id), '{}') FROM (
+        SELECT relnamespace AS ns, 'relation ' || oid AS id FROM pg_class
+        UNION ALL SELECT pronamespace, 'function ' || oid FROM pg_proc
+        UNION ALL SELECT typnamespace, 'type ' || oid FROM pg_type) o
+      JOIN pg_namespace n ON n.oid = o.ns
+     WHERE n.nspname <> 'public' AND n.nspname !~ '^pg_toast' AND (n.nspname !~ '^pg_temp' OR n.oid = pg_my_temp_schema()));
+  IF EXISTS (SELECT unnest(v_outside_after) EXCEPT SELECT unnest(v_outside_before)) THEN
+    RAISE EXCEPTION 'postcondition_failed: objects were created outside the public schema';
   END IF;
   EXECUTE 'SELECT count(*) FROM public.marketing_consent_suppressions' INTO v_count;
   IF v_count <> 0 THEN RAISE EXCEPTION 'postcondition_failed: unexpected backfill impact in marketing_consent_suppressions'; END IF;

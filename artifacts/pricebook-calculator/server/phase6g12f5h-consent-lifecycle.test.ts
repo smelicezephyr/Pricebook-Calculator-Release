@@ -630,6 +630,15 @@ test("the production deployment script embeds the reviewed migrations byte for b
   }
   assert.ok(script.indexOf("$pbc_m0013$") < script.indexOf("$pbc_m0014$"));
   assert.match(script, /\nBEGIN;\nDO \$pbc_deploy\$[\s\S]*\$pbc_deploy\$;\nCOMMIT;\n$/);
+  const at = (text: string) => { const i = script.indexOf(text); assert.ok(i > 0, text); return i; };
+  const firstMigration = at("EXECUTE $pbc_m0013$");
+  assert.ok(at("set_config('search_path', 'public, pg_temp', true)") < at("current_database() IS DISTINCT FROM 'neondb'"));
+  assert.ok(at("current_schema() IS DISTINCT FROM 'public'") < firstMigration);
+  for (const table of ["sales_inquiries", "sales_inquiry_audit"]) {
+    const guard = at(`IF EXISTS (SELECT 1 FROM public.${table}) THEN`);
+    assert.ok(at("LOCK TABLE public.sales_inquiry_audit") < guard && guard < firstMigration, table);
+  }
+  assert.ok(at("objects were created outside the public schema") > at("EXECUTE $pbc_m0014$"));
   const check = read("operator-only/production_0013_0014_verify.sql").replace(/--.*$/gm, "");
   assert.equal((check.match(/;/g) ?? []).length, 1, "one statement");
   assert.equal(/\b(insert|update|delete|alter|drop|create|truncate|grant)\b\s/i.test(check), false);

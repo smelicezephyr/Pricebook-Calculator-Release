@@ -1,4 +1,5 @@
 -- READ-ONLY verification after production_0013_0014_deploy.sql. One SELECT; changes nothing.
+-- Before any new inquiry is accepted, the sales_inquiries and sales_inquiry_audit row counts should be 0.
 -- PASS = expected matches. FAIL = stop and do not publish. INFO = row counts to compare with the preflight.
 SELECT check_name, expected, actual,
        CASE WHEN expected IS NULL THEN 'INFO' WHEN actual = expected THEN 'PASS' ELSE 'FAIL' END AS result
@@ -16,6 +17,12 @@ FROM (
   SELECT 6 AS ord, 'new tables' AS check_name, 6::bigint AS expected, (SELECT count(*) FROM unnest(ARRAY['marketing_consent_suppressions','prospect_privacy_requests','consent_lifecycle_events','marketing_reconsent_records','marketing_export_reconciliations','marketing_recovery_holds']) n WHERE to_regclass('public.' || n) IS NOT NULL)::bigint AS actual
   UNION ALL
   SELECT 7 AS ord, 'public tables' AS check_name, 54::bigint AS expected, (SELECT count(*) FROM pg_tables WHERE schemaname = 'public')::bigint AS actual
+  UNION ALL
+  SELECT 8 AS ord, 'connected database is neondb' AS check_name, 1::bigint AS expected, ((current_database() = 'neondb')::int)::bigint AS actual
+  UNION ALL
+  SELECT 9 AS ord, 'new functions in public' AS check_name, 11::bigint AS expected, ((SELECT count(*) FROM pg_proc WHERE pronamespace = to_regnamespace('public') AND proname = ANY (ARRAY['enforce_marketing_consent_suppression','protect_marketing_consent_suppressions','protect_consent_evidence','require_reconsent_evidence','guard_withdrawn_inquiry_pipeline','suppress_marketing_email','suppress_marketing_on_inquiry_withdrawal','protect_marketing_on_email_change','withhold_consent_for_unconfirmed_corrected_address','preserve_original_consent_evidence','consent_lifecycle_0014_installed'])))::bigint AS actual
+  UNION ALL
+  SELECT 10 AS ord, 'new tables or functions outside public' AS check_name, 0::bigint AS expected, ((SELECT count(*) FROM pg_class c WHERE c.relnamespace IS DISTINCT FROM to_regnamespace('public') AND c.relname = ANY (ARRAY['marketing_consent_suppressions','prospect_privacy_requests','consent_lifecycle_events','marketing_reconsent_records','marketing_export_reconciliations','marketing_recovery_holds'])) + (SELECT count(*) FROM pg_proc p WHERE p.pronamespace IS DISTINCT FROM to_regnamespace('public') AND p.proname = ANY (ARRAY['enforce_marketing_consent_suppression','protect_marketing_consent_suppressions','protect_consent_evidence','require_reconsent_evidence','guard_withdrawn_inquiry_pipeline','suppress_marketing_email','suppress_marketing_on_inquiry_withdrawal','protect_marketing_on_email_change','withhold_consent_for_unconfirmed_corrected_address','preserve_original_consent_evidence','consent_lifecycle_0014_installed'])))::bigint AS actual
   UNION ALL
   SELECT 100, 'rows: sales_inquiries', NULL::bigint,
     CASE WHEN to_regclass('public.sales_inquiries') IS NOT NULL THEN

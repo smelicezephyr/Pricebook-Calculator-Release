@@ -6,13 +6,28 @@ Every production step needs explicit owner authorization. Nothing here has been 
 - `production_0013_0014_deploy.sql` — precondition checks, 0013, 0014, postcondition checks, one transaction.
 - `production_0013_0014_verify.sql` — one read-only SELECT.
 
+## What the deploy file requires
+It refuses, and changes nothing, unless all of these hold:
+- The connected database is named exactly `neondb`. This is a name check only: it cannot tell production from another
+  database with that name, so still confirm the console is set to **Production**.
+- `public` is where new objects would be created. The file sets `search_path` to `public, pg_temp` for its own
+  transaction, overriding any session or database setting.
+- `sales_inquiries` and `sales_inquiry_audit` are both empty, checked after the tables are locked (reviewed baseline:
+  zero). If any inquiry has arrived, stop for review. Never delete records to get past the check.
+- Transaction isolation is `read committed` (the PostgreSQL default).
+- 0012 protections are enabled and unchanged, no 0013/0014 object exists, the 48 public tables and the expected columns
+  are present.
+
+Before committing it also checks that the new functions are in `public` and that nothing was created in another schema.
+
 ## Order
 1. **Recovery reference.** Database → Production → Settings → Advanced → Point-in-time recovery: confirm it is enabled,
    note the window and the current UTC time. Do not press Restore.
 2. **Apply.** Database → Production → My Data → SQL console: run the whole deploy file as one script, then turn editing
    off. It runs once and refuses unexpected states. Do **not** publish first: Publish would create columns and tables
    without the triggers, and the script would then refuse to run.
-3. **Verify.** Run the verify file. Every non-INFO row must say PASS.
+3. **Verify.** Run the verify file. Every non-INFO row must say PASS, and the `sales_inquiries` and
+   `sales_inquiry_audit` row counts should be 0 if you verify before any new submission.
 4. **Publish** the build that contains the export lock. Stop if Publish proposes any database change.
 5. **Check** in Platform Admin that Marketing-Safe export shows as locked.
 
@@ -20,6 +35,7 @@ Every production step needs explicit owner authorization. Nothing here has been 
 The deploy is a single statement: an error leaves the database unchanged. Read the `precondition_failed` or
 `postcondition_failed` message and stop for review; do not edit the checks to get past them. It was rehearsed with
 `psql`; how the Replit SQL console executes scripts is not documented, so the verify step is mandatory. Use
+A `lock timeout` error means something else was using the tables; nothing changed, so run it again later. Use
 point-in-time recovery only if data is damaged: it discards everything written after the chosen moment.
 
 ## Rollback: do not go back to a build without the export lock
