@@ -89,8 +89,9 @@ closure commits is refused, duplicates included.
 Classification is refused when a record has a workspace or subscription link, any promotional enrollment, a
 commercially locked stage, status Won, or queued or unreconciled email. Nothing is released or deleted to allow it.
 
-Every unreviewed repeat submission is listed at the top of Sales & Waitlist with a link to its record, with no cap,
-including after the classification is removed. The 200 most recent reviewed ones are also kept on screen; none are
+Every unreviewed repeat submission is listed at the top of Sales & Waitlist, 20 to a page with no overall cap,
+including after the classification is removed. The list holds summaries only. **Open record** loads that inquiry by ID.
+Submitted contents are shown to the Platform Owner only, 10 to a page per inquiry, reviewed ones included; none are
 deleted. Privacy correction or deletion requests must also cover `inquiry_test_record_submissions`.
 
 Records already counted before classification are only excluded from figures calculated afterwards. Past exports and
@@ -115,7 +116,8 @@ an older build, the switch has to be changed with an approved SQL statement.
 
 ## Release governance
 **Minimum compatible release for a normal production rollback:** the first published build that contains the
-6G.12F.6A.2C hardening checkpoint (not merely `14becfc`). Record its publication here once it exists. Until a second such build is published, there is no normal
+6G.12F.6A.2D record-isolation checkpoint (not merely `14becfc` or `2d64a5e`, whose admin screen can save one prospect's
+draft onto another). Record its publication here once it exists. Until a second such build is published, there is no normal
 rollback target after 0015: fix forward.
 
 `a2a1401` and every earlier build are **emergency only**, because they do not fully enforce test-record reporting and

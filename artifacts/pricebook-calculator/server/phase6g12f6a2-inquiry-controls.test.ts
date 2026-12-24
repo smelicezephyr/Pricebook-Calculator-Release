@@ -334,7 +334,7 @@ for (const kind of CHANNELS) {
       assert.equal(repeated.is_test_record, true);
       assert.equal(repeated.duplicate_submission_count, original.duplicate_submission_count + 1);
       assert.equal(await total("notification_outbox"), outbox);
-      const held = (await api.get("/api/platform-admin/inquiries")).body.testSubmissions.find((s: any) => s.inquiry_id === original.id);
+      const held = (await api.get(`/api/platform-admin/inquiries/${original.id}/held-submissions`)).body.items[0];
       assert.equal(held.submission.requirements, "Genuine interest, please call");
       assert.equal(held.reviewed_at, null);
       const review = `/api/platform-admin/inquiries/${original.id}/test-submissions/${held.id}/review`;
@@ -509,12 +509,14 @@ test("held submissions stay listed and reviewable after classification removal, 
     await pool.query(
       `INSERT INTO inquiry_test_record_submissions (environment, inquiry_id, submission, reviewed_at)
        SELECT 'development', $1, '{}'::jsonb, CASE WHEN n > 250 THEN now() END FROM generate_series(1, 500) n`, [row.id]);
-    const list = (await api.get("/api/platform-admin/inquiries")).body.testSubmissions.filter((s: any) => s.inquiry_id === row.id);
-    assert.equal(list.filter((s: any) => !s.reviewed_at).length, 251);
-    assert.equal(list.filter((s: any) => s.reviewed_at).length, 200);
-    const oldest = list.filter((s: any) => !s.reviewed_at).at(-1);
-    assert.deepEqual([oldest.business_email, oldest.is_test_record], ["held@example.invalid", false]);
-    assert.ok(oldest.submission.firstName, "the genuine submission is the oldest and still listed");
+    const counts = (await api.get(`/api/platform-admin/inquiries/${row.id}`)).body.heldSubmissions;
+    assert.deepEqual(counts, { pending: 251, reviewed: 250 });
+    const summary = (await api.get("/api/platform-admin/inquiries/held-submissions")).body;
+    assert.equal(summary.total, 251);
+    assert.equal(summary.items[0].is_test_record, false);
+    const oldest = (await api.get(`/api/platform-admin/inquiries/${row.id}/held-submissions`)).body.items[0];
+    assert.equal(oldest.id, summary.items[0].id);
+    assert.ok(oldest.submission.firstName, "the genuine submission is the oldest and still reachable");
     const found = (await api.get("/api/platform-admin/inquiries?view=all&q=held%40example.invalid")).body.inquiries;
     assert.ok(found.some((i: any) => i.id === row.id));
     const review = await api.send(`/api/platform-admin/inquiries/${row.id}/test-submissions/${oldest.id}/review`,

@@ -435,6 +435,10 @@ export type InquiryEnvironment = "development" | "production";
 /** Current disclosure version, for all inquiry types and for owner-recorded reconsent. */
 export const PUBLIC_WAITLIST_DISCLOSURE_VERSION = INQUIRY_DISCLOSURE_VERSION;
 export const PRODUCTION_WAITLIST_OPEN_PHRASE = "OPEN PRODUCTION PUBLIC WAITLIST" as const;
+export const HELD_PENDING_PAGE_SIZE = 20;
+export const HELD_DETAIL_PAGE_SIZE = 10;
+const positiveRecordId = (value: unknown) => (/^[1-9]\d{0,8}$/.test(String(value)) ? Number(value) : null);
+const positivePage = (value: unknown) => positiveRecordId(value) ?? 1;
 export const PRODUCTION_CANONICAL_INQUIRY_HOST = "pricebook-calc.com" as const;
 
 export type PublicInquiryRateLimitMode = "trusted_proxy" | "ip_independent";
@@ -2863,6 +2867,85 @@ export function registerSalesInquiries(app: Express) {
     };
   }
 
+  async function inquiryRowSelection() {
+    const governanceReady = await getInquiryGovernanceReady();
+    const testCols = governanceReady
+      ? ", is_test_record, test_classified_at, test_classified_by_name, test_classification_reason"
+      : "";
+    const privacySchema = await getProspectPrivacySchema();
+    const privacySchemaReady = privacySchema.state === "complete";
+    const consentLifecycleReady = await getConsentLifecycleReady();
+    const lifecycleCols = consentLifecycleReady ? ", inquiry_reopened_at, marketing_reconsented_at, email_corrected_at" : "";
+    const privacySelectCols = privacySchema.storageReady
+      ? `, original_marketing_consent, marketing_consent_withdrawn_at,
+                   marketing_consent_withdrawn_by_user_id, marketing_consent_withdrawn_by_name,
+                   marketing_consent_withdrawal_reason, inquiry_withdrawn_at, inquiry_withdrawal_effective_at,
+                   inquiry_withdrawn_by_name, inquiry_withdrawal_verification_method, inquiry_withdrawal_reason`
+      : ``;
+    const columns = `id, environment, inquiry_type, status, first_name, last_name, business_email,
+                    company_name, job_title, company_website, tenant_count_label,
+                    current_client_tenants, anticipated_client_tenants, estimated_monthly_cents,
+                    annual_revenue_range, requirements, internal_notes,
+                    interested_plan_id, preferred_interval, additional_pro_tenants,
+                    contact_consent, marketing_consent, consent_recorded_at, disclosure_version,
+                    duplicate_submission_count, last_duplicate_at,
+                    qualification_status, campaign_id, campaign_version_id,
+                    linked_workspace_id, linked_subscription_id, created_at, updated_at${privacySelectCols}${lifecycleCols}${testCols}`;
+    return { columns, governanceReady, privacySchema, privacySchemaReady, consentLifecycleReady };
+  }
+
+  async function decorateInquiryRows(
+    environment: InquiryEnvironment,
+    rawRows: any[],
+    privacySchema: Awaited<ReturnType<typeof getProspectPrivacySchema>>,
+    consentLifecycleReady: boolean,
+  ) {
+    const suppressedHashes = new Set<string>(
+      privacySchema.hasSuppressionTable
+        ? (await pool.query(
+            `SELECT email_hash FROM marketing_consent_suppressions WHERE environment = $1 AND reconsented_at IS NULL`,
+            [environment],
+          )).rows.map((r) => r.email_hash)
+        : [],
+    );
+    // Addresses that were corrected and still await their own affirmative consent.
+    const awaitingConsentHashes = new Set<string>(
+      consentLifecycleReady
+        ? (await pool.query(
+            `SELECT business_email FROM sales_inquiries
+              WHERE environment = $1 AND email_corrected_at IS NOT NULL AND marketing_reconsented_at IS NULL`,
+            [environment],
+          )).rows.map((r) => marketingSuppressionEmailHash(r.business_email))
+        : [],
+    );
+    return rawRows.map((raw) => {
+      const withdrawn = isInquiryCurrentlyWithdrawn(raw);
+      const row = {
+        ...raw,
+        inquiry_is_withdrawn: withdrawn,
+        marketing_suppressed: suppressedHashes.has(marketingSuppressionEmailHash(raw.business_email)),
+        marketing_consent_required: raw.marketing_consent !== true &&
+          !suppressedHashes.has(marketingSuppressionEmailHash(raw.business_email)) &&
+          awaitingConsentHashes.has(marketingSuppressionEmailHash(raw.business_email)),
+      };
+      if (row.inquiry_type === "founding_customer") {
+        const stage = normalizeFoundingStage(row.qualification_status, row.status);
+        return {
+          ...row,
+          acquisition_stage: stage,
+          acquisition_stage_label: FOUNDING_STAGE_LABELS[stage],
+          allowed_next_stages: withdrawn || raw.is_test_record ? [] : FOUNDING_TRANSITIONS[stage],
+        };
+      }
+      return {
+        ...row,
+        acquisition_stage: null,
+        acquisition_stage_label: null,
+        allowed_next_stages: [],
+      };
+    });
+  }
+
   // Platform Super Admin: Environment-scoped Sales & Waitlist listing with combined filters, pipeline metrics & availability
   app.get("/api/platform-admin/inquiries", requireSuperAdmin, async (req, res) => {
     try {
@@ -2878,36 +2961,15 @@ export function registerSalesInquiries(app: Express) {
         q: req.query.q,
         view: req.query.view,
       });
-      const governanceReady = await getInquiryGovernanceReady();
-      const testCols = governanceReady
-        ? ", is_test_record, test_classified_at, test_classified_by_name, test_classification_reason"
-        : "";
-
-      const privacySchema = await getProspectPrivacySchema();
-      const privacySchemaReady = privacySchema.state === "complete";
-      const consentLifecycleReady = await getConsentLifecycleReady();
-      const lifecycleCols = consentLifecycleReady ? ", inquiry_reopened_at, marketing_reconsented_at, email_corrected_at" : "";
-      const privacySelectCols = privacySchema.storageReady
-        ? `, original_marketing_consent, marketing_consent_withdrawn_at,
-                     marketing_consent_withdrawn_by_user_id, marketing_consent_withdrawn_by_name,
-                     marketing_consent_withdrawal_reason, inquiry_withdrawn_at, inquiry_withdrawal_effective_at,
-                     inquiry_withdrawn_by_name, inquiry_withdrawal_verification_method, inquiry_withdrawal_reason`
-        : ``;
+      const { columns, governanceReady, privacySchema, privacySchemaReady, consentLifecycleReady } =
+        await inquiryRowSelection();
 
       const [rowsRes, auditRes, countsRes, stageRowsRes, enrollmentsRes, availability, availabilityAuditRes, privacyReqRes] =
         await Promise.all([
           pool.query(
-            `SELECT id, environment, inquiry_type, status, first_name, last_name, business_email,
-                    company_name, job_title, company_website, tenant_count_label,
-                    current_client_tenants, anticipated_client_tenants, estimated_monthly_cents,
-                    annual_revenue_range, requirements, internal_notes,
-                    interested_plan_id, preferred_interval, additional_pro_tenants,
-                    contact_consent, marketing_consent, consent_recorded_at, disclosure_version,
-                    duplicate_submission_count, last_duplicate_at,
-                    qualification_status, campaign_id, campaign_version_id,
-                    linked_workspace_id, linked_subscription_id, created_at, updated_at${privacySelectCols}${lifecycleCols}${testCols}
+            `SELECT ${columns}
                FROM sales_inquiries
-               ${clause}
+              ${clause}
               ORDER BY created_at DESC
               LIMIT 200`,
             params,
@@ -2983,50 +3045,7 @@ export function registerSalesInquiries(app: Express) {
         else if (s === "withdrawn") stageCounts.withdrawn++;
       }
 
-      const suppressedHashes = new Set<string>(
-        privacySchema.hasSuppressionTable
-          ? (await pool.query(
-              `SELECT email_hash FROM marketing_consent_suppressions WHERE environment = $1 AND reconsented_at IS NULL`,
-              [environment],
-            )).rows.map((r) => r.email_hash)
-          : [],
-      );
-      // Addresses that were corrected and still await their own affirmative consent.
-      const awaitingConsentHashes = new Set<string>(
-        consentLifecycleReady
-          ? (await pool.query(
-              `SELECT business_email FROM sales_inquiries
-                WHERE environment = $1 AND email_corrected_at IS NOT NULL AND marketing_reconsented_at IS NULL`,
-              [environment],
-            )).rows.map((r) => marketingSuppressionEmailHash(r.business_email))
-          : [],
-      );
-      const enrichedInquiries = rowsRes.rows.map((raw) => {
-        const withdrawn = isInquiryCurrentlyWithdrawn(raw);
-        const row = {
-          ...raw,
-          inquiry_is_withdrawn: withdrawn,
-          marketing_suppressed: suppressedHashes.has(marketingSuppressionEmailHash(raw.business_email)),
-          marketing_consent_required: raw.marketing_consent !== true &&
-            !suppressedHashes.has(marketingSuppressionEmailHash(raw.business_email)) &&
-            awaitingConsentHashes.has(marketingSuppressionEmailHash(raw.business_email)),
-        };
-        if (row.inquiry_type === "founding_customer") {
-          const stage = normalizeFoundingStage(row.qualification_status, row.status);
-          return {
-            ...row,
-            acquisition_stage: stage,
-            acquisition_stage_label: FOUNDING_STAGE_LABELS[stage],
-            allowed_next_stages: withdrawn || raw.is_test_record ? [] : FOUNDING_TRANSITIONS[stage],
-          };
-        }
-        return {
-          ...row,
-          acquisition_stage: null,
-          acquisition_stage_label: null,
-          allowed_next_stages: [],
-        };
-      });
+      const enrichedInquiries = await decorateInquiryRows(environment, rowsRes.rows, privacySchema, consentLifecycleReady);
 
       const { channels, history: channelHistory } = await describeInquiryChannels(environment, availability);
       const { rows: [testCount] } = await pool.query(
@@ -3036,19 +3055,6 @@ export function registerSalesInquiries(app: Express) {
             `SELECT id, inquiry_id, action, actor_name, reason, created_at FROM inquiry_test_classification_events
               WHERE environment = $1 ORDER BY id DESC LIMIT 500`, [environment])).rows
         : [];
-      // Every unreviewed submission is returned, with no cap and whether or not the record is still classified.
-      const testSubmissions = governanceReady
-        ? (await pool.query(
-            `SELECT h.id, h.inquiry_id, h.submission, h.submitted_at, h.reviewed_at, h.reviewed_by_name, h.review_note,
-                    i.company_name, i.business_email, i.is_test_record
-               FROM inquiry_test_record_submissions h JOIN sales_inquiries i ON i.id = h.inquiry_id
-              WHERE h.environment = $1
-                AND (h.reviewed_at IS NULL OR h.id IN (
-                  SELECT id FROM inquiry_test_record_submissions
-                   WHERE environment = $1 AND reviewed_at IS NOT NULL ORDER BY id DESC LIMIT 200))
-              ORDER BY (h.reviewed_at IS NULL) DESC, h.id DESC`, [environment])).rows
-        : [];
-
       const c = countsRes.rows[0] ?? { total: 0, founding_customer: 0, enterprise: 0, consultant_partner: 0 };
       const isOwner = Boolean(req.user?.isPlatformOwner);
       const inquiryProtection = isOwner ? await getInquiryProtectionSummary(environment) : null;
@@ -3071,7 +3077,6 @@ export function registerSalesInquiries(app: Express) {
         inquiryGovernanceReady: governanceReady,
         testRecordCount: Number(testCount.n),
         testHistory,
-        testSubmissions,
         counts: {
           total: Number(c.total ?? 0),
           foundingCustomer: Number(c.founding_customer ?? 0),
@@ -3085,6 +3090,107 @@ export function registerSalesInquiries(app: Express) {
       });
     } catch {
       return res.status(500).json({ message: "Unable to load Sales & Partnerships inquiries." });
+    }
+  });
+
+  // Repeat submissions awaiting review: summaries only, paged, with no overall cap. Contents and addresses
+  // are not returned here.
+  app.get("/api/platform-admin/inquiries/held-submissions", requireSuperAdmin, async (req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      const environment = resolveInquiryEnvironment();
+      const page = positivePage(req.query.page);
+      const pageSize = HELD_PENDING_PAGE_SIZE;
+      if (!(await getInquiryGovernanceReady())) return res.json({ environment, total: 0, page, pageSize, items: [] });
+      const { rows: [count] } = await pool.query(
+        `SELECT COUNT(*)::int AS n FROM inquiry_test_record_submissions WHERE environment = $1 AND reviewed_at IS NULL`,
+        [environment]);
+      const { rows: items } = await pool.query(
+        `SELECT h.id, h.inquiry_id, h.submitted_at, i.company_name, i.is_test_record
+           FROM inquiry_test_record_submissions h
+           JOIN sales_inquiries i ON i.id = h.inquiry_id AND i.environment = h.environment
+          WHERE h.environment = $1 AND h.reviewed_at IS NULL
+          ORDER BY h.id
+          LIMIT $2 OFFSET $3`,
+        [environment, pageSize, (page - 1) * pageSize]);
+      return res.json({ environment, total: count.n, page, pageSize, items });
+    } catch {
+      return res.status(500).json({ message: "Unable to load repeat submissions." });
+    }
+  });
+
+  // One record by ID, whatever the list's filters, view, search or row limit.
+  app.get("/api/platform-admin/inquiries/:id", requireSuperAdmin, async (req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      const environment = resolveInquiryEnvironment();
+      const id = positiveRecordId(req.params.id);
+      if (!id) return res.status(400).json({ code: "invalid_inquiry_id", message: "Invalid inquiry reference." });
+      const { columns, governanceReady, privacySchema, consentLifecycleReady } = await inquiryRowSelection();
+      const { rows } = await pool.query(
+        `SELECT ${columns} FROM sales_inquiries WHERE id = $1 AND environment = $2`, [id, environment]);
+      if (!rows.length) {
+        return res.status(404).json({ code: "inquiry_not_found", message: "Inquiry not found in this environment." });
+      }
+      const [inquiry] = await decorateInquiryRows(environment, rows, privacySchema, consentLifecycleReady);
+      const { rows: audit } = await pool.query(
+        `SELECT id, inquiry_id, environment, actor_user_id, actor_name, previous_status, new_status, note, created_at
+           FROM sales_inquiry_audit WHERE environment = $1 AND inquiry_id = $2
+          ORDER BY created_at, id`, [environment, id]);
+      const privacyRequests = privacySchema.storageReady
+        ? (await pool.query(
+            `SELECT id, inquiry_id, environment, request_type, status, requested_at,
+                    completed_at, actor_user_id, actor_name, reason, fulfillment_evidence, created_at, updated_at
+               FROM prospect_privacy_requests WHERE environment = $1 AND inquiry_id = $2
+              ORDER BY created_at DESC, id DESC`, [environment, id])).rows
+        : [];
+      const testHistory = governanceReady
+        ? (await pool.query(
+            `SELECT id, inquiry_id, action, actor_name, reason, created_at FROM inquiry_test_classification_events
+              WHERE environment = $1 AND inquiry_id = $2 ORDER BY id DESC`, [environment, id])).rows
+        : [];
+      const heldSubmissions = governanceReady
+        ? (await pool.query(
+            `SELECT COUNT(*) FILTER (WHERE reviewed_at IS NULL)::int AS pending,
+                    COUNT(*) FILTER (WHERE reviewed_at IS NOT NULL)::int AS reviewed
+               FROM inquiry_test_record_submissions WHERE environment = $1 AND inquiry_id = $2`, [environment, id])).rows[0]
+        : { pending: 0, reviewed: 0 };
+      return res.json({ environment, inquiry, audit, privacyRequests, testHistory, heldSubmissions });
+    } catch {
+      return res.status(500).json({ message: "Unable to load this inquiry." });
+    }
+  });
+
+  // Submitted contents, a page at a time, for the Platform Owner who reviews them and answers privacy requests.
+  app.get("/api/platform-admin/inquiries/:id/held-submissions", requireSuperAdmin, async (req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      if (!req.user?.isPlatformOwner) {
+        return res.status(403).json({ code: "platform_owner_required", message: "Only the Platform Owner can view submitted contents." });
+      }
+      const environment = resolveInquiryEnvironment();
+      const id = positiveRecordId(req.params.id);
+      if (!id) return res.status(400).json({ code: "invalid_inquiry_id", message: "Invalid inquiry reference." });
+      const page = positivePage(req.query.page);
+      const pageSize = HELD_DETAIL_PAGE_SIZE;
+      const { rowCount } = await pool.query(`SELECT 1 FROM sales_inquiries WHERE id = $1 AND environment = $2`, [id, environment]);
+      if (!rowCount) {
+        return res.status(404).json({ code: "inquiry_not_found", message: "Inquiry not found in this environment." });
+      }
+      if (!(await getInquiryGovernanceReady())) return res.json({ environment, total: 0, page, pageSize, items: [] });
+      const { rows: [count] } = await pool.query(
+        `SELECT COUNT(*)::int AS n FROM inquiry_test_record_submissions WHERE environment = $1 AND inquiry_id = $2`,
+        [environment, id]);
+      // Unreviewed first (oldest first), then reviewed (newest first).
+      const { rows: items } = await pool.query(
+        `SELECT id, inquiry_id, submission, submitted_at, reviewed_at, reviewed_by_name, review_note
+           FROM inquiry_test_record_submissions WHERE environment = $1 AND inquiry_id = $2
+          ORDER BY (reviewed_at IS NOT NULL), CASE WHEN reviewed_at IS NULL THEN id ELSE -id END
+          LIMIT $3 OFFSET $4`,
+        [environment, id, pageSize, (page - 1) * pageSize]);
+      return res.json({ environment, total: count.n, page, pageSize, items });
+    } catch {
+      return res.status(500).json({ message: "Unable to load repeat submissions." });
     }
   });
 

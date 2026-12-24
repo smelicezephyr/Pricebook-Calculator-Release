@@ -1,18 +1,17 @@
 import { useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { FlaskConical } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { errorText, paSend } from "@/lib/platformAdmin";
+import { errorText, paGet, paSend } from "@/lib/platformAdmin";
 
 export interface TestHistoryEntry {
   id: number; inquiry_id: number; action: "classified" | "removed"; actor_name: string | null; reason: string; created_at: string;
 }
-export interface HeldSubmission {
-  id: number; inquiry_id: number; submission: Record<string, unknown>; submitted_at: string;
+interface HeldSubmission {
+  id: number; submission: Record<string, unknown>; submitted_at: string;
   reviewed_at: string | null; reviewed_by_name: string | null; review_note: string | null;
-  company_name: string; business_email: string; is_test_record: boolean;
 }
 interface Inquiry {
   id: number; is_test_record?: boolean; test_classified_at?: string | null;
@@ -24,40 +23,12 @@ interface Props {
   canManage: boolean;
   ready: boolean;
   history: TestHistoryEntry[];
-  submissions: HeldSubmission[];
+  heldCounts: { pending: number; reviewed: number };
 }
 
 export const TEST_EXCLUSION_TEXT =
   "Excluded from commercial lists, totals, reports, exports, marketing, promotions, invitations and sales email. " +
   "Its history, consent evidence and privacy handling are unchanged.";
-
-/** Lists every unreviewed repeat submission, including those whose record is no longer classified. */
-export function HeldSubmissionAlert({ submissions, onOpen }: {
-  submissions: HeldSubmission[];
-  onOpen: (submission: HeldSubmission) => void;
-}) {
-  const pending = submissions.filter((s) => !s.reviewed_at);
-  if (!pending.length) return null;
-  return (
-    <div className="space-y-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950" role="status" data-testid="held-submission-banner">
-      <p className="font-semibold">
-        {pending.length === 1 ? "1 repeat submission needs your review." : `${pending.length} repeat submissions need your review.`}
-      </p>
-      <ul className="max-h-40 space-y-1 overflow-y-auto">
-        {pending.map((s) => (
-          <li key={s.id} className="flex flex-wrap items-center gap-2">
-            <span className="min-w-0 break-words">
-              #{s.inquiry_id} {s.company_name} · {when(s.submitted_at)} · {s.is_test_record ? "test record" : "classification removed"}
-            </span>
-            <Button type="button" size="sm" variant="outline" className="h-7 text-xs" onClick={() => onOpen(s)}>
-              Open record
-            </Button>
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
 
 export function TestRecordBadge() {
   return (
@@ -76,7 +47,7 @@ const FIELD_LABELS: Record<string, string> = {
   acknowledgedDisclosureVersion: "Disclosure version",
 };
 
-export default function TestRecordSection({ inquiry, environment, canManage, ready, history, submissions }: Props) {
+export default function TestRecordSection({ inquiry, environment, canManage, ready, history, heldCounts }: Props) {
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const [reason, setReason] = useState("");
@@ -84,6 +55,16 @@ export default function TestRecordSection({ inquiry, environment, canManage, rea
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const isTest = Boolean(inquiry.is_test_record);
+  const [page, setPage] = useState(1);
+  const heldTotal = heldCounts.pending + heldCounts.reviewed;
+  // Contents are loaded a page at a time, and only for the Platform Owner who can act on them.
+  const held = useQuery({
+    queryKey: ["platform-admin", "inquiries", "held", environment, inquiry.id, page],
+    queryFn: () => paGet<{ total: number; pageSize: number; items: HeldSubmission[] }>(`/inquiries/${inquiry.id}/held-submissions?page=${page}`),
+    enabled: canManage && heldTotal > 0,
+    gcTime: 0,
+  });
+  const pages = held.data ? Math.max(1, Math.ceil(held.data.total / held.data.pageSize)) : 1;
   const refresh = () => qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
 
   const run = async (path: string, body: Record<string, unknown>) => {
@@ -115,7 +96,14 @@ export default function TestRecordSection({ inquiry, environment, canManage, rea
       ) : (
         <p className="text-muted-foreground">This is a commercial record.</p>
       )}
-      {submissions.map((s) => (
+      {!canManage && heldTotal > 0 && (
+        <p className="rounded-md border border-amber-300 bg-amber-50 p-2 text-amber-950" data-testid="held-submission-restricted">
+          Repeat submissions: {heldCounts.pending} awaiting review, {heldCounts.reviewed} reviewed. Only the Platform Owner can view and review them.
+        </p>
+      )}
+      {canManage && heldTotal > 0 && held.isLoading && <p>Loading repeat submissions…</p>}
+      {held.error && <p role="alert" className="font-medium text-red-700">{errorText(held.error)}</p>}
+      {held.data?.items.map((s) => (
         <div key={s.id} className="space-y-1 rounded-md border border-amber-300 bg-amber-50 p-2 text-amber-950" data-testid="held-submission">
           <p className="font-semibold">
             {s.reviewed_at ? `Later submission, reviewed by ${s.reviewed_by_name}` : "New submission to review"} · {when(s.submitted_at)}
@@ -134,19 +122,24 @@ export default function TestRecordSection({ inquiry, environment, canManage, rea
                   ? "If it is genuine interest, remove the test classification or contact them."
                   : "The record is now commercial. If it is genuine interest, contact them."}
               </p>
-              {canManage && (
-                <Button type="button" size="sm" variant="outline" disabled={busy}
-                  onClick={() => {
-                    const note = window.prompt("Review note (at least 5 characters)");
-                    if (note) void run(`/test-submissions/${s.id}/review`, { reason: note });
-                  }}>
-                  Mark reviewed
-                </Button>
-              )}
+              <Button type="button" size="sm" variant="outline" disabled={busy}
+                onClick={() => {
+                  const note = window.prompt("Review note (at least 5 characters)");
+                  if (note) void run(`/test-submissions/${s.id}/review`, { reason: note });
+                }}>
+                Mark reviewed
+              </Button>
             </>
           )}
         </div>
       ))}
+      {canManage && pages > 1 && (
+        <div className="flex items-center gap-2">
+          <Button type="button" size="sm" variant="ghost" disabled={page <= 1} onClick={() => setPage(page - 1)}>Previous page</Button>
+          <span>Page {page} of {pages}</span>
+          <Button type="button" size="sm" variant="ghost" disabled={page >= pages} onClick={() => setPage(page + 1)}>Next page</Button>
+        </div>
+      )}
       {history.length > 0 && (
         <div className="space-y-0.5 text-[11px] text-muted-foreground">
           <p className="font-semibold uppercase tracking-wide">Classification history</p>

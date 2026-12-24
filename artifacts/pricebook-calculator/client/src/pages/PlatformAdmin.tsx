@@ -25,6 +25,7 @@ import { paGet, paSend, qs, errorText, fmtDate, PlatformApiError, type ListEnvel
 import clsx from "clsx";
 import BillingAdminPanel from "@/components/billing/BillingAdminPanel";
 import SalesPartnershipsPanel from "@/components/platform/SalesPartnershipsPanel";
+import { confirmDiscardUnsaved } from "@/lib/unsavedChanges";
 import PromotionalCampaignsPanel from "@/components/platform/PromotionalCampaignsPanel";
 import NotificationsAdminPanel from "@/components/platform/NotificationsAdminPanel";
 import {
@@ -1502,6 +1503,7 @@ export default function PlatformAdmin() {
                 key={item.id}
                 type="button"
                 onClick={() => {
+                  if (item.id !== section && !confirmDiscardUnsaved()) return;
                   setSection(item.id);
                   onSelect?.();
                 }}
@@ -1584,6 +1586,7 @@ export default function PlatformAdmin() {
                     href="/"
                     className="flex items-center justify-center rounded-lg p-2 text-slate-300 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
                     aria-label="Back to app"
+                    onClick={(event) => { if (!confirmDiscardUnsaved()) event.preventDefault(); }}
                     data-testid="link-back-to-app"
                   >
                     <ArrowLeft size={16} />
@@ -1595,6 +1598,7 @@ export default function PlatformAdmin() {
               <Link
                 href="/"
                 className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-300 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                onClick={(event) => { if (!confirmDiscardUnsaved()) event.preventDefault(); }}
                 data-testid="link-back-to-app"
               >
                 <ArrowLeft size={15} />
@@ -1620,7 +1624,10 @@ export default function PlatformAdmin() {
             <div className="border-t border-slate-800 p-3">
               <Link
                 href="/"
-                onClick={() => setMobileNavOpen(false)}
+                onClick={(event) => {
+                  if (!confirmDiscardUnsaved()) return event.preventDefault();
+                  setMobileNavOpen(false);
+                }}
                 className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-300 hover:bg-white/10 hover:text-white"
               >
                 <ArrowLeft size={15} />
