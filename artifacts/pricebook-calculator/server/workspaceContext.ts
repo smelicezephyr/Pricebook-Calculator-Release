@@ -4,11 +4,12 @@
  * `expectedWorkspaceId` is what the browser was showing. It is only compared with the workspace the server
  * resolved from the session: it never selects a workspace, grants access or replaces an authorization check.
  *
- * To protect another mutation: keep its existing authorization, call requireExpectedWorkspace before any
- * write, and send it from the browser with workspaceMutation (client/src/lib/workspaceContext.ts). Changes
- * that must see current membership run inside asWorkspaceAdmin.
+ * requireWorkspaceContext applies this to every workspace request, reads included, so a new route is protected
+ * without doing anything. The browser states the workspace the page was loaded for (the X-Expected-Workspace
+ * header; see client/src/lib/workspaceContext.ts). Routes that keep their own check call
+ * requireExpectedWorkspace, and changes that must see current membership run inside asWorkspaceAdmin.
  */
-import type { Response } from "express";
+import type { RequestHandler, Response } from "express";
 import type { PoolClient } from "pg";
 import { z } from "zod";
 import { pool } from "./db";
@@ -28,6 +29,37 @@ export function requireExpectedWorkspace(res: Response, body: unknown, activeWor
   }
   return true;
 }
+
+export const WORKSPACE_HEADER = "x-expected-workspace";
+
+/**
+ * Requests that do not act on the session's current workspace. Paths are relative to /api. Routes mounted
+ * before the guard (provider webhooks, platform administration, invitation links) never reach it.
+ */
+export const WORKSPACE_CONTEXT_EXEMPT: ReadonlyArray<{ method: string; path: RegExp; reason: string }> = [
+  { method: "GET", path: /^\/auth\/me$/, reason: "How the page learns which workspace it is showing." },
+  { method: "GET", path: /^\/version$/, reason: "Build identifier; no workspace data." },
+  { method: "*", path: /^\/public\//, reason: "Public pricing and inquiries; no workspace data." },
+  { method: "*", path: /^\/__clerk(\/|$)/, reason: "Identity provider proxy." },
+  { method: "GET", path: /^\/billing\/csrf$/, reason: "Session token needed to switch workspaces from any tab." },
+  { method: "POST", path: /^\/billing\/workspaces\/switch$/, reason: "Names its destination and checks membership of it." },
+  { method: "POST", path: /^\/billing\/workspaces$/, reason: "Creates a new workspace; changes no existing one." },
+];
+
+/** Mount on /api straight after attachWorkspace, before anything that reads or changes workspace data. */
+export const requireWorkspaceContext: RequestHandler = (req, res, next) => {
+  if (!req.workspace) return next(); // Nothing to mix up; the access checks that follow refuse the request.
+  const method = req.method === "HEAD" ? "GET" : req.method;
+  if (WORKSPACE_CONTEXT_EXEMPT.some((e) => (e.method === "*" || e.method === method) && e.path.test(req.path))) return next();
+  const stated = [req.get(WORKSPACE_HEADER), req.query.expectedWorkspaceId, req.body?.expectedWorkspaceId]
+    .filter((value) => value !== undefined);
+  // Every statement present must be the session's workspace; none at all is refused.
+  for (const value of stated.length ? stated : [undefined]) {
+    const expectedWorkspaceId = typeof value === "string" && /^[1-9]\d{0,9}$/.test(value) ? Number(value) : value;
+    if (!requireExpectedWorkspace(res, { expectedWorkspaceId }, req.workspace.id, "Your active workspace changed, so nothing was changed.")) return;
+  }
+  next();
+};
 
 export class WorkspaceActionError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }

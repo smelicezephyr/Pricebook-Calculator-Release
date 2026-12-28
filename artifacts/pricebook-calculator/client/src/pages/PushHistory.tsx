@@ -1,3 +1,4 @@
+import { pageWorkspaceId } from "@/lib/workspaceContext";
 import { useState, useEffect, useRef, useMemo } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useTenants } from "@/hooks/use-tenants";
@@ -158,7 +159,7 @@ export default function PushHistoryPage() {
     for (const item of inProgressItems) {
       if (!currentSources.has(item.tenantId)) {
         const tenantId = item.tenantId;
-        const eventSource = new EventSource(`/api/servicetitan/${tenantId}/push/progress`);
+        const eventSource = new EventSource(`/api/servicetitan/${tenantId}/push/progress?expectedWorkspaceId=${pageWorkspaceId()}`);
         
         eventSource.onmessage = (event) => {
           try {

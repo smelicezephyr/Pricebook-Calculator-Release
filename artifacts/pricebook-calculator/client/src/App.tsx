@@ -1,3 +1,5 @@
+import WorkspaceChangeGate from "@/components/WorkspaceChangeGate";
+import { resetPageWorkspace } from "@/lib/workspaceContext";
 import { Switch, Route, useLocation, Redirect } from "wouter";
 import { Router as WouterRouter } from "wouter";
 import { ClerkProvider, SignIn, SignUp, useAuth as useClerkAuth } from "@clerk/react";
@@ -350,6 +352,7 @@ function SessionProviders() {
     if (!isLoaded) return;
     // No cached workspace data or calculator state survives an identity change.
     queryClient.clear();
+    resetPageWorkspace();
     setReadyIdentity(identity);
   }, [identity, isLoaded]);
 
@@ -364,6 +367,7 @@ function SessionProviders() {
             <VersionCheck />
             <CustomerPreviewIndicator />
             <Toaster />
+            <WorkspaceChangeGate />
             <Router />
           </CalculatorProvider>
         </AuthProvider>

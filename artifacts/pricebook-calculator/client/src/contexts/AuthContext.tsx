@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { observeSessionWorkspace } from "@/lib/workspaceContext";
 import type { Entitlements } from "@shared/billing";
 
 const AUTH_MARKER_KEY = "pricebookcalc.authenticated";
@@ -60,6 +61,7 @@ interface AuthContextType {
 const AuthContext = createContext<AuthContextType | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
+  const queryClient = useQueryClient();
   const { data: user, isLoading, error } = useQuery<CurrentUser | null>({
     queryKey: ["/api/auth/me"],
     refetchInterval: 30_000,
@@ -71,8 +73,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         throw new Error(body?.message || "We couldn't verify this account.");
       }
       if (!res.ok) throw new Error("Unable to check your sign-in session");
-      return res.json();
+      const session: CurrentUser = await res.json();
+      // A session on another workspace never replaces what this page is showing.
+      if (!observeSessionWorkspace(session.workspace?.id ?? null)) {
+        return queryClient.getQueryData<CurrentUser>(["/api/auth/me"]) ?? session;
+      }
+      return session;
     },
+    refetchOnWindowFocus: "always",
     staleTime: 60_000,
     retry: false,
   });

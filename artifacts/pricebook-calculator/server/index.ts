@@ -1,3 +1,4 @@
+import { requireWorkspaceContext } from "./workspaceContext";
 import { requestErrorHandler } from "./requestErrors";
 import { registerNotificationPreferenceRoutes } from "./notificationPreferences";
 import express, { type Request, Response, NextFunction } from "express";
@@ -194,6 +195,7 @@ app.use((req, res, next) => {
   registerStripeCatalogGovernance(app);
   registerNotificationRoutes(app);
   app.use("/api", attachWorkspace);
+  app.use("/api", requireWorkspaceContext);
   app.use("/api", (req, res, next) => {
     const publicApiPaths = new Set([
       "/version",
