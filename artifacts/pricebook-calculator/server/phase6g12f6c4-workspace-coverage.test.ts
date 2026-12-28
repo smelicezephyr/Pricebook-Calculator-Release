@@ -287,3 +287,64 @@ test("billing operations are refused from a stale tab before the provider or bil
   }
   assert.match(read("server/stripeBillingRoutes.ts"), /workspaceName:req\.workspace\.name/);
 });
+
+const teamOperations = (w: { t: number[] }, target: number) => [
+  ["POST", "/api/workspace/invitations", { email: "stale-invite@example.invalid" }],
+  ["POST", "/api/workspace/invitations/1/resend", {}],
+  ["DELETE", "/api/workspace/invitations/1", {}],
+  ["DELETE", `/api/workspace/members/${target}`, {}],
+  ["PATCH", `/api/admin/users/${target}/role`, { role: "everyone" }],
+  ["PATCH", `/api/admin/users/${target}/push-permission`, { pushPermission: "both" }],
+  ["PUT", `/api/admin/users/${target}/tenants`, { tenantIds: [] }],
+  ["DELETE", `/api/admin/users/${target}`, {}],
+  ["GET", "/api/workspace/team", undefined],
+  ["GET", "/api/admin/users", undefined],
+  ["GET", `/api/reporting/team?tenantId=${w.t[0]}`, undefined],
+] as Array<[string, string, object | undefined]>;
+
+test("team operations are refused from a stale tab, and team reports show this workspace's effective access", async () => {
+  const s = await scenario();
+  try {
+    await s.switchTo(s.a.id);
+    await s.switchTo(s.b.id);
+    const before = await s.snapshot();
+    for (const [method, url, body] of teamOperations(s.a, s.shared.id)) {
+      assert.equal((await s.send(method, url, s.a.id, body)).body.code, "workspace_context_changed", `${method} ${url}`);
+      assert.equal((await s.send(method, url, undefined, body)).body.code, "workspace_context_required", `${method} ${url}`);
+    }
+    assert.deepEqual(await s.snapshot(), before);
+
+    // The shared user holds a different role in each workspace; the account-wide one ("everyone") is never shown.
+    const report = async (w: { id: number; t: number[] }, tenant = 0) => {
+      await s.switchTo(w.id);
+      const res = await s.send("GET", `/api/reporting/team?tenantId=${w.t[tenant]}`, w.id);
+      assert.equal(res.status, 200);
+      return res.body.find((m: any) => m.id === s.shared.id);
+    };
+    const pick = (m: any) => m && [m.role, m.pushPermission, m.tenantAccess];
+    assert.deepEqual(pick(await report(s.a)), ["manager", "reprice_only", "assigned"]);
+    assert.equal(await report(s.a, 1), undefined, "not assigned to this tenant");
+    assert.deepEqual(pick(await report(s.b, 1)), ["user", "add_new_only", "assigned"]);
+    assert.equal(await report(s.b, 0), undefined);
+    assert.deepEqual(pick(await report(s.c)), ["admin", "both", "administrator"], "administrators have every tenant");
+    assert.equal((await s.send("GET", `/api/reporting/team?tenantId=${s.a.t[0]}`, s.c.id)).status, 403);
+
+    // Changing a role in one workspace leaves the others as they were.
+    const memberships = async () => (await pool.query(
+      "SELECT workspace_id, role, app_role, push_permission FROM workspace_memberships WHERE user_id = $1 ORDER BY workspace_id", [s.shared.id])).rows;
+    const [, inB, inC] = await memberships();
+    await s.switchTo(s.a.id);
+    assert.equal((await s.send("PATCH", `/api/admin/users/${s.shared.id}/role`, s.a.id, { role: "everyone" })).status, 200);
+    assert.deepEqual((await memberships()).slice(1), [inB, inC]);
+    assert.deepEqual(pick(await report(s.a)), ["everyone", "none", "assigned"]);
+
+    // Revoked and demoted: both take effect on the next request.
+    await s.switchTo(s.a.id);
+    await pool.query("UPDATE workspace_memberships SET role = 'member', app_role = 'user' WHERE workspace_id = $1 AND user_id = $2", [s.a.id, s.consultant.id]);
+    assert.equal((await s.send("PATCH", `/api/admin/users/${s.shared.id}/role`, s.a.id, { role: "admin" })).status, 403);
+    await pool.query("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", [s.a.id, s.consultant.id]);
+    assert.equal((await s.send("GET", "/api/admin/users", s.a.id)).body.code, "workspace_access_changed");
+    assert.equal((await s.send("GET", "/api/admin/users", s.a.id)).body.code, "workspace_context_changed");
+    assert.deepEqual(s.external, []);
+  } finally { await s.close(); }
+});

@@ -1,3 +1,4 @@
+import { workspaceMembers, workspaceRoleSql } from "./workspaceMembers";
 import { registerWorkspaceAdminActions } from "./workspaceAdminActions";
 import type { Express, Request, Response, NextFunction } from "express";
 import type { Server } from "http";
@@ -585,15 +586,9 @@ export async function registerRoutes(
           ORDER BY month_date ASC`,
           monthlyParams,
         ),
-        tenantFilterId !== undefined
-          ? pool.query(
-              `SELECT COUNT(DISTINCT u.id) AS active_users
-               FROM users u
-               JOIN user_tenant_access uta ON uta.user_id = u.id
-               WHERE u.role != 'everyone' AND uta.tenant_id = $1`,
-              [String(tenantFilterId)],
-            )
-          : pool.query(`SELECT COUNT(*) AS active_users FROM users WHERE role != 'everyone' AND id IN (SELECT user_id FROM workspace_memberships WHERE workspace_id = $1)`, [req.workspace!.id]),
+        workspaceMembers(req.workspace!.id, tenantFilterId).then((members) => ({
+          rows: [{ active_users: members.filter((member) => member.role !== "everyone").length }],
+        })),
         pool.query(
           `SELECT COALESCE(push_type, 'update') AS push_type, COUNT(*) AS cnt
            FROM push_history WHERE ${dateWhere}
@@ -606,9 +601,8 @@ export async function registerRoutes(
         ),
         pool.query(
           `SELECT le.id, le.user_name AS name, le.user_email AS email,
-                  COALESCE(u.role, 'everyone') AS role, le.created_at
+                  ${workspaceRoleSql("$1", "le.user_id")} AS role, le.created_at
            FROM login_events le
-           LEFT JOIN users u ON u.id = le.user_id
            ${loginWhere}
            ORDER BY le.created_at DESC LIMIT 30`,
           loginParams,
@@ -722,14 +716,14 @@ export async function registerRoutes(
       if (targetTenantId === undefined || !allowedIds.includes(targetTenantId)) {
         return res.json([]);
       }
-      const teamUsers = await storage.getUsersByTenant(targetTenantId, req.workspace!.id);
+      const teamUsers = await workspaceMembers(req.workspace!.id, targetTenantId);
       const teamUserIds = new Set(teamUsers.map(u => u.id));
       return res.json(events.filter(e => e.userId !== null && teamUserIds.has(e.userId)));
     }
 
     // Admin: apply tenant filter when one is selected
     if (tenantId !== undefined && !isNaN(tenantId)) {
-      const teamUsers = await storage.getUsersByTenant(tenantId, req.workspace!.id);
+      const teamUsers = await workspaceMembers(req.workspace!.id, tenantId);
       const teamUserIds = new Set(teamUsers.map(u => u.id));
       return res.json(events.filter(e => e.userId !== null && teamUserIds.has(e.userId)));
     }
@@ -748,15 +742,7 @@ export async function registerRoutes(
       if (!(await canAccessTenant(req, tenantId))) {
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
-      const teamUsers = await storage.getUsersByTenant(tenantId, req.workspace!.id);
-      res.json(teamUsers.map(u => ({
-        id: u.id,
-        name: u.name,
-        email: u.email,
-        avatarUrl: u.avatarUrl,
-        role: u.role,
-        pushPermission: u.pushPermission,
-      })));
+      res.json(await workspaceMembers(req.workspace!.id, tenantId));
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -771,7 +757,7 @@ export async function registerRoutes(
       if (!(await canAccessTenant(req, tenantId))) {
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
-      const teamUsers = await storage.getUsersByTenant(tenantId, req.workspace!.id);
+      const teamUsers = await workspaceMembers(req.workspace!.id, tenantId);
       const quotes = (await storage.getQuotes(req.workspace!.id)).filter((quote) => quote.tenantId === tenantId);
       const userMap = new Map(teamUsers.map(u => [u.id, u.name]));
       res.json(quotes.map(q => ({ ...q, userName: q.userId === null ? "Unknown" : userMap.get(q.userId) ?? "Unknown" })));

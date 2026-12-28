@@ -112,7 +112,6 @@ export interface IStorage {
   updateUserPushPermission(id: number, pushPermission: "both" | "reprice_only" | "add_new_only" | "none"): Promise<User>;
   deleteUser(id: number): Promise<void>;
   getUserTenantIds(userId: number, workspaceId: number): Promise<number[]>;
-  getUsersByTenant(tenantId: number, workspaceId: number): Promise<User[]>;
   getQuotesByUserIds(userIds: number[]): Promise<Quote[]>;
 
   // Login Events
@@ -824,17 +823,6 @@ export class DatabaseStorage implements IStorage {
       .innerJoin(tenants, eq(tenants.id, userTenantAccess.tenantId))
       .where(and(eq(userTenantAccess.userId, userId), eq(tenants.workspaceId, workspaceId)));
     return rows.map(r => r.tenantId);
-  }
-
-  async getUsersByTenant(tenantId: number, workspaceId: number): Promise<User[]> {
-    const rows = await db.select({ userId: userTenantAccess.userId }).from(userTenantAccess)
-      .innerJoin(tenants, eq(tenants.id, userTenantAccess.tenantId))
-      .where(and(eq(userTenantAccess.tenantId, tenantId), eq(tenants.workspaceId, workspaceId)));
-    const userIds = rows.map(r => r.userId);
-    if (userIds.length === 0) return [];
-    return await db.select().from(users)
-      .where(inArray(users.id, userIds))
-      .orderBy(asc(users.name));
   }
 
   async getQuotesByUserIds(userIds: number[]): Promise<Quote[]> {

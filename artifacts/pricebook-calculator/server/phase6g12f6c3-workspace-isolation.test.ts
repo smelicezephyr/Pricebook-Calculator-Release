@@ -10,6 +10,7 @@ import { pricingMode } from "./billingEnvironment";
 import { attachWorkspace } from "./workspaceAuth";
 import { registerRoutes } from "./routes";
 import { storage } from "./storage";
+import { workspaceMembers } from "./workspaceMembers";
 import { replaceWorkspaceTenantAccess } from "./workspaceAdminActions";
 
 async function makeUser(name: string) {
@@ -197,7 +198,7 @@ test("reads elsewhere never use another workspace's tenants", async () => {
   const { a, b, consultant, shared } = s;
   try {
     assert.deepEqual(await storage.getUserTenantIds(shared.id, a.id), [a.t[0]]);
-    assert.deepEqual(await storage.getUsersByTenant(b.t[0], a.id), []);
+    assert.deepEqual(await workspaceMembers(a.id, b.t[0]), []);
     // A manager in B who also holds assignments elsewhere reports on B only.
     const asManager = s.as(shared, b.id);
     assert.equal((await asManager("GET", `/api/admin/dashboard?tenantId=${a.t[0]}`)).status, 403);

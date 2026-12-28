@@ -17,7 +17,10 @@ type TeamMember = {
   avatarUrl: string | null;
   role: string;
   pushPermission: string;
+  tenantAccess: "administrator" | "assigned";
 };
+
+const PUSH_LABELS: Record<string, string> = { both: "Reprice and add", reprice_only: "Reprice only", add_new_only: "Add new only" };
 
 type TeamQuote = {
   id: number;
@@ -429,7 +432,11 @@ export default function AdminHistory() {
                           <p className="text-sm font-medium truncate">{member.name}</p>
                           <p className="text-xs text-muted-foreground truncate">{member.email}</p>
                         </div>
-                        <Badge variant="outline" className="text-xs capitalize shrink-0">{member.role}</Badge>
+                        <div className="flex flex-wrap justify-end gap-1.5 shrink-0">
+                          <Badge variant="outline" className="text-xs capitalize">{member.role}</Badge>
+                          <Badge variant="secondary" className="text-xs">{PUSH_LABELS[member.pushPermission] ?? "No push access"}</Badge>
+                          <Badge variant="secondary" className="text-xs">{member.tenantAccess === "administrator" ? "All tenants" : "Assigned"}</Badge>
+                        </div>
                       </div>
                     ))}
                   </div>
