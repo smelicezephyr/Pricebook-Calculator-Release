@@ -12,7 +12,14 @@ import { pool } from "./db";
 import { enforceWorkspaceSubscription, initializeBillingFoundation } from "./billingState";
 import { pricingMode } from "./billingEnvironment";
 import { attachWorkspace } from "./workspaceAuth";
-import { requireWorkspaceContext } from "./workspaceContext";
+import { requireWorkspaceContext, WORKSPACE_CONTEXT_EXEMPT } from "./workspaceContext";
+import { registerInvitationAcceptance, registerInvitationEntry } from "./invitationRoutes";
+import { registerBillingAdmin } from "./billingRoutes";
+import { registerPlatformAdmin } from "./platformAdmin";
+import { registerSalesInquiries } from "./salesInquiries";
+import { registerPromotionalCampaignRoutes } from "./promotionalCampaigns";
+import { registerStripeCatalogGovernance } from "./stripeCatalogGovernance";
+import { registerNotificationRoutes, registerResendWebhookRoute } from "./notificationService";
 import { registerWorkspaceTeam } from "./invitationRoutes";
 import { registerNotificationPreferenceRoutes } from "./notificationPreferences";
 import { registerCustomerBilling } from "./billingRoutes";
@@ -439,5 +446,163 @@ test("pricing, quote, location and push operations are refused from a stale tab;
         assert.deepEqual(only(after[table]), only(before[table]), `${w.name} ${table}`);
       }
     }
+  } finally { await s.close(); }
+});
+
+const onboardingOperations = [
+  ["GET", "/api/onboarding", undefined],
+  ["PATCH", "/api/onboarding/progress", { name: "Stale name", onboardingStep: 2 }],
+  ["PUT", "/api/onboarding/servicetitan", { appKey: "stale" }],
+  ["PUT", "/api/onboarding/tenants/1", { name: "Stale" }],
+  ["POST", "/api/onboarding/tenants/1/test-connection", {}],
+  ["POST", "/api/onboarding/tenants/1/tax-lookup", {}],
+  ["POST", "/api/onboarding/tenants/1/tax-confirm", {}],
+  ["POST", "/api/onboarding/tenants/1/tax-manual", {}],
+  ["POST", "/api/onboarding/complete", {}],
+] as Array<[string, string, object | undefined]>;
+
+test("onboarding steps stay with the workspace they were started in", async () => {
+  const s = await scenario();
+  try {
+    const owner = await makeUser("founder");
+    const [d, e] = await Promise.all(["Delta", "Echo"].map(async (name) => {
+      const { rows: [w] } = await pool.query("INSERT INTO workspaces (owner_user_id, name) VALUES ($1, $2) RETURNING id", [owner.id, name]);
+      await join(w.id, owner.id, "owner", "admin", "both");
+      await pool.query(
+        `INSERT INTO billing_workspace_subscriptions (workspace_id, plan_id, status, stripe_mode, stripe_verified_at, paid_through, contracted_pricing)
+         VALUES ($1, 'business', 'active', $2, now(), now() + interval '1 day', $3)`,
+        [w.id, pricingMode(), JSON.stringify({ includedSeats: 5, includedTenants: 2 })]);
+      return w.id as number;
+    }));
+    s.as(owner);
+    await s.switchTo(d);
+    await s.switchTo(e);
+    const before = await s.snapshot();
+    for (const [method, url, body] of onboardingOperations) {
+      assert.equal((await s.send(method, url, d, body)).body.code, "workspace_context_changed", `${method} ${url}`);
+      assert.equal((await s.send(method, url, undefined, body)).body.code, "workspace_context_required", `${method} ${url}`);
+    }
+    assert.deepEqual(await s.snapshot(), before);
+    assert.equal((await s.send("PATCH", "/api/onboarding/progress", e, { name: "Echo renamed" })).status, 200);
+    const { rows } = await pool.query("SELECT name FROM workspaces WHERE id = ANY($1) ORDER BY id", [[d, e].sort((x, y) => x - y)]);
+    assert.deepEqual(rows.map((r) => r.name).sort(), ["Delta", "Echo renamed"]);
+    // Switching never requires the current workspace to match the destination, and creating one needs no context.
+    await s.switchTo(s.a.id).catch(() => {});
+    await s.switchTo(d);
+    assert.equal((await s.send("GET", "/api/auth/me", e)).body.workspace.id, d, "how a stale page learns of the change");
+    assert.deepEqual(s.external, []);
+  } finally { await s.close(); }
+});
+
+// ── Route inventory ────────────────────────────────────────────────────────────
+
+interface RouteEntry { method: string; path: string; beforeGuard: boolean }
+
+/** Mounted routers, shortest first: a router matches its own mount path and nothing shorter. */
+const MOUNTS = ["/api/billing", "/api/platform-admin", "/api/platform-admin/billing"];
+
+function routesOf(app: express.Express): RouteEntry[] {
+  const found: RouteEntry[] = [];
+  let beforeGuard = true;
+  const walk = (stack: any[], prefix: string) => {
+    for (const layer of stack) {
+      if (layer.handle === requireWorkspaceContext) beforeGuard = false;
+      if (layer.route) {
+        for (const route of [layer.route.path].flat()) {
+          for (const method of Object.keys(layer.route.methods)) {
+            found.push({ method: method.toUpperCase(), path: `${prefix}${prefix && route === "/" ? "" : route}`, beforeGuard });
+          }
+        }
+      } else if (layer.handle?.stack) {
+        const mount = MOUNTS.find((candidate) => layer.match(candidate));
+        assert.ok(mount, "a router is mounted at a path this inventory does not know");
+        walk(layer.handle.stack, mount);
+      }
+    }
+  };
+  walk((app as any).router.stack, "");
+  return found;
+}
+
+/** Reads that can call a provider or write (cache refresh, defaults); they need the context like any change. */
+const ACTIVE_READS = /\/(categories|services|gl-accounts|highest-tech-rate|tax-rate|calculate-debug|service-debug|material-debug|debug)(\/|$)|^\/api\/(settings|billing\/stripe|billing)$/;
+
+function classify(route: RouteEntry): string {
+  const relative = route.path.replace(/^\/api/, "").replace(/:[A-Za-z]+/g, "1");
+  if (route.beforeGuard) {
+    if (route.path.startsWith("/api/platform-admin/")) return "Platform-level action";
+    if (route.path.startsWith("/api/webhooks/") || route.path === "/api/stripe/webhook") return "Provider action, authenticated by signature";
+    if (route.path.startsWith("/api/invitations/")) return "Exempt: the invitation itself names the destination workspace";
+    if (route.path.startsWith("/api/public/") || route.path === "/api/launch-status") return "Exempt: public, no workspace data";
+    return "UNRESOLVED";
+  }
+  if (!route.path.startsWith("/api/")) return "Exempt: sign-in, sign-out or health; no workspace data";
+  const exempt = WORKSPACE_CONTEXT_EXEMPT.find((e) => (e.method === "*" || e.method === route.method) && e.path.test(relative));
+  if (exempt) return `Exempt: ${exempt.reason}`;
+  return /:(?!zip)[A-Za-z]+/.test(route.path) ? "Expected context and resource ownership" : "Expected context";
+}
+
+test("every workspace route refuses a request that does not state the current workspace", async () => {
+  const s = await scenario();
+  try {
+    const workspaceRoutes = routesOf(s.app).filter((r) => classify(r).startsWith("Expected context"));
+    assert.ok(workspaceRoutes.length > 90, `only ${workspaceRoutes.length} routes found`);
+    await s.switchTo(s.a.id);
+    const before = await s.snapshot();
+    for (const route of workspaceRoutes) {
+      const url = route.path.replace(/:[A-Za-z]+/g, "1");
+      const missing = await s.send(route.method, url, undefined, {});
+      assert.deepEqual([missing.status, missing.body?.code], [400, "workspace_context_required"], `${route.method} ${route.path}`);
+      const stale = await s.send(route.method, url, s.b.id, {});
+      assert.deepEqual([stale.status, stale.body?.code], [409, "workspace_context_changed"], `${route.method} ${route.path}`);
+    }
+    assert.deepEqual(await s.snapshot(), before);
+    assert.deepEqual(s.external, []);
+
+    // The same registrations as server/index.ts, to list every route of the application.
+    const app = express();
+    app.post("/api/stripe/webhook", (_req, res) => { res.end(); });
+    registerResendWebhookRoute(app);
+    app.get("/api/launch-status", (_req, res) => { res.end(); });
+    registerInvitationEntry(app);
+    registerInvitationAcceptance(app);
+    registerBillingAdmin(app);
+    registerStripeBilling(app, "admin");
+    registerPlatformAdmin(app);
+    registerSalesInquiries(app);
+    registerPromotionalCampaignRoutes(app);
+    registerStripeCatalogGovernance(app);
+    registerNotificationRoutes(app);
+    app.use("/api", attachWorkspace);
+    app.use("/api", requireWorkspaceContext);
+    registerWorkspaceTeam(app);
+    registerNotificationPreferenceRoutes(app);
+    registerCustomerBilling(app);
+    registerStripeBilling(app, "customer");
+    await registerRoutes(createServer(app), app);
+
+    const lines = [...new Set(routesOf(app).map((r) => {
+      const kind = classify(r);
+      const note = kind.startsWith("Expected context") && r.method === "GET" && ACTIVE_READS.test(r.path) ? " (read that can call a provider or write)" : "";
+      return `| ${r.method} | \`${r.path}\` | ${kind}${note} |`;
+    }))].sort((x, y) => x.split("|")[2].localeCompare(y.split("|")[2], "en") || x.localeCompare(y, "en"));
+    assert.deepEqual(lines.filter((l) => l.includes("UNRESOLVED")), []);
+    const inventory = `# Workspace route inventory
+
+Generated by \`server/phase6g12f6c4-workspace-coverage.test.ts\`, which fails when this file no longer matches the routes.
+
+- **Expected context**: the request must state the workspace its page was loaded for. Membership, role, permission and plan checks still apply.
+- **and resource ownership**: the route also names a record, which its handler checks against the session's workspace.
+
+No route's workspace protection is unresolved. This says nothing about other permission rules; for example,
+\`PATCH /api/push-history/:id\` still accepts more fields than the screen sends from anyone allowed to push.
+
+| Method | Route | Protection |
+| --- | --- | --- |
+${lines.join("\n")}
+`;
+    const committed = fs.existsSync("docs/workspace-route-inventory.md") ? read("docs/workspace-route-inventory.md") : "";
+    if (committed !== inventory) fs.writeFileSync("/tmp/workspace-route-inventory.md", inventory);
+    assert.equal(committed === inventory, true, "docs/workspace-route-inventory.md is out of date; see /tmp/workspace-route-inventory.md");
   } finally { await s.close(); }
 });
