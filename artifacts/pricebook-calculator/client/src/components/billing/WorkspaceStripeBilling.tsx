@@ -1,3 +1,4 @@
+import { markWorkspaceChanged } from "@/lib/workspaceContext";
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, CalendarClock, CreditCard, ExternalLink, FlaskConical, Info, Lock, ReceiptText, RefreshCw, Undo2 } from "lucide-react";
@@ -54,7 +55,7 @@ function Notice({ tone, children, testId }: { tone: "warn" | "info" | "error" | 
   );
 }
 
-export default function WorkspaceStripeBilling({ workspaceId, owner }: { workspaceId: number; owner: boolean }) {
+export default function WorkspaceStripeBilling({ workspaceId, workspaceName, owner }: { workspaceId: number; workspaceName: string; owner: boolean }) {
   const {user}=useAuth();
   const qc = useQueryClient();
   const key = ["billing", "stripe", workspaceId] as const;
@@ -152,7 +153,9 @@ export default function WorkspaceStripeBilling({ workspaceId, owner }: { workspa
 
   const doQuote = () => run("quote", async () => {
     const selection: BillingSelection = { planId: planId as PlanId, interval, additionalSeats: seatN as number, additionalTenants: tenantN as number };
-    setQuote(await quoteWorkspace(selection));
+    const priced = await quoteWorkspace(selection);
+    if (priced.workspaceId !== workspaceId) { markWorkspaceChanged(); return; }
+    setQuote(priced);
   });
   const doConfirm = () => run("confirm", async () => {
     if (!quote) return;
@@ -195,6 +198,8 @@ export default function WorkspaceStripeBilling({ workspaceId, owner }: { workspa
           <p className="font-medium">Last status check reported a problem</p><p>{d.lastReconciliationError}</p>
         </Notice>
       )}
+
+      <p className="text-sm" data-testid="text-billing-workspace">Billing for <strong>{workspaceName}</strong></p>
 
       {/* Current subscription */}
       <Panel title="Current subscription" icon={<CalendarClock size={15} />} testId="card-stripe-subscription">
@@ -334,10 +339,11 @@ export default function WorkspaceStripeBilling({ workspaceId, owner }: { workspa
         <DialogContent className="max-w-md">
           {quote && (<>
             <DialogHeader>
-              <DialogTitle>Review before {quote.mode === "checkout" ? "checkout" : "changing your subscription"}</DialogTitle>
+              <DialogTitle>Review before {quote.mode === "checkout" ? "checkout" : "changing the subscription"} for {quote.workspaceName}</DialogTitle>
               <DialogDescription>Test mode. Confirm only if these exact amounts are correct.</DialogDescription>
             </DialogHeader>
             <div className="rounded-xl border border-border bg-muted/40 p-4 space-y-3 text-sm" data-testid="card-quote">
+              <p className="text-base font-semibold" data-testid="text-quote-workspace">Workspace: {quote.workspaceName}</p>
               <p className="capitalize font-medium">{quote.selection.planId} · {quote.selection.interval}</p>
               <p className="text-xs text-muted-foreground">{quote.selection.additionalSeats} additional seats, {quote.selection.additionalTenants} additional tenants</p>
               <div className="grid grid-cols-2 gap-3 pt-2 border-t border-border">
@@ -361,7 +367,7 @@ export default function WorkspaceStripeBilling({ workspaceId, owner }: { workspa
       <Dialog open={cancelOpen} onOpenChange={(o) => { if (!o && !busy) setCancelOpen(false); }}>
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>Cancel at end of period?</DialogTitle>
+            <DialogTitle>Cancel {workspaceName}'s subscription at period end?</DialogTitle>
             <DialogDescription>Access continues until {fmtDay(sub?.periodEnd ?? null)}. You can undo before then. Other workspaces are not affected.</DialogDescription>
           </DialogHeader>
           <DialogFooter>

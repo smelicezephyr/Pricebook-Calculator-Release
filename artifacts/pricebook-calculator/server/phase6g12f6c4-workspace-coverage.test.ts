@@ -1,4 +1,5 @@
-import test from "node:test";
+import test, { mock } from "node:test";
+import { ReplitConnectors } from "@replit/connectors-sdk";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -17,6 +18,7 @@ import { registerNotificationPreferenceRoutes } from "./notificationPreferences"
 import { registerCustomerBilling } from "./billingRoutes";
 import { registerStripeBilling } from "./stripeBillingRoutes";
 import { registerRoutes } from "./routes";
+import { confirmQuote } from "./stripeBillingService";
 import {
   hasWorkspaceChanged, observeSessionWorkspace, pageWorkspaceId, resetPageWorkspace, withWorkspaceContext,
 } from "../client/src/lib/workspaceContext";
@@ -236,4 +238,52 @@ test("the guard is mounted before every workspace route, and the browser states 
   assert.equal(hasWorkspaceChanged(), true);
   resetPageWorkspace();
   assert.match(read("client/src/main.tsx"), /installWorkspaceContext\(\)/);
+});
+
+const billingOperations = [
+  ["POST", "/api/billing/quote", { planId: "starter", interval: "monthly", additionalSeats: 0, additionalTenants: 0 }],
+  ["POST", "/api/billing/confirm", { operationId: "00000000-0000-4000-8000-000000000001" }],
+  ["POST", "/api/billing/subscription/cancel", { cancelAtPeriodEnd: true }],
+  ["POST", "/api/billing/subscription/cancel", { cancelAtPeriodEnd: false }],
+  ["POST", "/api/billing/portal", {}],
+  ["POST", "/api/billing/checkout/expire", {}],
+  ["POST", "/api/billing/reconcile", {}],
+  ["POST", "/api/billing/preview", { enabled: true }],
+  ["GET", "/api/billing/stripe", undefined],
+] as Array<[string, string, object | undefined]>;
+
+test("billing operations are refused from a stale tab before the provider or billing state is touched", async () => {
+  const provider: string[] = [];
+  const connections = mock.method(ReplitConnectors.prototype, "listConnections", async () => { provider.push("connections"); return []; });
+  const proxy = mock.method(ReplitConnectors.prototype, "proxy", async (_c: string, url: string) => { provider.push(url); throw new Error("mocked"); });
+  const s = await scenario();
+  try {
+    s.as(s.a.owner);
+    await s.switchTo(s.a.id);
+    await join(s.b.id, s.a.owner.id, "member", "user");
+    await s.switchTo(s.b.id);
+    const before = await s.snapshot();
+    for (const [method, url, body] of billingOperations) {
+      const res = await s.send(method, url, s.a.id, body);
+      assert.equal(res.body.code, "workspace_context_changed", `${method} ${url}`);
+      assert.equal((await s.send(method, url, undefined, body)).body.code, "workspace_context_required", url);
+    }
+    assert.deepEqual(await s.snapshot(), before);
+    assert.deepEqual(provider, []);
+    assert.deepEqual(s.external, []);
+    // Being current is not enough: only the owner may act on a workspace's billing.
+    assert.equal((await s.send("POST", "/api/billing/portal", s.b.id, {})).status, 403);
+
+    // A confirmation stays bound to the workspace and person it was priced for.
+    await pool.query("INSERT INTO billing_operations (id, workspace_id, kind, selection) VALUES ($1, $2, 'checkout', $3)",
+      ["00000000-0000-4000-8000-000000000001", s.a.id, JSON.stringify({ actorId: s.a.owner.id })]);
+    await assert.rejects(confirmQuote(s.b.id, s.a.owner.id, "00000000-0000-4000-8000-000000000001"), /does not belong/);
+    await assert.rejects(confirmQuote(s.a.id, s.b.owner.id, "00000000-0000-4000-8000-000000000001"), /does not belong/);
+    assert.deepEqual(provider, []);
+  } finally {
+    await s.close();
+    connections.mock.restore();
+    proxy.mock.restore();
+  }
+  assert.match(read("server/stripeBillingRoutes.ts"), /workspaceName:req\.workspace\.name/);
 });

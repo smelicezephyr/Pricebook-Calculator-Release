@@ -11,6 +11,8 @@ export interface ProviderBilling{
   pendingCheckout:boolean;lastReconciliationError:string|null;
 }
 export interface BillingQuote{
+  /** Set on workspace-owner quotes. */
+  workspaceId?:number;workspaceName?:string;
   operationId:string;mode:"checkout"|"change";selection:BillingSelection;
   recurringTotalCents:number;amountDueCents:number;currency:"USD";termsKey:string;
   expiresAt:string;message:string;

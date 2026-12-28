@@ -34,7 +34,8 @@ export function registerStripeBilling(app:Express,scope:"admin"|"customer"){
     await requireCustomerCheckout(req.workspace.id);
     const input=selection.parse(req.body);
     if(input.planId==="enterprise")throw new BillingActionError("Enterprise requires explicit administrator provisioning.",403);
-    res.json(await prepareQuote(req.workspace.id,req.user.id,input));
+    // The review screen names the workspace the server priced.
+    res.json({...await prepareQuote(req.workspace.id,req.user.id,input),workspaceId:req.workspace.id,workspaceName:req.workspace.name});
   }));
   customer.post("/confirm",asyncRoute(async(req,res)=>{
     await requireCustomerCheckout(req.workspace.id);

@@ -103,7 +103,7 @@ export default function SubscriptionAccess() {
               ) : d.workspace.owner ? (
                 <div id="billing" className="space-y-2">
                   <h2 className="text-sm font-semibold">Billing & subscription</h2>
-                  <WorkspaceStripeBilling key={d.workspace.id} workspaceId={d.workspace.id} owner={d.workspace.owner} />
+                  <WorkspaceStripeBilling key={d.workspace.id} workspaceId={d.workspace.id} workspaceName={d.workspace.name} owner={d.workspace.owner} />
                 </div>
               ) : (
                 <section className="rounded-2xl border border-border bg-card shadow-sm p-5 space-y-2" data-testid="card-billing-member-notice">
