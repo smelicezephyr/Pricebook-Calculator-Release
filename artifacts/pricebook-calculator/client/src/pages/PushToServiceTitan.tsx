@@ -1,3 +1,4 @@
+import { pageWorkspaceId } from "@/lib/workspaceContext";
 import { useState, useEffect, useMemo } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useTenants, useServiceTitan } from "@/hooks/use-tenants";
@@ -141,6 +142,9 @@ interface Category {
   apiOrder?: number;
 }
 
+/** Push options are remembered separately for each workspace. */
+const pushOptionKey = (name: string) => `${name}:${pageWorkspaceId()}`;
+
 export default function PushToServiceTitan() {
   const { tenants, isLoading: isTenantsLoading } = useTenants();
   const { isAdmin, resolvedPushPermission } = useAuth();
@@ -256,10 +260,12 @@ export default function PushToServiceTitan() {
   const [roundUp, setRoundUp] = useState<boolean>(true);
   const [standaloneEquipment, setStandaloneEquipment] = useState<boolean>(false);
   const [skipZeroEquipment, setSkipZeroEquipment] = useState<boolean>(() => {
-    try { return localStorage.getItem("push_skipZeroEquipment") === "true"; } catch { return false; }
+    // The older unscoped choice still applies until this workspace chooses: skipping never changes a price.
+    try { return (localStorage.getItem(pushOptionKey("push_skipZeroEquipment")) ?? localStorage.getItem("push_skipZeroEquipment")) === "true"; } catch { return false; }
   });
   const [zeroEquipmentSetZeroPrice, setZeroEquipmentSetZeroPrice] = useState<boolean>(() => {
-    try { return localStorage.getItem("push_zeroEquipmentSetZeroPrice") === "true"; } catch { return false; }
+    // Writes $0 prices, so it is never carried over from another workspace.
+    try { return localStorage.getItem(pushOptionKey("push_zeroEquipmentSetZeroPrice")) === "true"; } catch { return false; }
   });
 
   // Update Repairs Tab State
@@ -1985,7 +1991,7 @@ export default function PushToServiceTitan() {
                         onCheckedChange={(val) => {
                           setSkipZeroEquipment(val);
                           if (!val) setZeroEquipmentSetZeroPrice(false);
-                          try { localStorage.setItem("push_skipZeroEquipment", String(val)); } catch {}
+                          try { localStorage.setItem(pushOptionKey("push_skipZeroEquipment"), String(val)); } catch {}
                         }}
                         data-testid="switch-skip-zero-equipment"
                       />
@@ -2005,7 +2011,7 @@ export default function PushToServiceTitan() {
                           checked={zeroEquipmentSetZeroPrice}
                           onCheckedChange={(val) => {
                             setZeroEquipmentSetZeroPrice(val);
-                            try { localStorage.setItem("push_zeroEquipmentSetZeroPrice", String(val)); } catch {}
+                            try { localStorage.setItem(pushOptionKey("push_zeroEquipmentSetZeroPrice"), String(val)); } catch {}
                           }}
                           data-testid="switch-zero-equipment-set-zero-price"
                         />

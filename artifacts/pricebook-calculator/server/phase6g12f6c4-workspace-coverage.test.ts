@@ -348,3 +348,96 @@ test("team operations are refused from a stale tab, and team reports show this w
     assert.deepEqual(s.external, []);
   } finally { await s.close(); }
 });
+
+const settingsInput = { targetMePercent: "55", grossMarginMinPercent: "10", commissionPercent: "9", laborBurdenPercent: "31", highestTechRate: "30" };
+const quoteInput = (tenantId: number | null) => ({
+  tenantId, title: "Calculated in another tab", materialsCost: "1", equipmentCost: "1", calculatedPrice: "10",
+  calculatedGrossMargin: "50", calculatedEstimatedLabor: "1", calculatedMePercent: "20", laborHoursInput: "0",
+});
+
+const workOperations = (w: { t: number[]; location: number; quote: number }) => [
+  ["PUT", "/api/settings", settingsInput],
+  ["PUT", `/api/settings?tenantId=${w.t[0]}`, { ...settingsInput, highestTechRate: "77" }],
+  ["PUT", `/api/tenants/${w.t[0]}/manual-tech-rate`, { manualTechRateFallback: 77 }],
+  ["PUT", "/api/preferences/default-tenant", { defaultTenantId: null }],
+  ["GET", `/api/servicetitan/${w.t[0]}/highest-tech-rate?refresh=true`, undefined],
+  ["POST", "/api/servicetitan/prefetch-all-tech-rates", {}],
+  ["POST", "/api/quotes", quoteInput(null)],
+  ["POST", `/api/quotes/${w.quote}/duplicate`, {}],
+  ["POST", `/api/quotes/${w.quote}/recalculate-preview`, {}],
+  ["POST", `/api/quotes/${w.quote}/recalculate-save`, {}],
+  ["DELETE", `/api/quotes/${w.quote}`, {}],
+  ["DELETE", "/api/quotes", { confirmed: true, expectedQuoteCount: 1 }],
+  ["POST", "/api/locations", { name: "Stale location", salesTaxPercent: "9" }],
+  ["PUT", `/api/locations/${w.location}`, { salesTaxPercent: "9" }],
+  ["DELETE", `/api/locations/${w.location}`, {}],
+  ["GET", `/api/servicetitan/${w.t[0]}/categories`, undefined],
+  ["GET", `/api/servicetitan/${w.t[0]}/services?categoryId=1`, undefined],
+  ["GET", `/api/servicetitan/${w.t[0]}/gl-accounts`, undefined],
+  ["POST", `/api/servicetitan/${w.t[0]}/services`, { name: "x" }],
+  ["PATCH", `/api/servicetitan/${w.t[0]}/services/1`, { price: 1 }],
+  ["POST", `/api/servicetitan/${w.t[0]}/services/1/image`, {}],
+  ["POST", `/api/servicetitan/${w.t[0]}/push`, { categoryIds: [1] }],
+  ["POST", `/api/servicetitan/${w.t[0]}/push-repair`, { categoryIds: [1] }],
+  ["POST", `/api/servicetitan/${w.t[0]}/push/cancel`, {}],
+  ["GET", `/api/servicetitan/${w.t[0]}/push/progress`, undefined],
+  ["POST", "/api/push-history", { tenantId: w.t[0] }],
+  ["PATCH", "/api/push-history/1", { status: "cancelled" }],
+  ["DELETE", "/api/push-history/1", {}],
+  ["POST", "/api/push-history/1/cancel-queued", {}],
+  ["POST", "/api/push-history/1/revert", {}],
+  ["POST", "/api/push-history/1/retry", {}],
+] as Array<[string, string, object | undefined]>;
+
+test("pricing, quote, location and push operations are refused from a stale tab; current tabs stay in their workspace", async () => {
+  const s = await scenario();
+  try {
+    await s.switchTo(s.a.id);
+    await s.switchTo(s.b.id);
+    const before = await s.snapshot();
+    for (const [method, url, body] of workOperations(s.a)) {
+      assert.equal((await s.send(method, url, s.a.id, body)).body.code, "workspace_context_changed", `${method} ${url}`);
+      assert.equal((await s.send(method, url, undefined, body)).body.code, "workspace_context_required", `${method} ${url}`);
+    }
+    // The progress stream cannot set a header, so it states the workspace in its address.
+    assert.equal((await s.send("GET", `/api/servicetitan/${s.a.t[0]}/push/progress?expectedWorkspaceId=${s.a.id}`, undefined)).status, 409);
+    assert.deepEqual(await s.snapshot(), before);
+    assert.deepEqual(s.external, []);
+
+    // A current tab cannot reference another workspace's records.
+    for (const [method, url, body] of [
+      ["PUT", "/api/settings", { ...settingsInput, defaultTenantId: s.a.t[0] }],
+      ["PUT", `/api/tenants/${s.a.t[0]}/manual-tech-rate`, { manualTechRateFallback: 5 }],
+      ["PUT", "/api/preferences/default-tenant", { defaultTenantId: s.a.t[0] }],
+      ["POST", "/api/quotes", quoteInput(s.a.t[0])],
+      ["POST", `/api/quotes/${s.a.quote}/duplicate`, {}],
+      ["POST", `/api/quotes/${s.a.quote}/recalculate-save`, {}],
+      ["DELETE", `/api/quotes/${s.a.quote}`, {}],
+      ["PUT", `/api/locations/${s.a.location}`, { salesTaxPercent: "9" }],
+      ["GET", `/api/servicetitan/${s.a.t[0]}/categories`, undefined],
+      ["POST", `/api/servicetitan/${s.a.t[0]}/push`, { categoryIds: [1], targetMePercent: 23 }],
+    ] as Array<[string, string, object | undefined]>) {
+      const res = await s.send(method, url, s.b.id, body);
+      assert.ok([403, 404].includes(res.status), `${method} ${url} answered ${res.status} ${JSON.stringify(res.body)}`);
+    }
+    assert.deepEqual(await s.snapshot(), before);
+    assert.deepEqual(s.external, []);
+
+    // Simultaneous current work in the selected workspace changes only that workspace. Locations are owner-only.
+    s.as(s.b.owner);
+    const results = await Promise.all([
+      s.send("PUT", "/api/settings", s.b.id, settingsInput),
+      s.send("POST", "/api/quotes", s.b.id, quoteInput(s.b.t[0])),
+      s.send("POST", `/api/quotes/${s.b.quote}/duplicate`, s.b.id, {}),
+      s.send("POST", "/api/locations", s.b.id, { name: "New", salesTaxPercent: "4" }),
+    ]);
+    assert.deepEqual(results.map((r) => r.status), [200, 201, 201, 201]);
+    const after = await s.snapshot();
+    for (const w of [s.a, s.c]) {
+      for (const table of ["settings", "quotes", "locations", "tenants"]) {
+        const only = (rows: string[]) => rows.filter((row) => JSON.parse(row).workspace_id === w.id);
+        assert.deepEqual(only(after[table]), only(before[table]), `${w.name} ${table}`);
+      }
+    }
+  } finally { await s.close(); }
+});

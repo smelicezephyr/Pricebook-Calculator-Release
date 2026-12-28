@@ -911,6 +911,10 @@ export async function registerRoutes(
     try {
       const input = api.settings.update.input.parse(req.body);
       const workspaceId = req.workspace!.id;
+      const defaultTenantId = (input as { defaultTenantId?: number | null }).defaultTenantId;
+      if (defaultTenantId != null && !(await storage.getTenantIdsByWorkspace(workspaceId)).includes(defaultTenantId)) {
+        return res.status(403).json({ message: "That tenant is not part of your workspace." });
+      }
       if (req.query.tenantId !== undefined) {
         const tenantId = Number(req.query.tenantId);
         const rate = Number(input.highestTechRate);
