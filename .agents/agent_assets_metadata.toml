@@ -294,3 +294,17 @@ mtime_ms = 1798131716594
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/028d9952-0670-4327-bec6-2e8e2c8f48ae/05cfe478-e137-4eda-8de7-d8177e1d0769"
 storage_version_token = "1798132077866369"
 content_type = "image/jpeg"
+
+[[outputs]]
+id = "flIN_YFJBHfoluh3QtDo3"
+uri = "file://artifacts/pricebook-calculator/docs/workspace-route-inventory.md"
+type = "text"
+title = "Workspace route inventory"
+description = "Every application route and how it is protected against acting on the wrong workspace."
+logical_id = "1ee2e999-711b-43c0-b87f-8bdb2e6bf862"
+content_hash = "sha256:e5de32728989e6ab827bbc23c897d7053811e223e80f1ff3a57946f382662240"
+size = 15493
+mtime_ms = 1798468949162
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/1ee2e999-711b-43c0-b87f-8bdb2e6bf862/727d9b18-400a-4d69-87d4-3ddfc26f24c0"
+storage_version_token = "1798469242154050"
+content_type = "text/markdown"
