@@ -71,8 +71,6 @@ export interface IStorage {
   createQuote(quote: InsertQuote, userId: number, workspaceId: number): Promise<Quote>;
   getQuotes(workspaceId: number): Promise<(Quote & { userName: string | null })[]>;
   deleteQuote(id: number, workspaceId: number): Promise<{ ok: boolean; forbidden?: boolean }>;
-  clearWorkspaceQuotes(workspaceId: number): Promise<void>;
-  clearAllQuotes(): Promise<void>;
   
   getLocations(workspaceId: number): Promise<Location[]>;
   getLocation(id: number): Promise<Location | undefined>;
@@ -113,10 +111,8 @@ export interface IStorage {
   updateUserRole(id: number, role: "everyone" | "user" | "manager" | "admin"): Promise<User>;
   updateUserPushPermission(id: number, pushPermission: "both" | "reprice_only" | "add_new_only" | "none"): Promise<User>;
   deleteUser(id: number): Promise<void>;
-  getUserTenantIds(userId: number): Promise<number[]>;
-  setUserTenantAccess(userId: number, tenantIds: number[]): Promise<void>;
-  grantTenantAccess(userId: number, tenantId: number): Promise<void>;
-  getUsersByTenant(tenantId: number): Promise<User[]>;
+  getUserTenantIds(userId: number, workspaceId: number): Promise<number[]>;
+  getUsersByTenant(tenantId: number, workspaceId: number): Promise<User[]>;
   getQuotesByUserIds(userIds: number[]): Promise<Quote[]>;
 
   // Login Events
@@ -482,14 +478,6 @@ export class DatabaseStorage implements IStorage {
     return { ok: true };
   }
 
-  async clearWorkspaceQuotes(workspaceId: number): Promise<void> {
-    await db.delete(quotes).where(eq(quotes.workspaceId, workspaceId));
-  }
-
-  async clearAllQuotes(): Promise<void> {
-    await db.delete(quotes);
-  }
-
   async getLocations(workspaceId: number): Promise<Location[]> {
     return await db.select().from(locations).where(eq(locations.workspaceId, workspaceId)).orderBy(asc(locations.name));
   }
@@ -830,29 +818,18 @@ export class DatabaseStorage implements IStorage {
     await pool.query(`DELETE FROM session WHERE sess->>'passport' IS NOT NULL AND (sess->'passport'->>'user')::int = $1`, [id]);
   }
 
-  async getUserTenantIds(userId: number): Promise<number[]> {
-    const rows = await db.select().from(userTenantAccess)
-      .where(eq(userTenantAccess.userId, userId));
+  /** Assignments are only ever read within one workspace; they are replaced in workspaceAdminActions. */
+  async getUserTenantIds(userId: number, workspaceId: number): Promise<number[]> {
+    const rows = await db.select({ tenantId: userTenantAccess.tenantId }).from(userTenantAccess)
+      .innerJoin(tenants, eq(tenants.id, userTenantAccess.tenantId))
+      .where(and(eq(userTenantAccess.userId, userId), eq(tenants.workspaceId, workspaceId)));
     return rows.map(r => r.tenantId);
   }
 
-  async setUserTenantAccess(userId: number, tenantIds: number[]): Promise<void> {
-    await db.delete(userTenantAccess).where(eq(userTenantAccess.userId, userId));
-    if (tenantIds.length > 0) {
-      await db.insert(userTenantAccess)
-        .values(tenantIds.map(tid => ({ userId, tenantId: tid })));
-    }
-  }
-
-  async grantTenantAccess(userId: number, tenantId: number): Promise<void> {
-    await db.insert(userTenantAccess)
-      .values({ userId, tenantId })
-      .onConflictDoNothing();
-  }
-
-  async getUsersByTenant(tenantId: number): Promise<User[]> {
-    const rows = await db.select().from(userTenantAccess)
-      .where(eq(userTenantAccess.tenantId, tenantId));
+  async getUsersByTenant(tenantId: number, workspaceId: number): Promise<User[]> {
+    const rows = await db.select({ userId: userTenantAccess.userId }).from(userTenantAccess)
+      .innerJoin(tenants, eq(tenants.id, userTenantAccess.tenantId))
+      .where(and(eq(userTenantAccess.tenantId, tenantId), eq(tenants.workspaceId, workspaceId)));
     const userIds = rows.map(r => r.userId);
     if (userIds.length === 0) return [];
     return await db.select().from(users)

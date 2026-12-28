@@ -1,4 +1,7 @@
 /** Push email preferences always travel with the workspace they were loaded for. */
+import { workspaceMutation, WorkspaceContextChangedError } from "./workspaceContext";
+
+export { WorkspaceContextChangedError };
 export const PREFERENCES_URL = "/api/notifications/preferences";
 
 export const preferencesQueryKey = (userId: number, workspaceId: number) => [PREFERENCES_URL, userId, workspaceId] as const;
@@ -8,11 +11,6 @@ export interface PushEmailPreferences {
   workspaceId: number;
   workspaceName: string;
   preferences: { category: string; enabled: boolean; accountOptOut: boolean }[];
-}
-
-/** The signed-in account or active workspace is not the one on screen. Nothing was saved. */
-export class WorkspaceContextChangedError extends Error {
-  constructor() { super("workspace_context_changed"); }
 }
 
 export async function loadPushEmailPreferences(userId: number, workspaceId: number): Promise<PushEmailPreferences> {
@@ -29,14 +27,5 @@ export async function savePushEmailPreference(
   loaded: Pick<PushEmailPreferences, "workspaceId">,
   change: { category: string; enabled: boolean },
 ): Promise<void> {
-  const res = await fetch(PREFERENCES_URL, {
-    method: "PUT",
-    credentials: "include",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ...change, expectedWorkspaceId: loaded.workspaceId }),
-  });
-  if (res.ok) return;
-  const body = await res.json().catch(() => null);
-  if (body?.code === "workspace_context_changed") throw new WorkspaceContextChangedError();
-  throw new Error(body?.message ?? "The preference was not saved.");
+  await workspaceMutation("PUT", PREFERENCES_URL, loaded.workspaceId, change);
 }

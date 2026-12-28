@@ -1,6 +1,7 @@
-import { useQuotes, useDeleteQuote, useClearQuotes } from "@/hooks/use-quotes";
+import { useQuotes, useDeleteQuote } from "@/hooks/use-quotes";
 import { useTenants } from "@/hooks/use-tenants";
 import { useAuth } from "@/contexts/AuthContext";
+import ClearQuoteHistory from "@/components/ClearQuoteHistory";
 import { format } from "date-fns";
 import { Loader2, Trash2, Search, Calendar, DollarSign, Users, User, Wrench, Flame, ArrowUpDown, Building2, Moon, Copy, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -77,7 +78,6 @@ export default function History() {
   const { tenants } = useTenants();
   const { isAdmin, user } = useAuth();
   const deleteQuote = useDeleteQuote();
-  const clearQuotes = useClearQuotes();
   const [search, setSearch] = useState("");
   const [sortBy, setSortBy] = useState<SortOption>("date");
   const [tenantFilter, setTenantFilter] = useState<string>("all");
@@ -236,39 +236,23 @@ export default function History() {
               </SelectContent>
             </Select>
           )}
-          {isAdmin && (quotes?.length ?? 0) > 0 && (
-            <AlertDialog>
-              <AlertDialogTrigger asChild>
+          {isAdmin && user?.workspace && (quotes?.length ?? 0) > 0 && (
+            <ClearQuoteHistory
+              workspaceId={user.workspace.id}
+              confirmTestId="button-confirm-clear-all"
+              trigger={(pending) => (
                 <Button
                   variant="outline"
                   size="sm"
                   className="text-destructive border-destructive/40 hover:bg-destructive/10 shrink-0"
-                  disabled={clearQuotes.isPending}
+                  disabled={pending}
                   data-testid="button-clear-all-quotes"
                 >
-                  {clearQuotes.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
+                  {pending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
                   <span className="ml-1">Clear Saved Quotes</span>
                 </Button>
-              </AlertDialogTrigger>
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>Clear all saved quotes?</AlertDialogTitle>
-                  <AlertDialogDescription>
-                    This will permanently delete all {quotes?.length} saved quotes in this workspace. This cannot be undone.
-                  </AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel>Cancel</AlertDialogCancel>
-                  <AlertDialogAction
-                    onClick={() => clearQuotes.mutate()}
-                    className="bg-destructive hover:bg-destructive/90 text-destructive-foreground"
-                    data-testid="button-confirm-clear-all"
-                  >
-                    Clear Saved Quotes
-                  </AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
+              )}
+            />
           )}
         </div>
       </div>

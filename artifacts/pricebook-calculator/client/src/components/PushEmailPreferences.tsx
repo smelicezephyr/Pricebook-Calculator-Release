@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bell } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import WorkspaceChangedNotice from "@/components/WorkspaceChangedNotice";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { useToast } from "@/hooks/use-toast";
@@ -40,17 +40,9 @@ export default function PushEmailPreferences({ userId, workspaceId }: { userId: 
   });
 
   if (refused || preferences.error instanceof WorkspaceContextChangedError) {
-    return (
-      <div role="alert" className="mt-3 rounded-lg border border-destructive/40 p-3 text-sm space-y-2" data-testid="workspace-context-changed">
-        <p>
-          {refused
-            ? "Your active workspace changed, so this preference was not saved."
-            : "Your active workspace changed. Email preferences are paused here."}{" "}
-          Reload to continue.
-        </p>
-        <Button size="sm" variant="outline" onClick={() => window.location.reload()}>Reload page</Button>
-      </div>
-    );
+    return <WorkspaceChangedNotice message={refused
+      ? "Your active workspace changed, so this preference was not saved."
+      : "Your active workspace changed. Email preferences are paused here."} />;
   }
   if (preferences.isError) return <p className="text-xs text-destructive mt-2">Email preferences could not be loaded.</p>;
   const loaded = preferences.data;

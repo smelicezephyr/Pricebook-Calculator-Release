@@ -1,3 +1,4 @@
+import { registerWorkspaceAdminActions } from "./workspaceAdminActions";
 import type { Express, Request, Response, NextFunction } from "express";
 import type { Server } from "http";
 import passport from "passport";
@@ -117,7 +118,7 @@ export async function registerRoutes(
     const tenant = await storage.getTenant(tenantId);
     if (!tenant || tenant.workspaceId !== req.workspace.id) return false;
     if (role === "admin") return true;
-    const assigned = await storage.getUserTenantIds(req.user.id);
+    const assigned = await storage.getUserTenantIds(req.user.id, req.workspace.id);
     return assigned.includes(tenantId);
   }
 
@@ -156,7 +157,7 @@ export async function registerRoutes(
     const tenant = await storage.getTenant(tenantId);
     if (!tenant || tenant.workspaceId !== req.workspace.id) return false;
     if (req.user.role === "admin") return true;
-    return (await storage.getUserTenantIds(req.user.id)).includes(tenantId);
+    return (await storage.getUserTenantIds(req.user.id, req.workspace.id)).includes(tenantId);
   }
 
   // Legacy administration is limited to members and tenants of this workspace.
@@ -165,12 +166,6 @@ export async function registerRoutes(
     const targetUser = req.path.match(/^\/users\/(\d+)(?:\/|$)/);
     if (targetUser && !(await storage.getWorkspaceUserIds(req.workspace.id)).includes(Number(targetUser[1]))) {
       return res.status(404).json({ message: "Workspace member not found." });
-    }
-    if (Array.isArray(req.body?.tenantIds)) {
-      const allowed = await storage.getTenantIdsByWorkspace(req.workspace.id);
-      if (!req.body.tenantIds.every((id: number) => allowed.includes(id))) {
-        return res.status(403).json({ message: "Tenant access must stay within this workspace." });
-      }
     }
     if (req.path.includes("backfill")) return res.status(410).json({ message: "Legacy global backfills are not available in private workspaces." });
     next();
@@ -442,23 +437,7 @@ export async function registerRoutes(
     res.json(result.rows.map((r: { user_id: number }) => r.user_id).filter((id: number) => memberIds.includes(id)));
   });
 
-  app.get("/api/admin/users/:id/tenants", requireAdmin, async (req, res) => {
-    const id = Number(req.params.id);
-    if (isNaN(id)) return res.status(400).json({ message: "Invalid user ID" });
-    const tenantIds = await storage.getUserTenantIds(id);
-    res.json(tenantIds);
-  });
-
-  app.put("/api/admin/users/:id/tenants", requireAdmin, async (req, res) => {
-    const id = Number(req.params.id);
-    if (isNaN(id)) return res.status(400).json({ message: "Invalid user ID" });
-    const { tenantIds } = req.body;
-    if (!Array.isArray(tenantIds) || !tenantIds.every((t: any) => typeof t === "number")) {
-      return res.status(400).json({ message: "tenantIds must be an array of numbers" });
-    }
-    await storage.setUserTenantAccess(id, tenantIds);
-    res.json({ success: true });
-  });
+  registerWorkspaceAdminActions(app, requireAdmin);
 
   app.get("/api/admin/dashboard", requireReporting, async (req, res) => {
     try {
@@ -477,11 +456,14 @@ export async function registerRoutes(
         }
       })();
       const requestedTenantId = req.query.tenantId ? Number(req.query.tenantId) : undefined;
+      if (requestedTenantId !== undefined && !(await storage.getTenantIdsByWorkspace(req.workspace!.id)).includes(requestedTenantId)) {
+        return res.status(403).json({ message: "You don't have access to this tenant" });
+      }
 
       // Managers are restricted to tenants they have access to
       let tenantFilterId: number | undefined = undefined;
       if (req.user!.role === "manager") {
-        const allowedIds = await storage.getUserTenantIds(req.user!.id);
+        const allowedIds = await storage.getUserTenantIds(req.user!.id, req.workspace!.id);
         if (requestedTenantId !== undefined) {
           if (!allowedIds.includes(requestedTenantId)) {
             return res.status(403).json({ message: "You don't have access to this tenant" });
@@ -735,19 +717,19 @@ export async function registerRoutes(
     const tenantId = req.query.tenantId ? Number(req.query.tenantId) : undefined;
 
     if (req.user!.role === "manager") {
-      const allowedIds = await storage.getUserTenantIds(req.user!.id);
+      const allowedIds = await storage.getUserTenantIds(req.user!.id, req.workspace!.id);
       const targetTenantId = tenantId !== undefined ? tenantId : allowedIds[0];
       if (targetTenantId === undefined || !allowedIds.includes(targetTenantId)) {
         return res.json([]);
       }
-      const teamUsers = await storage.getUsersByTenant(targetTenantId);
+      const teamUsers = await storage.getUsersByTenant(targetTenantId, req.workspace!.id);
       const teamUserIds = new Set(teamUsers.map(u => u.id));
       return res.json(events.filter(e => e.userId !== null && teamUserIds.has(e.userId)));
     }
 
     // Admin: apply tenant filter when one is selected
     if (tenantId !== undefined && !isNaN(tenantId)) {
-      const teamUsers = await storage.getUsersByTenant(tenantId);
+      const teamUsers = await storage.getUsersByTenant(tenantId, req.workspace!.id);
       const teamUserIds = new Set(teamUsers.map(u => u.id));
       return res.json(events.filter(e => e.userId !== null && teamUserIds.has(e.userId)));
     }
@@ -766,7 +748,7 @@ export async function registerRoutes(
       if (!(await canAccessTenant(req, tenantId))) {
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
-      const teamUsers = await storage.getUsersByTenant(tenantId);
+      const teamUsers = await storage.getUsersByTenant(tenantId, req.workspace!.id);
       res.json(teamUsers.map(u => ({
         id: u.id,
         name: u.name,
@@ -789,7 +771,7 @@ export async function registerRoutes(
       if (!(await canAccessTenant(req, tenantId))) {
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
-      const teamUsers = await storage.getUsersByTenant(tenantId);
+      const teamUsers = await storage.getUsersByTenant(tenantId, req.workspace!.id);
       const quotes = (await storage.getQuotes(req.workspace!.id)).filter((quote) => quote.tenantId === tenantId);
       const userMap = new Map(teamUsers.map(u => [u.id, u.name]));
       res.json(quotes.map(q => ({ ...q, userName: q.userId === null ? "Unknown" : userMap.get(q.userId) ?? "Unknown" })));
@@ -802,15 +784,6 @@ export async function registerRoutes(
     // Workspace administration must never delete an identity shared with other workspaces.
     res.status(410).json({code:"use_workspace_membership_removal",
       message:"Account deletion is not available from workspace administration. Use the Team page to remove only this workspace membership."});
-  });
-
-  app.delete("/api/admin/clear-history", requireAdmin, async (req, res) => {
-    try {
-      await storage.clearWorkspaceQuotes(req.workspace!.id);
-      res.json({ success: true });
-    } catch {
-      res.status(500).json({ success: false, error: "Failed to clear history" });
-    }
   });
 
   // Backfill tenant_id on quotes that were saved without one.
@@ -900,7 +873,7 @@ export async function registerRoutes(
     if (req.user!.role === "admin") {
       return res.json(workspaceIds);
     }
-    const assigned = await storage.getUserTenantIds(req.user!.id);
+    const assigned = await storage.getUserTenantIds(req.user!.id, req.workspace!.id);
     res.json(workspaceIds.filter((id) => assigned.includes(id)));
   });
 
@@ -1003,7 +976,7 @@ export async function registerRoutes(
       return res.json(quotes);
     }
     if (req.user!.role === "manager") {
-      const assignedIds = new Set(await storage.getUserTenantIds(req.user!.id));
+      const assignedIds = new Set(await storage.getUserTenantIds(req.user!.id, req.workspace!.id));
       return res.json(
         quotes.filter((q) => q.userId === req.user!.id || (q.tenantId != null && assignedIds.has(q.tenantId))),
       );
@@ -1136,7 +1109,7 @@ export async function registerRoutes(
         if (req.user!.role === "admin") {
           if (accessibleTenantIds.length === 1) input.tenantId = accessibleTenantIds[0];
         } else {
-          const assigned = (await storage.getUserTenantIds(req.user!.id)).filter((tid) => workspaceTenantIds.includes(tid));
+          const assigned = (await storage.getUserTenantIds(req.user!.id, req.workspace!.id)).filter((tid) => workspaceTenantIds.includes(tid));
           if (assigned.length === 1) input.tenantId = assigned[0];
         }
       } else if (!(await canAccessTenant(req, input.tenantId))) {
@@ -1167,11 +1140,6 @@ export async function registerRoutes(
     }
     const result = await storage.deleteQuote(id, req.workspace!.id);
     if (result.forbidden) return res.status(403).json({ message: "Not your quote" });
-    res.status(204).send();
-  });
-
-  app.delete("/api/quotes", requireAdmin, async (req, res) => {
-    await storage.clearWorkspaceQuotes(req.workspace!.id);
     res.status(204).send();
   });
 
@@ -1509,7 +1477,7 @@ export async function registerRoutes(
     if (req.user!.role === "admin") {
       return res.json(tenants.map(sanitizeTenant));
     }
-    const assigned = await storage.getUserTenantIds(req.user!.id);
+    const assigned = await storage.getUserTenantIds(req.user!.id, req.workspace!.id);
     res.json(tenants.filter((t) => assigned.includes(t.id)).map(sanitizeTenantForMember));
   });
 
@@ -1737,7 +1705,7 @@ export async function registerRoutes(
         const all = await storage.getTenants(req.workspace!.id);
         tenantIds = all.filter((t) => t.isActive).map((t) => t.id);
       } else {
-        tenantIds = await storage.getUserTenantIds(user.id);
+        tenantIds = await storage.getUserTenantIds(user.id, req.workspace!.id);
       }
     } catch {
       return;
@@ -3228,7 +3196,7 @@ export async function registerRoutes(
       if (req.user!.role === "admin") {
         return res.json(history);
       }
-      const assigned = await storage.getUserTenantIds(req.user!.id);
+      const assigned = await storage.getUserTenantIds(req.user!.id, req.workspace!.id);
       res.json(history.filter((h) => assigned.includes(h.tenantId)));
     } catch (err: any) {
       res.status(500).json({ message: err.message });

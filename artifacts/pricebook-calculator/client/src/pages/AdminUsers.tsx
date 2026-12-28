@@ -3,6 +3,9 @@ import { useQuery, useMutation } from "@tanstack/react-query";
 import { useAuth, type CurrentUser } from "@/contexts/AuthContext";
 import { queryClient, apiRequest } from "@/lib/queryClient";
 import { workspaceSend } from "@/lib/workspaceApi";
+import { workspaceMutation, WorkspaceContextChangedError } from "@/lib/workspaceContext";
+import ClearQuoteHistory from "@/components/ClearQuoteHistory";
+import WorkspaceChangedNotice from "@/components/WorkspaceChangedNotice";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,14 +30,15 @@ function getInitials(name: string) {
 }
 
 export default function AdminUsers() {
-  const { isAdmin, isLoading: authLoading } = useAuth();
+  const { user, isAdmin, isLoading: authLoading } = useAuth();
+  const workspaceId = user?.workspace?.id;
   const { toast } = useToast();
   const [savingRoles, setSavingRoles] = useState<Set<number>>(new Set());
   const [savingTenants, setSavingTenants] = useState<Set<number>>(new Set());
   const [savingPushPermissions, setSavingPushPermissions] = useState<Set<number>>(new Set());
-  const [isClearingHistory, setIsClearingHistory] = useState(false);
+  const [tenantSaveRefused, setTenantSaveRefused] = useState(false);
   const [expandedUsers, setExpandedUsers] = useState<Set<number>>(new Set());
-  const [pendingTenantIds, setPendingTenantIds] = useState<Record<number, number[]>>({});
+  const [pendingTenantIds, setPendingTenantIds] = useState<Record<number, { workspaceId: number; tenantIds: number[] }>>({});
 
   const { data: users = [], isLoading: usersLoading, refetch: refetchUsers } = useQuery<CurrentUser[]>({
     queryKey: ["/api/admin/users"],
@@ -65,15 +69,18 @@ export default function AdminUsers() {
     refetchInterval: 30_000,
   });
 
-  const { data: allUserTenants } = useQuery<Record<number, number[]>>({
-    queryKey: ["/api/admin/user-tenant-map"],
-    enabled: isAdmin && users.length > 0,
+  const { data: allUserTenants, error: tenantMapError } = useQuery<Record<number, number[]>>({
+    queryKey: ["/api/admin/user-tenant-map", workspaceId],
+    enabled: isAdmin && users.length > 0 && workspaceId !== undefined,
     queryFn: async () => {
       const map: Record<number, number[]> = {};
       await Promise.all(
         users.map(async (u) => {
           const res = await fetch(`/api/admin/users/${u.id}/tenants`, { credentials: "include" });
-          if (res.ok) map[u.id] = await res.json();
+          if (!res.ok) return;
+          const body: { workspaceId: number; tenantIds: number[] } = await res.json();
+          if (body.workspaceId !== workspaceId) throw new WorkspaceContextChangedError();
+          map[u.id] = body.tenantIds;
         })
       );
       return map;
@@ -81,7 +88,7 @@ export default function AdminUsers() {
   });
 
   const resolvedTenantIds = (userId: number) =>
-    pendingTenantIds[userId] ?? allUserTenants?.[userId] ?? [];
+    pendingTenantIds[userId]?.tenantIds ?? allUserTenants?.[userId] ?? [];
 
   const isDirty = (userId: number) =>
     pendingTenantIds[userId] !== undefined;
@@ -136,8 +143,8 @@ export default function AdminUsers() {
   };
 
   const updateTenantsMutation = useMutation({
-    mutationFn: async ({ userId, tenantIds }: { userId: number; tenantIds: number[] }) => {
-      await apiRequest("PUT", `/api/admin/users/${userId}/tenants`, { tenantIds });
+    mutationFn: async ({ userId, tenantIds, loadedWorkspaceId }: { userId: number; tenantIds: number[]; loadedWorkspaceId: number }) => {
+      await workspaceMutation("PUT", `/api/admin/users/${userId}/tenants`, loadedWorkspaceId, { tenantIds });
     },
     onSuccess: (_data, { userId }) => {
       setPendingTenantIds(prev => {
@@ -148,8 +155,9 @@ export default function AdminUsers() {
       queryClient.invalidateQueries({ queryKey: ["/api/admin/user-tenant-map"] });
       toast({ title: "Saved", description: "Tenant access updated." });
     },
-    onError: () => {
-      toast({ title: "Error", description: "Failed to update tenant access", variant: "destructive" });
+    onError: (error) => {
+      if (error instanceof WorkspaceContextChangedError) setTenantSaveRefused(true);
+      else toast({ title: "Error", description: "Failed to update tenant access", variant: "destructive" });
     },
   });
 
@@ -161,15 +169,18 @@ export default function AdminUsers() {
   };
 
   const handleTenantToggle = (userId: number, tenantId: number, checked: boolean) => {
+    const loadedWorkspaceId = pendingTenantIds[userId]?.workspaceId ?? workspaceId;
+    if (loadedWorkspaceId === undefined) return;
     const current = resolvedTenantIds(userId);
     const next = checked ? [...current, tenantId] : current.filter(id => id !== tenantId);
-    setPendingTenantIds(prev => ({ ...prev, [userId]: next }));
+    setPendingTenantIds(prev => ({ ...prev, [userId]: { workspaceId: loadedWorkspaceId, tenantIds: next } }));
   };
 
   const handleSaveTenants = (userId: number) => {
-    const tenantIds = resolvedTenantIds(userId);
+    const pending = pendingTenantIds[userId];
+    if (!pending) return;
     setSavingTenants(prev => new Set(prev).add(userId));
-    updateTenantsMutation.mutate({ userId, tenantIds }, {
+    updateTenantsMutation.mutate({ userId, tenantIds: pending.tenantIds, loadedWorkspaceId: pending.workspaceId }, {
       onSettled: () => setSavingTenants(prev => { const s = new Set(prev); s.delete(userId); return s; }),
     });
   };
@@ -181,24 +192,6 @@ export default function AdminUsers() {
       else next.add(userId);
       return next;
     });
-  };
-
-  const handleClearHistory = async () => {
-    setIsClearingHistory(true);
-    try {
-      const res = await fetch("/api/admin/clear-history", { method: "DELETE", credentials: "include" });
-      const result = await res.json();
-      if (result.success) {
-        toast({ title: "Cleared", description: "All quote history has been removed" });
-        queryClient.invalidateQueries({ queryKey: ["/api/quotes"] });
-      } else {
-        toast({ title: "Error", description: result.error, variant: "destructive" });
-      }
-    } catch {
-      toast({ title: "Error", description: "Failed to clear history", variant: "destructive" });
-    } finally {
-      setIsClearingHistory(false);
-    }
   };
 
   if (authLoading) {
@@ -221,6 +214,11 @@ export default function AdminUsers() {
 
   return (
     <div className="max-w-4xl mx-auto space-y-6">
+      {(tenantSaveRefused || tenantMapError instanceof WorkspaceContextChangedError) && (
+        <WorkspaceChangedNotice message={tenantSaveRefused
+          ? "Your active workspace changed, so tenant access was not saved."
+          : "Your active workspace changed. Tenant access is paused here."} />
+      )}
       <div>
         <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2">
           <Shield size={22} />
@@ -407,7 +405,7 @@ export default function AdminUsers() {
                                     <Checkbox
                                       checked={checked}
                                       onCheckedChange={(c) => handleTenantToggle(u.id, t.id, !!c)}
-                                      disabled={isTenantSaving}
+                                      disabled={isTenantSaving || !allUserTenants?.[u.id]}
                                     />
                                     <span className="truncate">{t.name}</span>
                                   </label>
@@ -453,32 +451,18 @@ export default function AdminUsers() {
               <p className="text-sm font-medium">Clear Saved Quotes</p>
               <p className="text-xs text-muted-foreground">Permanently deletes all saved quotes in this workspace.</p>
             </div>
-            <AlertDialog>
-              <AlertDialogTrigger asChild>
-                <Button variant="destructive" size="sm" disabled={isClearingHistory} data-testid="button-clear-history">
-                  {isClearingHistory ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
-                  <span className="ml-1">Clear Saved Quotes</span>
-                </Button>
-              </AlertDialogTrigger>
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>Clear all saved quotes?</AlertDialogTitle>
-                  <AlertDialogDescription>
-                    This permanently deletes every saved quote in this workspace. This action cannot be undone.
-                  </AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel>Cancel</AlertDialogCancel>
-                  <AlertDialogAction
-                    onClick={handleClearHistory}
-                    className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-                    data-testid="button-confirm-clear-history"
-                  >
-                    Delete All
-                  </AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
+            {workspaceId !== undefined && (
+              <ClearQuoteHistory
+                workspaceId={workspaceId}
+                confirmTestId="button-confirm-clear-history"
+                trigger={(pending) => (
+                  <Button variant="destructive" size="sm" disabled={pending} data-testid="button-clear-history">
+                    {pending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
+                    <span className="ml-1">Clear Saved Quotes</span>
+                  </Button>
+                )}
+              />
+            )}
           </div>
         </CardContent>
       </Card>
