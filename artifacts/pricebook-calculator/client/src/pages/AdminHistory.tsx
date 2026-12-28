@@ -1,15 +1,13 @@
 import { useState, useEffect } from "react";
-import { useQuery, useMutation } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "@/contexts/AuthContext";
-import { queryClient, apiRequest } from "@/lib/queryClient";
+import PushEmailPreferences from "@/components/PushEmailPreferences";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
-import { Loader2, ScrollText, LogIn, Upload, AlertTriangle, ChevronDown, ChevronUp, Bell, Users, FileText } from "lucide-react";
+import { Loader2, ScrollText, LogIn, Upload, AlertTriangle, ChevronDown, ChevronUp, Users, FileText } from "lucide-react";
 import { formatDistanceToNow, format } from "date-fns";
-import { useToast } from "@/hooks/use-toast";
 import type { PushHistory, Tenant } from "@shared/schema";
 
 type TeamMember = {
@@ -96,7 +94,6 @@ function ErrorMessages({ messages }: { messages: string }) {
 
 export default function AdminHistory() {
   const { user, isAdmin, isManager, isReporting, isLoading: authLoading } = useAuth();
-  const { toast } = useToast();
   const [selectedTenantId, setSelectedTenantId] = useState<string>("");
 
   const { data: tenants = [] } = useQuery<Tenant[]>({
@@ -152,24 +149,6 @@ export default function AdminHistory() {
 
   const tenantMap = Object.fromEntries(tenants.map(t => [t.id, t.name]));
   const errorPushes = pushes.filter(p => (p.errorCount ?? 0) > 0 && p.errorMessages);
-
-  // Preferences belong to the workspace of the current session; the server decides which that is.
-  const PREFERENCES = "/api/notifications/preferences";
-  const preferences = useQuery<{
-    workspaceName: string;
-    preferences: { category: string; enabled: boolean; accountOptOut: boolean }[];
-  }>({ queryKey: [PREFERENCES], enabled: isAdmin, staleTime: 0, refetchOnMount: "always" });
-
-  const emailToggleMutation = useMutation({
-    mutationFn: async (change: { category: string; enabled: boolean }) => {
-      await apiRequest("PUT", PREFERENCES, change);
-    },
-    onSuccess: () => toast({ title: "Email preference saved" }),
-    onError: () => {
-      toast({ title: "Failed to update preference", variant: "destructive" });
-    },
-    onSettled: () => queryClient.invalidateQueries({ queryKey: [PREFERENCES] }),
-  });
 
   const sortedPushes = [...pushes].sort(
     (a, b) => new Date(b.createdAt ?? 0).getTime() - new Date(a.createdAt ?? 0).getTime()
@@ -337,36 +316,9 @@ export default function AdminHistory() {
                 </div>
                 {/* Per-admin email notification toggle */}
               </div>
-              {isAdmin && preferences.data && (
-                <div className="mt-3 space-y-2" data-testid="email-notifications-toggle">
-                  <p className="text-sm font-medium flex items-center gap-2">
-                    <Bell size={14} aria-hidden="true" /> Email me about pushes in {preferences.data.workspaceName}
-                  </p>
-                  <div className="flex flex-wrap gap-x-6 gap-y-2">
-                    {[
-                      { category: "bulk_repricing_completed", label: "Completed" },
-                      { category: "bulk_repricing_failed", label: "Completed with errors" },
-                    ].map(({ category, label }) => {
-                      const current = preferences.data.preferences.find(p => p.category === category);
-                      return (
-                        <div key={category} className="flex items-center gap-2">
-                          <Switch
-                            id={category}
-                            checked={!!current?.enabled}
-                            disabled={emailToggleMutation.isPending || !!current?.accountOptOut}
-                            onCheckedChange={enabled => emailToggleMutation.mutate({ category, enabled })}
-                            data-testid={`switch-${category}`}
-                          />
-                          <Label htmlFor={category} className="text-sm select-none cursor-pointer">{label}</Label>
-                          {current?.accountOptOut && <span className="text-xs text-muted-foreground">(off by an earlier account-wide opt-out)</span>}
-                        </div>
-                      );
-                    })}
-                  </div>
-                  <p className="text-xs text-muted-foreground">Sent only when email delivery is turned on. Each workspace has its own choice.</p>
-                </div>
+              {isAdmin && user?.workspace && (
+                <PushEmailPreferences userId={user.id} workspaceId={user.workspace.id} />
               )}
-              {preferences.isError && <p className="text-xs text-destructive mt-2">Email preferences could not be loaded.</p>}
             </CardHeader>
             <CardContent>
               {pushesLoading ? (

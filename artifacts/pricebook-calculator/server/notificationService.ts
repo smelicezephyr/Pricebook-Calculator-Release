@@ -581,6 +581,8 @@ async function sendReserved(
  * Retries a previously reserved/deferred notification reusing the EXACT original outbox reservation
  * and original provider Idempotency-Key (never consumes a second budget slot).
  * Refuses to retry reconciliation_required, bounced, complained, or max_attempts-exhausted rows.
+ * Only types whose authorization can be re-established now are retried: a delayed message must not outlive
+ * the access or preference that allowed it.
  */
 export async function retryReservedNotification(params: {
   outboxId: number;
@@ -626,8 +628,19 @@ export async function retryReservedNotification(params: {
   );
   if (suppressed) return refused("recipient_suppressed");
 
+  // The connectivity test goes only to the allowlisted test recipient and carries no customer context.
+  let templateData = params.templateData;
+  if (row.notification_type === "push_completed") {
+    const { authorizePushRetry } = await import("./email");
+    const current = await authorizePushRetry(row.business_event_key, recipient);
+    if (!current) return refused("authorization_changed");
+    templateData = { ...current };
+  } else if (row.notification_type !== "connectivity_test") {
+    return refused("authorization_not_verifiable");
+  }
+
   const nextAttemptCount = Number(row.attempt_count) + 1;
-  const rendered = renderEmailTemplate(row.notification_type as NotificationType, params.templateData);
+  const rendered = renderEmailTemplate(row.notification_type as NotificationType, templateData);
   // Claim the row so two retries cannot both send it.
   const claimed = await pool.query(
     `UPDATE notification_outbox SET state = 'sending', attempt_count = $2, updated_at = now() WHERE id = $1 AND state = $3`,

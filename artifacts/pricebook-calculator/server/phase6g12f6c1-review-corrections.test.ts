@@ -96,7 +96,7 @@ test("preferences are read and written per workspace from the server session onl
     const body: any = await res.json();
     return { status: res.status, body, on: (c: string) => body.preferences?.find((p: any) => p.category === c)?.enabled };
   };
-  const put = async (body: object) => (await fetch(`${server.base}/api/notifications/preferences`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })).status;
+  const put = async (body: object) => (await fetch(`${server.base}/api/notifications/preferences`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expectedWorkspaceId: current.workspaceId, ...body }) })).status;
   const use = (workspaceId: number, user = admin) => { current = { user, workspaceId }; };
 
   try {

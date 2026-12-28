@@ -54,7 +54,9 @@ async function memberContext(req: Request, res: Response) {
   return { workspaceId: workspace.id as number, workspaceName: workspace.name as string, userId: req.user.id as number };
 }
 
-const update = z.object({ category: z.enum(OPTIONAL_PREFERENCE_CATEGORIES), enabled: z.boolean() }).strict();
+/** `expectedWorkspaceId` is only compared with the session's workspace; it never selects one or grants access. */
+const expected = z.object({ expectedWorkspaceId: z.number().int().positive() });
+const update = expected.extend({ category: z.enum(OPTIONAL_PREFERENCE_CATEGORIES), enabled: z.boolean() }).strict();
 
 /** Mount only after attachWorkspace. */
 export function registerNotificationPreferenceRoutes(app: Express) {
@@ -66,6 +68,7 @@ export function registerNotificationPreferenceRoutes(app: Express) {
       if (!context) return;
       res.setHeader("Cache-Control", "no-store");
       res.json({
+        userId: context.userId,
         workspaceId: context.workspaceId,
         workspaceName: context.workspaceName,
         optionalCategories: OPTIONAL_PREFERENCE_CATEGORIES,
@@ -78,6 +81,13 @@ export function registerNotificationPreferenceRoutes(app: Express) {
     try {
       const context = await memberContext(req, res);
       if (!context) return;
+      const seen = expected.safeParse(req.body);
+      if (!seen.success) {
+        return res.status(400).json({ code: "workspace_context_required", message: "Reload the page before changing this preference." });
+      }
+      if (seen.data.expectedWorkspaceId !== context.workspaceId) {
+        return res.status(409).json({ code: "workspace_context_changed", message: "Your active workspace changed, so this preference was not saved." });
+      }
       const parsed = update.safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ message: "Only optional operational notification categories can be modified." });
       const { category, enabled } = parsed.data;
