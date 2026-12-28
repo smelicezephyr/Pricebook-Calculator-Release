@@ -798,16 +798,6 @@ export async function registerRoutes(
     }
   });
 
-  app.put("/api/users/me/email-notifications", requireAdmin, async (req, res) => {
-    try {
-      const { enabled } = req.body;
-      await storage.setEmailNotifications(req.user!.id, !!enabled);
-      res.json({ success: true, emailNotifications: !!enabled });
-    } catch (err: any) {
-      res.status(500).json({ message: err.message });
-    }
-  });
-
   app.delete("/api/admin/users/:id", requireAdmin, async (req, res) => {
     // Workspace administration must never delete an identity shared with other workspaces.
     res.status(410).json({code:"use_workspace_membership_removal",

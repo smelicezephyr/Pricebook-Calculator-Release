@@ -56,12 +56,12 @@ const outboxCount = async () => (await pool.query("SELECT count(*)::int AS n FRO
 /** The development send budget is a lifetime count, so each scenario starts from an empty outbox. */
 const clearOutbox = () => pool.query("DELETE FROM notification_outbox");
 
-async function makeUser(name: string, extra: { optIn?: boolean; status?: string; platformRole?: string; role?: string } = {}) {
+async function makeUser(name: string, extra: { status?: string; platformRole?: string; role?: string } = {}) {
   const email = `${name}-${randomUUID().slice(0, 8)}@example.invalid`;
   const { rows: [u] } = await pool.query(
     `INSERT INTO users (name, email, clerk_user_id, role, app_status, platform_role, email_notifications)
      VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, email`,
-    [name, email, `user_${randomUUID().replaceAll("-", "")}`, extra.role ?? "user", extra.status ?? "active", extra.platformRole ?? "none", extra.optIn ?? true],
+    [name, email, `user_${randomUUID().replaceAll("-", "")}`, extra.role ?? "user", extra.status ?? "active", extra.platformRole ?? "none", true],
   );
   return u as { id: number; email: string };
 }
@@ -89,7 +89,7 @@ async function scenario() {
   const manager = await makeUser("manager");
   const revoked = await makeUser("revoked");
   const suspended = await makeUser("suspended", { status: "suspended" });
-  const notOptedIn = await makeUser("optedout", { optIn: false });
+  const notOptedIn = await makeUser("notoptedin"); // old account switch on, nothing chosen here
   const categoryOff = await makeUser("categoryoff");
   const platform = await makeUser("platform", { platformRole: "super_admin", role: "admin" });
   const foreignOwner = await makeUser("foreign", { role: "admin" });
@@ -102,6 +102,14 @@ async function scenario() {
   await join(a.id, revoked.id, "admin");
   await pool.query("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", [a.id, revoked.id]);
   for (const u of [suspended, notOptedIn, categoryOff]) await join(a.id, u.id, "admin");
+  const { rows: everyUser } = await pool.query("SELECT id FROM users");
+  for (const workspace of [a, b]) {
+    for (const { id } of everyUser.filter((u) => u.id !== notOptedIn.id)) {
+      for (const category of ["bulk_repricing_completed", "bulk_repricing_failed"]) {
+        await pool.query("INSERT INTO notification_preferences (workspace_id, user_id, category, enabled) VALUES ($1, $2, $3, TRUE)", [workspace.id, id, category]);
+      }
+    }
+  }
   await pool.query(
     "INSERT INTO notification_preferences (workspace_id, user_id, category, enabled) VALUES (NULL, $1, 'bulk_repricing_completed', FALSE)",
     [categoryOff.id],
@@ -276,5 +284,5 @@ test("the governed service is the only code that can send application email", ()
   }
   assert.doesNotMatch(read("package.json"), /nodemailer/);
   assert.match(read("server/pushProcessor.ts"), /sendPushCompleteNotification\(\{\s+historyId,\s+workspaceId: historyItem\.workspaceId \?\? null,\s+tenantId: tenant\.id,/);
-  assert.match(read("server/index.ts"), /delete err\.body;/);
+  assert.match(read("server/index.ts"), /app\.use\(requestErrorHandler\);/);
 });

@@ -6,6 +6,7 @@
 import { pool } from "./db";
 import { sanitizeTrustedActionUrl, type NotificationType } from "./emailTemplates";
 import { resolveEmailConfig, scheduleNotification } from "./notificationService";
+import { preferenceEnabledSql } from "./notificationPreferences";
 
 /** "sent" means the provider accepted the message. Anything else must not be presented as sent. */
 export type EmailDeliveryStatus = "sent" | "suppressed" | "unconfirmed" | "failed";
@@ -67,8 +68,9 @@ export interface PushSummary {
 
 /**
  * Who may be told about a push, read at the moment of dispatch: the active workspace's owner and
- * administrators (the same rule that grants the admin role and every tenant of that workspace), who are active,
- * opted in, and have not turned the category off. Platform role and the legacy global user role are not used.
+ * administrators (the same rule that grants the admin role and every tenant of that workspace), who are active
+ * and have turned the category on for this workspace (see notificationPreferences). Platform role, the legacy
+ * global user role and the old account-wide email switch are not used.
  */
 export async function resolvePushRecipients(params: {
   workspaceId: number;
@@ -80,19 +82,12 @@ export async function resolvePushRecipients(params: {
     `SELECT u.id, u.email
        FROM workspaces w
        JOIN tenants t ON t.workspace_id = w.id AND t.id = $2
-       JOIN users u ON u.app_status = 'active' AND u.email_notifications
+       JOIN users u ON u.app_status = 'active'
        LEFT JOIN workspace_memberships m ON m.workspace_id = w.id AND m.user_id = u.id
       WHERE w.id = $1 AND w.status = 'active'
         AND (w.owner_user_id = u.id OR m.role IN ('owner', 'admin') OR m.app_role = 'admin')
         AND ($4::int IS NULL OR u.id = $4)
-        -- The latest choice in this workspace's scope and in the unscoped one must both allow it.
-        AND NOT EXISTS (
-          SELECT 1 FROM (
-            SELECT DISTINCT ON (p.workspace_id) p.enabled
-              FROM notification_preferences p
-             WHERE p.user_id = u.id AND p.category = $3 AND (p.workspace_id = w.id OR p.workspace_id IS NULL)
-             ORDER BY p.workspace_id, p.updated_at DESC, p.id DESC
-          ) latest WHERE NOT latest.enabled)
+        AND ${preferenceEnabledSql("u.id", "w.id", "$3")}
       ORDER BY u.id`,
     [params.workspaceId, params.tenantId, params.category, params.userId ?? null],
   );

@@ -123,8 +123,6 @@ export interface IStorage {
   logLoginEvent(userId: number, email: string, name: string): Promise<void>;
   listLoginEvents(limit?: number): Promise<{ id: number; userId: number | null; userEmail: string; userName: string; createdAt: Date | null }[]>;
 
-  // Admin Email Notifications
-  setEmailNotifications(userId: number, enabled: boolean): Promise<void>;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -879,9 +877,6 @@ export class DatabaseStorage implements IStorage {
       .limit(limit);
   }
 
-  async setEmailNotifications(userId: number, enabled: boolean): Promise<void> {
-    await db.update(users).set({ emailNotifications: enabled }).where(eq(users.id, userId));
-  }
 }
 
 

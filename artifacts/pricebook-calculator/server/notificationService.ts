@@ -5,6 +5,7 @@ import { z } from "zod";
 import { pool } from "./db";
 import { requireSuperAdmin } from "./platformSecurity";
 import { assertExternalServiceAllowed } from "./testDbGuard";
+import { isDeliveryEligible, isDeployedRuntime, resolveDeliveryEnvironment } from "./deliveryEnvironment";
 import {
   EMAIL_TEMPLATE_VERSION,
   NOTIFICATION_TYPES,
@@ -54,12 +55,14 @@ export function maskEmail(email: string): string {
 /**
  * Resolves server-side email delivery mode.
  * Production mode is HARD-LOCKED OFF regardless of any frontend, header, or admin input.
+ * `isDevelopmentEnv` means "eligible to deliver" and is false for any environment that is not clearly development.
  */
 export function resolveEmailConfig() {
-  const isProductionEnv = process.env.NODE_ENV === "production";
+  const environmentClass = resolveDeliveryEnvironment();
+  const eligible = isDeliveryEligible();
   const rawMode = (process.env.EMAIL_DELIVERY_MODE ?? "suppressed").trim().toLowerCase();
   const effectiveMode: EmailDeliveryMode =
-    isProductionEnv
+    !eligible
       ? "suppressed"
       : rawMode === "mock" || rawMode === "test_allowlist"
         ? rawMode
@@ -75,7 +78,8 @@ export function resolveEmailConfig() {
   const replyToAddress = process.env.RESEND_REPLY_TO?.trim() || null;
 
   return {
-    isDevelopmentEnv: !isProductionEnv,
+    environmentClass,
+    isDevelopmentEnv: eligible,
     apiKeyConfigured: Boolean(process.env.RESEND_API_KEY?.trim()),
     fromAddressConfigured: Boolean(process.env.RESEND_FROM_EMAIL?.trim()),
     fromAddress,
@@ -108,8 +112,35 @@ export interface EmailTransport {
   }) => Promise<{ ok: boolean; status: number; messageId?: string; errorClass?: string; retryable?: boolean }>;
 }
 
+const UNCONFIRMED = "unconfirmed_provider_response";
+const isProviderMessageId = (id: unknown): id is string => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id);
+
+/** A successful response counts only when it names the message. An identifier is never invented. */
+export async function interpretProviderResponse(res: Pick<globalThis.Response, "ok" | "status" | "json">) {
+  if (res.ok) {
+    const id = await res.json().then((body: any) => body?.id, () => undefined);
+    return isProviderMessageId(id)
+      ? { ok: true, status: res.status, messageId: id }
+      : { ok: false, status: res.status, errorClass: UNCONFIRMED, retryable: false };
+  }
+  if (res.status === 429) return { ok: false, status: 429, errorClass: "rate_limited", retryable: true };
+  if (res.status >= 500) return { ok: false, status: res.status, errorClass: "provider_5xx", retryable: true };
+  return { ok: false, status: res.status, errorClass: `provider_4xx_${res.status}`, retryable: false };
+}
+
+/**
+ * The last check before the network, applied whatever a caller or test override asked for: an eligible
+ * environment, a configured test_allowlist mode and an allowlisted recipient.
+ */
+export function providerSendPermitted(recipient: string): boolean {
+  const cfg = resolveEmailConfig();
+  return cfg.isDevelopmentEnv && !isDeployedRuntime() && cfg.deliveryMode === "test_allowlist" &&
+    cfg.allowlist.includes(recipient.trim().toLowerCase());
+}
+
 const defaultResendTransport: EmailTransport = {
   async send(params) {
+    if (!providerSendPermitted(params.to)) return { ok: false, status: 0, errorClass: "delivery_not_permitted", retryable: false };
     assertExternalServiceAllowed("resend");
     const apiKey = process.env.RESEND_API_KEY?.trim();
     if (!apiKey) {
@@ -132,17 +163,7 @@ const defaultResendTransport: EmailTransport = {
           text: params.text,
         }),
       });
-      if (res.ok) {
-        const body = await res.json().catch(() => ({} as any));
-        return { ok: true, status: res.status, messageId: body.id ?? `resend_${Date.now()}` };
-      }
-      if (res.status === 429) {
-        return { ok: false, status: 429, errorClass: "rate_limited", retryable: true };
-      }
-      if (res.status >= 500) {
-        return { ok: false, status: res.status, errorClass: "provider_5xx", retryable: true };
-      }
-      return { ok: false, status: res.status, errorClass: `provider_4xx_${res.status}`, retryable: false };
+      return await interpretProviderResponse(res);
     } catch {
       // Network timeout or ambiguous failure: retain reservation and require reconciliation
       return { ok: false, status: 0, errorClass: "ambiguous_network_error", retryable: false };
@@ -165,7 +186,8 @@ export type NotificationEnvironment = "production" | "development";
 export function resolveActiveNotificationEnvironment(
   cfg: ReturnType<typeof resolveEmailConfig> = resolveEmailConfig(),
 ): NotificationEnvironment {
-  return cfg.isDevelopmentEnv ? "development" : "production";
+  // Which records to report. An unresolved workspace still reports development, with delivery off.
+  return cfg.environmentClass === "production" ? "production" : "development";
 }
 
 /**
@@ -292,9 +314,12 @@ export async function scheduleNotification(params: {
     throw new Error("Transactional email delivery is disabled in production.");
   }
 
-  const mode = params.overrideModeForTest && params.overrideModeForTest !== "production"
-    ? params.overrideModeForTest
-    : cfg.deliveryMode;
+  // A test override can never make an ineligible environment deliver.
+  const mode: EmailDeliveryMode = !cfg.isDevelopmentEnv
+    ? "suppressed"
+    : params.overrideModeForTest && params.overrideModeForTest !== "production"
+      ? params.overrideModeForTest
+      : cfg.deliveryMode;
   // No commercial email is ever scheduled for an inquiry classified as a test record.
   const inquiryRef = /^inquiry:(\d+)$/.exec(params.correlationId ?? "");
   if (inquiryRef) {
@@ -482,7 +507,7 @@ export async function scheduleNotification(params: {
     [reservedOutboxId],
   );
 
-  const sendResult = await activeTransport.send({
+  const outcome = await sendReserved(reservedOutboxId!, {
     to: recipientNorm,
     from: cfg.fromAddress,
     replyTo: cfg.replyToAddress,
@@ -490,44 +515,66 @@ export async function scheduleNotification(params: {
     html: rendered.html,
     text: rendered.text,
     idempotencyKey: params.businessEventKey,
-  });
-
-  const finalState = sendResult.ok
-    ? "accepted"
-    : sendResult.errorClass === "ambiguous_network_error"
-      ? "reconciliation_required"
-      : sendResult.retryable
-        ? "deferred"
-        : "failed";
-  const nextAttempt = sendResult.retryable ? new Date(Date.now() + computeRetryDelayMs(1)) : null;
-
-  await pool.query(
-    `UPDATE notification_outbox
-     SET state = $2, provider_message_id = $3, last_error_class = $4, next_attempt_at = $5, updated_at = now()
-     WHERE id = $1`,
-    [reservedOutboxId, finalState, sendResult.messageId ?? null, sendResult.errorClass ?? null, nextAttempt],
-  );
-
-  // Reconcile any verified delivery events that arrived before provider_message_id was persisted
-  let effectiveState: string = finalState;
-  if (sendResult.messageId) {
-    const recon = await reconcilePendingDeliveryEvents({
-      outboxId: reservedOutboxId!,
-      providerMessageId: sendResult.messageId,
-      environmentScope: envScope,
-    });
-    if (recon.finalState) effectiveState = recon.finalState;
-  }
+  }, { attempt: 1, maxAttempts: Number.POSITIVE_INFINITY, environmentScope: envScope });
 
   return {
     outboxId: reservedOutboxId!,
     duplicate: false,
     reservedBudget: true,
-    state: effectiveState,
+    state: outcome.state,
     deliveryMode: "test_allowlist",
-    providerMessageId: sendResult.messageId ?? null,
-    errorClass: sendResult.errorClass ?? null,
+    providerMessageId: outcome.providerMessageId,
+    errorClass: outcome.errorClass,
   };
+}
+
+/**
+ * Hands a row already marked 'sending' to the provider once and records what is actually known. Anything
+ * uncertain becomes reconciliation_required, which is never resent automatically. The reservation and
+ * idempotency key stay, so a repeat of the same event cannot send again.
+ */
+async function sendReserved(
+  outboxId: number,
+  message: Parameters<EmailTransport["send"]>[0],
+  options: { attempt: number; maxAttempts: number; environmentScope: string },
+): Promise<{ state: string; providerMessageId: string | null; errorClass: string | null }> {
+  const result = await activeTransport.send(message)
+    .catch(() => ({ ok: false, status: 0, errorClass: "ambiguous_network_error", retryable: false } as Awaited<ReturnType<EmailTransport["send"]>>));
+  const providerMessageId = result.ok && isProviderMessageId(result.messageId) ? result.messageId : null;
+  const errorClass = result.ok ? (providerMessageId ? null : UNCONFIRMED) : result.errorClass ?? null;
+  const state = providerMessageId
+    ? "accepted"
+    : errorClass === UNCONFIRMED || errorClass === "ambiguous_network_error"
+      ? "reconciliation_required"
+      : result.retryable && options.attempt < options.maxAttempts
+        ? "deferred"
+        : "failed";
+  const nextAttemptAt = state === "deferred" ? new Date(Date.now() + computeRetryDelayMs(options.attempt)) : null;
+  const record = (recordedState: string, recordedError: string | null) => pool.query(
+    `UPDATE notification_outbox
+     SET state = $2, provider_message_id = COALESCE($3, provider_message_id), last_error_class = $4, next_attempt_at = $5, updated_at = now()
+     WHERE id = $1`,
+    [outboxId, recordedState, providerMessageId, recordedError, recordedState === "deferred" ? nextAttemptAt : null],
+  );
+
+  try {
+    await record(state, errorClass);
+  } catch {
+    // The provider may have the message but the result was not saved. If this also fails the row stays
+    // 'sending', which is not retryable either.
+    console.warn(`[Email] Outbox ${outboxId} could not record the provider outcome`);
+    await record("reconciliation_required", "persistence_failed_after_send").catch(() => {});
+    return { state: "reconciliation_required", providerMessageId, errorClass: "persistence_failed_after_send" };
+  }
+
+  if (!providerMessageId) return { state, providerMessageId, errorClass };
+  // Reconcile verified delivery events that arrived before provider_message_id was persisted.
+  const reconciled = await reconcilePendingDeliveryEvents({
+    outboxId,
+    providerMessageId,
+    environmentScope: options.environmentScope,
+  }).catch(() => null);
+  return { state: reconciled?.finalState || state, providerMessageId, errorClass };
 }
 
 /**
@@ -566,43 +613,39 @@ export async function retryReservedNotification(params: {
     return { retried: false, state: "failed", attemptCount: Number(row.attempt_count), providerMessageId: null, errorClass: "max_attempts_exhausted" };
   }
 
-  const nextAttemptCount = Number(row.attempt_count) + 1;
-  await pool.query(`UPDATE notification_outbox SET state = 'sending', attempt_count = $2, updated_at = now() WHERE id = $1`, [row.id, nextAttemptCount]);
+  const recipient = params.recipientEmail.trim().toLowerCase();
+  const refused = (errorClass: string) => ({
+    retried: false, state: row.state as string, attemptCount: Number(row.attempt_count),
+    providerMessageId: row.provider_message_id as string | null, errorClass,
+  });
+  if (!cfg.isDevelopmentEnv) return refused("delivery_not_permitted");
+  if (sha256(recipient) !== row.recipient_hash) return refused("recipient_mismatch");
+  const { rows: [suppressed] } = await pool.query(
+    `SELECT 1 FROM notification_suppression_list WHERE recipient_hash = $1 AND resolved_at IS NULL`,
+    [row.recipient_hash],
+  );
+  if (suppressed) return refused("recipient_suppressed");
 
+  const nextAttemptCount = Number(row.attempt_count) + 1;
   const rendered = renderEmailTemplate(row.notification_type as NotificationType, params.templateData);
-  const sendResult = await activeTransport.send({
-    to: params.recipientEmail.trim().toLowerCase(),
+  // Claim the row so two retries cannot both send it.
+  const claimed = await pool.query(
+    `UPDATE notification_outbox SET state = 'sending', attempt_count = $2, updated_at = now() WHERE id = $1 AND state = $3`,
+    [row.id, nextAttemptCount, row.state],
+  );
+  if (!claimed.rowCount) return refused("state_not_retryable");
+
+  const outcome = await sendReserved(row.id, {
+    to: recipient,
     from: cfg.fromAddress,
     replyTo: cfg.replyToAddress,
     subject: rendered.subject,
     html: rendered.html,
     text: rendered.text,
     idempotencyKey: row.business_event_key,
-  });
+  }, { attempt: nextAttemptCount, maxAttempts: Number(row.max_attempts), environmentScope: row.environment });
 
-  const finalState = sendResult.ok
-    ? "accepted"
-    : sendResult.errorClass === "ambiguous_network_error"
-      ? "reconciliation_required"
-      : sendResult.retryable && nextAttemptCount < Number(row.max_attempts)
-        ? "deferred"
-        : "failed";
-  const nextRetryAt = finalState === "deferred" ? new Date(Date.now() + computeRetryDelayMs(nextAttemptCount)) : null;
-
-  await pool.query(
-    `UPDATE notification_outbox
-     SET state = $2, provider_message_id = COALESCE($3, provider_message_id), last_error_class = $4, next_attempt_at = $5, updated_at = now()
-     WHERE id = $1`,
-    [row.id, finalState, sendResult.messageId ?? null, sendResult.errorClass ?? null, nextRetryAt],
-  );
-
-  return {
-    retried: true,
-    state: finalState,
-    attemptCount: nextAttemptCount,
-    providerMessageId: sendResult.messageId ?? null,
-    errorClass: sendResult.errorClass ?? null,
-  };
+  return { retried: true, attemptCount: nextAttemptCount, ...outcome };
 }
 
 export function verifyResendWebhookSignature(params: {
@@ -672,7 +715,8 @@ export function extractSenderDomain(senderFrom: string | null | undefined): stri
 export function resolveWebhookEnvironment(environmentScopeForTest?: string): string {
   if (environmentScopeForTest) return environmentScopeForTest;
   const raw = (process.env.NODE_ENV ?? "development").trim().toLowerCase();
-  if (raw === "development" || raw === "test" || raw === "") return "development";
+  // A deployment is production even if NODE_ENV claims development.
+  if (raw === "development" || raw === "test" || raw === "") return isDeployedRuntime() ? "production" : "development";
   if (raw === "production") return "production";
   throw new Error(`Unsupported or ambiguous NODE_ENV for webhook processing: '${raw}'.`);
 }
@@ -1034,6 +1078,7 @@ export function registerNotificationRoutes(app: Express) {
       const disabledReasons: string[] = [];
       const warnings: string[] = [];
 
+      if (isDev && !cfg.isDevelopmentEnv) disabledReasons.push("The runtime environment could not be determined, so delivery is off.");
       if (!cfg.apiKeyConfigured) {
         if (isDev) disabledReasons.push("RESEND_API_KEY is not configured in Replit Secrets.");
         warnings.push("Add a domain-scoped sending-only RESEND_API_KEY to Replit Secrets.");
@@ -1190,34 +1235,6 @@ export function registerNotificationRoutes(app: Express) {
     } catch {
       res.status(500).json({ message: "Unable to process controlled test email." });
     }
-  });
-
-  // Workspace user optional notification preferences
-  app.get("/api/notifications/preferences", async (req: Request, res) => {
-    if (!req.isAuthenticated?.() || !req.user?.id) return res.status(401).json({ message: "Not authenticated" });
-    const { rows } = await pool.query(
-      `SELECT category, enabled, updated_at FROM notification_preferences WHERE user_id = $1 ORDER BY category ASC`,
-      [req.user.id],
-    );
-    res.json({ optionalCategories: OPTIONAL_PREFERENCE_CATEGORIES, preferences: rows });
-  });
-
-  app.put("/api/notifications/preferences", async (req: Request, res) => {
-    if (!req.isAuthenticated?.() || !req.user?.id) return res.status(401).json({ message: "Not authenticated" });
-    const schema = z.object({
-      category: z.enum(OPTIONAL_PREFERENCE_CATEGORIES),
-      enabled: z.boolean(),
-    }).strict();
-    const parsed = schema.safeParse(req.body);
-    if (!parsed.success) return res.status(400).json({ message: "Only optional operational notification categories can be modified." });
-
-    await pool.query(
-      `INSERT INTO notification_preferences (workspace_id, user_id, category, enabled, updated_at)
-       VALUES ($1, $2, $3, $4, now())
-       ON CONFLICT (workspace_id, user_id, category) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()`,
-      [(req.user as any).workspaceId ?? null, req.user.id, parsed.data.category, parsed.data.enabled],
-    );
-    res.json({ ok: true, category: parsed.data.category, enabled: parsed.data.enabled });
   });
 
   // Ensure webhook route is registered if caller did not mount registerResendWebhookRoute earlier

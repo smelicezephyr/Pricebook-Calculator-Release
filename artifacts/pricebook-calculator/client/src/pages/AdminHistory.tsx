@@ -153,22 +153,22 @@ export default function AdminHistory() {
   const tenantMap = Object.fromEntries(tenants.map(t => [t.id, t.name]));
   const errorPushes = pushes.filter(p => (p.errorCount ?? 0) > 0 && p.errorMessages);
 
+  // Preferences belong to the workspace of the current session; the server decides which that is.
+  const PREFERENCES = "/api/notifications/preferences";
+  const preferences = useQuery<{
+    workspaceName: string;
+    preferences: { category: string; enabled: boolean; accountOptOut: boolean }[];
+  }>({ queryKey: [PREFERENCES], enabled: isAdmin, staleTime: 0, refetchOnMount: "always" });
+
   const emailToggleMutation = useMutation({
-    mutationFn: async (enabled: boolean) => {
-      await apiRequest("PUT", "/api/users/me/email-notifications", { enabled });
+    mutationFn: async (change: { category: string; enabled: boolean }) => {
+      await apiRequest("PUT", PREFERENCES, change);
     },
-    onSuccess: (_data, enabled) => {
-      queryClient.invalidateQueries({ queryKey: ["/api/auth/me"] });
-      toast({
-        title: enabled ? "Email notifications on" : "Email notifications off",
-        description: enabled
-          ? "Saved. Completion emails cover workspaces you own or administer, when email delivery is turned on."
-          : "You will no longer receive push notification emails.",
-      });
-    },
+    onSuccess: () => toast({ title: "Email preference saved" }),
     onError: () => {
       toast({ title: "Failed to update preference", variant: "destructive" });
     },
+    onSettled: () => queryClient.invalidateQueries({ queryKey: [PREFERENCES] }),
   });
 
   const sortedPushes = [...pushes].sort(
@@ -336,23 +336,37 @@ export default function AdminHistory() {
                   <CardDescription>All pricebook pushes across every tenant, most recent first.</CardDescription>
                 </div>
                 {/* Per-admin email notification toggle */}
-                <div className="flex items-center gap-2 shrink-0 pt-0.5" data-testid="email-notifications-toggle">
-                  <Bell size={14} className={user?.emailNotifications ? "text-primary" : "text-muted-foreground"} />
-                  <Switch
-                    id="email-notifications"
-                    checked={!!user?.emailNotifications}
-                    disabled={emailToggleMutation.isPending}
-                    onCheckedChange={enabled => emailToggleMutation.mutate(enabled)}
-                    data-testid="switch-email-notifications"
-                  />
-                  <Label htmlFor="email-notifications" className="text-sm select-none cursor-pointer">
-                    Email me on completion
-                  </Label>
-                </div>
               </div>
-              <p className="text-xs text-muted-foreground mt-2">
-                Completion emails are sent only when email delivery is turned on. Your choice is saved either way.
-              </p>
+              {isAdmin && preferences.data && (
+                <div className="mt-3 space-y-2" data-testid="email-notifications-toggle">
+                  <p className="text-sm font-medium flex items-center gap-2">
+                    <Bell size={14} aria-hidden="true" /> Email me about pushes in {preferences.data.workspaceName}
+                  </p>
+                  <div className="flex flex-wrap gap-x-6 gap-y-2">
+                    {[
+                      { category: "bulk_repricing_completed", label: "Completed" },
+                      { category: "bulk_repricing_failed", label: "Completed with errors" },
+                    ].map(({ category, label }) => {
+                      const current = preferences.data.preferences.find(p => p.category === category);
+                      return (
+                        <div key={category} className="flex items-center gap-2">
+                          <Switch
+                            id={category}
+                            checked={!!current?.enabled}
+                            disabled={emailToggleMutation.isPending || !!current?.accountOptOut}
+                            onCheckedChange={enabled => emailToggleMutation.mutate({ category, enabled })}
+                            data-testid={`switch-${category}`}
+                          />
+                          <Label htmlFor={category} className="text-sm select-none cursor-pointer">{label}</Label>
+                          {current?.accountOptOut && <span className="text-xs text-muted-foreground">(off by an earlier account-wide opt-out)</span>}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <p className="text-xs text-muted-foreground">Sent only when email delivery is turned on. Each workspace has its own choice.</p>
+                </div>
+              )}
+              {preferences.isError && <p className="text-xs text-destructive mt-2">Email preferences could not be loaded.</p>}
             </CardHeader>
             <CardContent>
               {pushesLoading ? (

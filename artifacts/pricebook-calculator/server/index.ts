@@ -1,3 +1,5 @@
+import { requestErrorHandler } from "./requestErrors";
+import { registerNotificationPreferenceRoutes } from "./notificationPreferences";
 import express, { type Request, Response, NextFunction } from "express";
 import session from "express-session";
 import connectPgSimple from "connect-pg-simple";
@@ -219,6 +221,7 @@ app.use((req, res, next) => {
   // Management remains reachable for paid recovery/removal, but invitation
   // creation and acceptance independently require real workspace coverage.
   registerWorkspaceTeam(app);
+  registerNotificationPreferenceRoutes(app);
   app.use("/api",enforceWorkspaceSubscription);
   registerCustomerBilling(app);
   registerStripeBilling(app,"customer");
@@ -228,20 +231,7 @@ app.use((req, res, next) => {
   // production static-file or development Vite SPA fallback middleware.
   registerApiNotFoundHandler(app);
 
-  app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
-    const status = err.status || err.statusCode || 500;
-    const message = err.message || "Internal Server Error";
-
-    // The JSON parser attaches the raw request body to its errors; it can hold invitation tokens.
-    if (err && typeof err === "object") delete err.body;
-    console.error("Internal Server Error:", err);
-
-    if (res.headersSent) {
-      return next(err);
-    }
-
-    return res.status(status).json({ message });
-  });
+  app.use(requestErrorHandler);
 
   // importantly only setup vite in development and after
   // setting up all the other routes so the catch-all route

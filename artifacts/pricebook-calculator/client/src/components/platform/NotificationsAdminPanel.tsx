@@ -551,7 +551,9 @@ export default function NotificationsAdminPanel() {
         text:
           res.state === "accepted"
             ? `Provider accepted connectivity test (ID: ${res.providerMessageId ?? "recorded"}). Provider acceptance does not confirm inbox delivery.`
-            : `Request recorded with state '${res.state}'${res.errorClass ? ` (${res.errorClass})` : ""}.`,
+            : res.state === "reconciliation_required"
+              ? "Delivery could not be confirmed. Check the provider before sending again."
+              : `Request recorded with state '${res.state}'${res.errorClass ? ` (${res.errorClass})` : ""}.`,
       });
       await qc.invalidateQueries({ queryKey: ["platform-admin", "notifications", "status"] });
     } catch (err) {
