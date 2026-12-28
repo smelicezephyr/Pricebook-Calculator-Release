@@ -124,7 +124,6 @@ export interface IStorage {
   listLoginEvents(limit?: number): Promise<{ id: number; userId: number | null; userEmail: string; userName: string; createdAt: Date | null }[]>;
 
   // Admin Email Notifications
-  getAdminEmailSubscribers(): Promise<User[]>;
   setEmailNotifications(userId: number, enabled: boolean): Promise<void>;
 }
 
@@ -878,11 +877,6 @@ export class DatabaseStorage implements IStorage {
     return await db.select().from(loginEvents)
       .orderBy(desc(loginEvents.createdAt))
       .limit(limit);
-  }
-
-  async getAdminEmailSubscribers(): Promise<User[]> {
-    return await db.select().from(users)
-      .where(and(eq(users.role, "admin"), eq(users.emailNotifications, true)));
   }
 
   async setEmailNotifications(userId: number, enabled: boolean): Promise<void> {

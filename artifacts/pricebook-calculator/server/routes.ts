@@ -75,12 +75,6 @@ export async function registerRoutes(
     res.json({ buildId: BUILD_ID });
   });
 
-  app.get("/api/config/smtp-status", (_req, res) => {
-    res.json({
-      configured: !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS),
-    });
-  });
-
   // Health check endpoint for deployment
   app.get("/health", (_req, res) => {
     res.status(200).json({ status: "ok" });

@@ -11,7 +11,7 @@ test("Phase 6G.4B.3: atomic canonical owner reconciliation, rollback, idempotenc
   // 1. Public endpoint method + path enforcement (Section 11)
   assert.equal(isPublicUnauthenticatedApiRequest("GET", "/version"), true);
   assert.equal(isPublicUnauthenticatedApiRequest("POST", "/version"), false);
-  assert.equal(isPublicUnauthenticatedApiRequest("GET", "/config/smtp-status"), true);
+  assert.equal(isPublicUnauthenticatedApiRequest("GET", "/config/smtp-status"), false);
   assert.equal(isPublicUnauthenticatedApiRequest("GET", "/public/pricing"), true);
   assert.equal(isPublicUnauthenticatedApiRequest("DELETE", "/public/pricing"), false);
   assert.equal(isPublicUnauthenticatedApiRequest("POST", "/public/pricing/intent"), true);

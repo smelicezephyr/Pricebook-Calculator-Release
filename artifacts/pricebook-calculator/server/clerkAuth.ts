@@ -214,7 +214,6 @@ export async function recordClerkLoginSession(req: any, user: Express.User, sess
 
 export const PUBLIC_UNAUTHENTICATED_API_ROUTES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["/version", new Set(["GET", "HEAD"])],
-  ["/config/smtp-status", new Set(["GET", "HEAD"])],
   ["/public/pricing", new Set(["GET", "HEAD"])],
   ["/public/pricing/intent", new Set(["POST"])],
   ["/public/inquiries", new Set(["POST"])],

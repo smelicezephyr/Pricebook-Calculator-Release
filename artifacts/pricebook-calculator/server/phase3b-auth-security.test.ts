@@ -263,7 +263,7 @@ test("Phase 6G.4B.2: bridgeClerkUser keeps public unauthenticated endpoints acce
   assert.equal(PUBLIC_UNAUTHENTICATED_API_PATHS.has("/public/pricing"), true);
   assert.equal(PUBLIC_UNAUTHENTICATED_API_PATHS.has("/public/pricing/intent"), true);
   assert.equal(PUBLIC_UNAUTHENTICATED_API_PATHS.has("/public/inquiries"), true);
-  assert.equal(PUBLIC_UNAUTHENTICATED_API_PATHS.has("/config/smtp-status"), true);
+  assert.equal(PUBLIC_UNAUTHENTICATED_API_PATHS.has("/config/smtp-status"), false);
   assert.equal(PUBLIC_UNAUTHENTICATED_API_PATHS.has("/auth/me"), false, "/auth/me must remain bridged to surface 409 account_link_required");
   assert.equal(PUBLIC_UNAUTHENTICATED_API_PATHS.has("/platform-admin/overview"), false, "Protected routes must never bypass bridgeClerkUser");
 

@@ -47,7 +47,7 @@ prices; further catalog expansion requires another explicit approval.**
 1. Select a paid Business test workspace. Open `/workspace-team` from Team
    navigation or User Management.
 2. Invite an existing marked fixture by its exact email. Verify its pending row,
-   72-hour expiry, and one reserved seat. If SMTP is unavailable, verify the
+   72-hour expiry, and one reserved seat. When delivery is suppressed (always in production), verify the
    honest delivery message and use the newly revealed copyable link.
 3. Resend. Verify the new link works and the former link fails.
 4. Revoke a pending invitation. Verify it releases the reservation and its link fails.

@@ -185,7 +185,6 @@ test("P6-3 (P5-004). Signed-out public pricing & inquiry endpoints succeed witho
   app.use("/api", (req, res, next) => {
     const publicApiPaths = new Set([
       "/version",
-      "/config/smtp-status",
       "/auth/me",
       "/public/pricing",
       "/public/pricing/intent",

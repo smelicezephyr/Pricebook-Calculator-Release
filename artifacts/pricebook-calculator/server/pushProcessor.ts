@@ -1554,26 +1554,21 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
       );
     }
 
-    // Email opted-in admins (fire-and-forget)
-    storage
-      .getAdminEmailSubscribers()
-      .then((subscribers) => {
-        if (subscribers.length > 0) {
-          sendPushCompleteNotification(
-            subscribers.map((u) => ({ email: u.email, name: u.name })),
-            {
-              tenantName: tenant.name,
-              pushedByName: historyItem.pushedByName ?? "Unknown",
-              status: finalStatus,
-              processedCount: results.processed,
-              updatedCount: results.updated,
-              skippedCount: results.skipped,
-              errorCount: results.errors.length,
-            },
-          ).catch((e) => console.error("[PushQueue] Email notification failed:", e));
-        }
-      })
-      .catch(() => {});
+    // Completion email (fire-and-forget). Recipients are resolved for this workspace and tenant at dispatch.
+    void sendPushCompleteNotification({
+      historyId,
+      workspaceId: historyItem.workspaceId ?? null,
+      tenantId: tenant.id,
+      summary: {
+        tenantName: tenant.name,
+        pushedByName: historyItem.pushedByName ?? "Unknown",
+        status: finalStatus,
+        processedCount: results.processed,
+        updatedCount: results.updated,
+        skippedCount: results.skipped,
+        errorCount: results.errors.length,
+      },
+    }).catch(() => console.warn(`[PushQueue] Completion email could not be prepared for history ${historyId}`));
     } finally {
       if (externalWritesDispatched && leaseLost) {
         await markExternalTenantReservationAmbiguous(

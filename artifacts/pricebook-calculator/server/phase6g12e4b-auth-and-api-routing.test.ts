@@ -344,7 +344,6 @@ function createProductionRepresentativeApp(
   app.use("/api", (req, res, next) => {
     const publicApiPaths = new Set([
       "/version",
-      "/config/smtp-status",
       "/auth/me",
       "/public/pricing",
       "/public/pricing/intent",

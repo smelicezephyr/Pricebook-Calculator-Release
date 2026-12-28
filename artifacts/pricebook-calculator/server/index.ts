@@ -195,7 +195,6 @@ app.use((req, res, next) => {
   app.use("/api", (req, res, next) => {
     const publicApiPaths = new Set([
       "/version",
-      "/config/smtp-status",
       "/auth/me",
       "/public/pricing",
       "/public/pricing/intent",
@@ -233,6 +232,8 @@ app.use((req, res, next) => {
     const status = err.status || err.statusCode || 500;
     const message = err.message || "Internal Server Error";
 
+    // The JSON parser attaches the raw request body to its errors; it can hold invitation tokens.
+    if (err && typeof err === "object") delete err.body;
     console.error("Internal Server Error:", err);
 
     if (res.headersSent) {

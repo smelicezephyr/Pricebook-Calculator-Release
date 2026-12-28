@@ -13,6 +13,7 @@ export const NOTIFICATION_TYPES = [
   "internal_sales_inquiry",
   "partner_approved",
   "workspace_invitation",
+  "push_completed",
   "onboarding_completed",
   "subscription_activated",
   "payment_failed",
@@ -278,15 +279,43 @@ export function renderEmailTemplate(
     case "workspace_invitation": {
       const workspaceName = sanitizeHeaderText(data.workspaceName ?? companyName, 120);
       const subject = `You've been invited to join ${workspaceName} on Pricebook Calculator`;
-      const text = `Hi ${firstName},\n\nYou have been invited to join the ${workspaceName} workspace on Pricebook Calculator. This invitation is scoped to your email address and expires automatically.`;
+      const link = sanitizeTrustedActionUrl(actionUrl);
+      const terms = "Sign in with this invited, verified email address to join. This invitation expires in 72 hours. If you did not expect it, ignore this email.";
+      const text = [
+        `Hi ${firstName},`,
+        "",
+        `You have been invited to join the ${workspaceName} workspace on Pricebook Calculator.`,
+        terms,
+        ...(link ? ["", link] : []),
+      ].join("\n");
       const html = wrapBrandedLayout({
         eyebrow: "Workspace Invitation",
         heading: `Join ${workspaceName} on Pricebook Calculator`,
-        bodyHtml: `<p>Hi ${escapeHtml(firstName)},</p><p>You have been invited to join <strong>${escapeHtml(workspaceName)}</strong> on Pricebook Calculator.</p><p>This invitation is scoped to your email address and expires automatically.</p>`,
+        bodyHtml: `<p>Hi ${escapeHtml(firstName)},</p><p>You have been invited to join <strong>${escapeHtml(workspaceName)}</strong> on Pricebook Calculator.</p><p>${escapeHtml(terms)}</p>`,
         ctaLabel: "Accept Workspace Invitation",
         ctaUrl: actionUrl,
       });
       return { type, version: EMAIL_TEMPLATE_VERSION, subject, html, text, category: "required_transactional" };
+    }
+
+    case "push_completed": {
+      const tenantName = sanitizeHeaderText(data.tenantName ?? "your tenant", 140);
+      const status = sanitizeHeaderText(data.status ?? "completed", 30);
+      const rows: Array<[string, string]> = [
+        ["Tenant", tenantName],
+        ["Pushed by", sanitizeHeaderText(data.pushedByName ?? "Unknown", 120)],
+        ["Status", status],
+        ...([["Processed", "processedCount"], ["Updated", "updatedCount"], ["Skipped", "skippedCount"], ["Errors", "errorCount"]] as const)
+          .map(([label, key]): [string, string] => [label, String(Number(data[key]) || 0)]),
+      ];
+      const subject = sanitizeHeaderText(`ServiceTitan push ${status}: ${tenantName}`);
+      const text = [`ServiceTitan push ${status}.`, "", ...rows.map(([label, value]) => `${label}: ${value}`)].join("\n");
+      const html = wrapBrandedLayout({
+        eyebrow: "Pricebook Push",
+        heading: `ServiceTitan push ${status}`,
+        bodyHtml: rows.map(([label, value]) => `<p style="margin:0 0 4px;"><strong>${label}:</strong> ${escapeHtml(value)}</p>`).join(""),
+      });
+      return { type, version: EMAIL_TEMPLATE_VERSION, subject, html, text, category: "optional_operational" };
     }
 
     case "onboarding_completed": {

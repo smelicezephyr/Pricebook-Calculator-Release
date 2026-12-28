@@ -18,14 +18,15 @@ type Team = {
   invitations: { id: number; email: string; expiresAt: string; status: "pending" | "expired" }[];
   seatLimit: number; seatsUsed: number; pendingInvitations: number; canInvite: boolean;
 };
-type InviteResult = { id: number; token: string; expiresAt: string; delivery: "sent" | "not_configured" | "failed" };
+type InviteResult = { id: number; token: string; expiresAt: string; delivery: "sent" | "suppressed" | "unconfirmed" | "failed" };
 
 const TEAM_KEY = ["/api/workspace/team"];
 const fmt = (d: string) => new Date(d).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 const deliveryText: Record<InviteResult["delivery"], string> = {
   sent: "Invitation email sent.",
-  not_configured: "Email delivery is not configured. Share the link below directly.",
-  failed: "Email delivery failed. Share the link below directly, or resend.",
+  suppressed: "No email was sent: delivery is turned off for this message. Share the link below directly.",
+  unconfirmed: "Email delivery could not be confirmed. Share the link below directly.",
+  failed: "The email was not sent. Share the link below directly, or resend.",
 };
 
 export default function WorkspaceTeam() {

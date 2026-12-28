@@ -1,11 +1,10 @@
 import type { Express, RequestHandler } from "express";
 import { clerkClient } from "@clerk/express";
 import { getSafeClerkAuth } from "./clerkAuth";
-import nodemailer from "nodemailer";
 import { pool } from "./db";
 import { workspaceEntitlements } from "./billingState";
 import { platformCsrf as requireSameOrigin, csrfToken } from "./platformSecurity";
-import { isEmailConfigured } from "./email";
+import { sendWorkspaceInvitationEmail } from "./email";
 import { acceptInvitation, invitationHash, InvitationError, issueInvitation, pendingInvitation,
   removeWorkspaceMember, requireInvitationManager, revokeInvitation } from "./workspaceInvitations";
 
@@ -15,7 +14,11 @@ declare module "express-session" {
 const route = (fn: RequestHandler): RequestHandler => async(req,res,next)=>{
   try { await fn(req,res,next); } catch(error) {
     if(error instanceof InvitationError) return res.status(error.status).json({code:error.code,message:error.message});
-    next(error);
+    // Not passed to the general error logger: database errors here can quote addresses or token hashes.
+    const code=(error as {code?:unknown})?.code;
+    console.error(`[Invitations] Request failed${typeof code==="string"&&/^[A-Z0-9_]{1,40}$/.test(code)?` (${code})`:""}`);
+    if(res.headersSent) return;
+    res.status(500).json({message:"Unable to process the invitation request. Try again."});
   }
 };
 // The entry point is public only to holders of a high-entropy invitation. It never
@@ -71,19 +74,10 @@ export function registerInvitationAcceptance(app: Express) {
   }));
 }
 async function deliver(req:any,invitation:Awaited<ReturnType<typeof issueInvitation>>) {
-  let delivery:"sent"|"not_configured"|"failed"="not_configured";
-  if(isEmailConfigured()){
-    try{
-      // Same-origin/CSRF validation already ran. Do not guess a production hostname.
-      const origin=new URL(req.get("origin")).origin;
-      const url=`${origin}/accept-invitation#${invitation.token}`;
-      await nodemailer.createTransport({host:process.env.SMTP_HOST,port:Number(process.env.SMTP_PORT||587),
-        secure:process.env.SMTP_SECURE==="true",auth:{user:process.env.SMTP_USER,pass:process.env.SMTP_PASS}})
-        .sendMail({from:process.env.SMTP_FROM||process.env.SMTP_USER,to:invitation.email,
-          subject:"Pricebook Calc workspace invitation",text:`You have been invited to ${invitation.workspaceName}.\nSign in with your invited, verified email to join:\n${url}\nThis link expires in 72 hours. If unexpected, ignore it.`});
-      delivery="sent";
-    }catch{delivery="failed";} // Never log mail payloads, provider errors, or the token.
-  }
+  // Same-origin/CSRF validation already ran. Do not guess a production hostname.
+  const delivery=await sendWorkspaceInvitationEmail({id:invitation.id,email:invitation.email,
+    workspaceName:invitation.workspaceName,expiresAt:invitation.expiresAt,
+    acceptUrl:`${new URL(req.get("origin")).origin}/accept-invitation#${invitation.token}`});
   return {id:invitation.id,token:invitation.token,expiresAt:invitation.expiresAt,delivery};
 }
 export function registerWorkspaceTeam(app: Express) {
