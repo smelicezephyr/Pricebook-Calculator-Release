@@ -392,3 +392,17 @@ mtime_ms = 1798572068549
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/73ff0cae-c6ff-498b-8954-3286c6c1708a/1deaf64a-47a6-4321-929c-9a7d4132d417"
 storage_version_token = "1798572642514593"
 content_type = "text/markdown"
+
+[[outputs]]
+id = "Rirl6IENRqAx2Racmvt3r"
+uri = "file://artifacts/pricebook-calculator/docs/phase6g12f6c1a8-push-safeguards-investigation.md"
+type = "text"
+title = "ServiceTitan push safeguards: findings and design"
+description = "Every write path, prioritized findings, proposed corrections and decisions needed."
+logical_id = "afda9a9e-ca43-473a-b552-9339613369f3"
+content_hash = "sha256:f4155511bc0a54a0e5f83ac1769ca761f0aa33fbb93893966b8121aca3c6c7c7"
+size = 10890
+mtime_ms = 1798573629656
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/afda9a9e-ca43-473a-b552-9339613369f3/f498777d-0f4c-4d13-9f57-9a668f155ee7"
+storage_version_token = "1798573641535059"
+content_type = "text/markdown"
