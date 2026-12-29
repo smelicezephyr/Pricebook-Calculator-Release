@@ -778,7 +778,7 @@ export default function PushHistoryPage() {
                         {(item.status === 'completed' ||
                           item.status === 'failed' ||
                           item.status === 'cancelled' ||
-                          item.status === 'reverted') && (
+                          item.status === 'reverted') && !item.pushType?.startsWith('new_') && (
                           <Button
                             variant="outline"
                             size="sm"

@@ -40,6 +40,9 @@ export class AccountLinkRequiredError extends Error {
   }
 }
 
+/** Server-written history. Result fields are for work that already finished when it is recorded. */
+export type NewPushHistory = InsertPushHistory & Partial<Pick<PushHistory, "processedCount" | "updatedCount" | "completedAt">>;
+
 export interface IStorage {
   ensureWorkspaceForUser(userId: number, displayName: string): Promise<Workspace>;
   getWorkspace(workspaceId: number): Promise<Workspace | undefined>;
@@ -88,7 +91,7 @@ export interface IStorage {
   // Push History
   getPushHistory(tenantId?: number, workspaceId?: number): Promise<PushHistory[]>;
   getPushHistoryItem(id: number): Promise<PushHistory | undefined>;
-  createPushHistory(item: InsertPushHistory): Promise<PushHistory>;
+  createPushHistory(item: NewPushHistory): Promise<PushHistory>;
   updatePushHistory(id: number, updates: Partial<PushHistory>): Promise<PushHistory>;
   deletePushHistory(id: number): Promise<void>;
   getPendingPushes(tenantId: number): Promise<PushHistory[]>;
@@ -568,7 +571,7 @@ export class DatabaseStorage implements IStorage {
     return item;
   }
 
-  async createPushHistory(item: InsertPushHistory): Promise<PushHistory> {
+  async createPushHistory(item: NewPushHistory): Promise<PushHistory> {
     const [tenant] = await db.select({ workspaceId: tenants.workspaceId })
       .from(tenants)
       .where(eq(tenants.id, item.tenantId))

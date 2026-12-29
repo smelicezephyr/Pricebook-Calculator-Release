@@ -325,7 +325,9 @@ test("P5C-5. Starter single-item repricing & creation allowed (with scope verifi
     const overCapCreate = await fetch(`${base}/api/servicetitan/${tStarter.id}/services`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-actor": "starter" },
-      body: JSON.stringify({ code: "TEST-1", displayName: "Single Task", description: "Desc", price: 150 }),
+      body: JSON.stringify({ code: "TEST-1", displayName: "Single Task", description: "Desc", price: 150, history: {
+        pushType: "new_system", targetMePercent: 20, salesTaxPercent: 5, laborMode: "percent", laborHourlyRate: 100, laborPercent: 7,
+        laborBurdenPercent: 20, commissionPercent: 10, commissionBurdenPercent: 20, financingFeePercent: 6, roundUp: false } }),
     });
     assert.equal(overCapCreate.status, 409);
     assert.equal((await overCapCreate.json()).code, "managed_item_limit_reached");

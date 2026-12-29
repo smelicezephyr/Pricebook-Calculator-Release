@@ -2174,6 +2174,22 @@ export async function registerRoutes(
     }
   });
 
+  /** The calculator values shown in Push History. Everything else in the record is set by the server. */
+  const snapshotNumber = z.union([z.string(), z.number()]).transform(Number).pipe(z.number().finite()).transform(String);
+  const taskHistorySchema = z.object({
+    pushType: z.enum(["new_system", "new_repair"]),
+    targetMePercent: snapshotNumber,
+    salesTaxPercent: snapshotNumber,
+    laborMode: z.string().min(1).max(20),
+    laborHourlyRate: snapshotNumber,
+    laborPercent: snapshotNumber,
+    laborBurdenPercent: snapshotNumber,
+    commissionPercent: snapshotNumber,
+    commissionBurdenPercent: snapshotNumber,
+    financingFeePercent: snapshotNumber,
+    roundUp: z.boolean(),
+  }).strict();
+
   const createServiceSchema = z.object({
     code: z.string().min(1, "Code is required").max(31, "Code must be 31 characters or less"),
     displayName: z.string().min(1, "Name is required"),
@@ -2206,8 +2222,14 @@ export async function registerRoutes(
       return res.status(403).json({ message: "You don't have permission to add new tasks" });
     }
     let validatedBody;
+    let taskHistory: z.infer<typeof taskHistorySchema>;
     try {
       validatedBody = createServiceSchema.parse(req.body);
+      const snapshot = taskHistorySchema.safeParse(req.body?.history);
+      if (!snapshot.success) {
+        return res.status(400).json({ message: "The pricing details for Push History are missing or invalid. Reload the page and try again.", field: "history" });
+      }
+      taskHistory = snapshot.data;
       if (validatedBody.price !== undefined && (!Number.isFinite(validatedBody.price) || validatedBody.price < 0)) {
         return res.status(400).json({ message: "Calculated task price must be a finite non-negative amount." });
       }
@@ -2259,25 +2281,14 @@ export async function registerRoutes(
       });
     }
     const { externalTenantKey, ownerToken } = reservationAttempt.reservation;
+    let service: unknown;
     try {
       if (!(await verifyExternalTenantReservation(externalTenantKey, ownerToken))) {
         await releaseManagedItemReservations({ workspaceId: req.workspace!.id, tenantId, externalServiceIds: [provisionalKey] });
         return res.status(409).json({ message: "External tenant reservation ownership was lost before dispatch." });
       }
       const api = new ServiceTitanAPI(tenant);
-      const service = await api.createService(validatedBody);
-      await releaseManagedItemReservations({ workspaceId: req.workspace!.id, tenantId, externalServiceIds: [provisionalKey] });
-      const createdId = (service as any)?.id;
-      if (createdId !== undefined && createdId !== null) {
-        await markManagedItemActive({
-          workspaceId: req.workspace!.id,
-          tenantId,
-          externalServiceId: String(createdId),
-          operationType: "create",
-        });
-      }
-      await releaseExternalTenantReservation(externalTenantKey, ownerToken);
-      res.status(201).json(service);
+      service = await api.createService(validatedBody);
     } catch (err: any) {
       const classified = classifyError(err);
       if (classified.isAmbiguous) {
@@ -2292,8 +2303,45 @@ export async function registerRoutes(
         await releaseExternalTenantReservation(externalTenantKey, ownerToken);
       }
       console.error(`[CreateService] Error creating service:`, err.message);
-      res.status(500).json({ message: err.message });
+      return res.status(500).json({ message: err.message });
     }
+
+    // The task now exists in ServiceTitan. A local failure from here on must never be reported as a failed
+    // creation, or it would be created again. Each step is attempted on its own.
+    const afterCreate = async (step: string, work: () => Promise<unknown>) => {
+      try {
+        await work();
+        return true;
+      } catch (err: any) {
+        console.error(`[CreateService] Task created in ServiceTitan, but ${step} failed for tenant ${tenantId}:`, err.message);
+        return false;
+      }
+    };
+    const historyRecorded = await afterCreate("recording history", () => storage.createPushHistory({
+      ...taskHistory,
+      tenantId,
+      status: "completed",
+      completedAt: new Date(),
+      categoryIds: "[]",
+      laborHours: String(validatedBody.hours ?? 0),
+      processedCount: 1,
+      updatedCount: 1,
+      pushedByUserId: req.user?.id ?? null,
+      pushedByName: req.user?.name ?? null,
+    }));
+    await afterCreate("releasing the pending item", () =>
+      releaseManagedItemReservations({ workspaceId: req.workspace!.id, tenantId, externalServiceIds: [provisionalKey] }));
+    const createdId = (service as any)?.id;
+    if (createdId !== undefined && createdId !== null) {
+      await afterCreate("tracking the managed item", () => markManagedItemActive({
+        workspaceId: req.workspace!.id,
+        tenantId,
+        externalServiceId: String(createdId),
+        operationType: "create",
+      }));
+    }
+    await afterCreate("releasing the tenant reservation", () => releaseExternalTenantReservation(externalTenantKey, ownerToken));
+    res.status(201).json({ ...(service as object), historyRecorded });
   });
 
   const uploadImageSchema = z.object({
@@ -2738,7 +2786,6 @@ export async function registerRoutes(
       targetMePercent,
       targetGmPercent: clientTargetGmPercent,
       roundUp,
-      historyId: clientHistoryId, // Optional: frontend may have already created history
       salesTaxPercent: clientSalesTaxPercent,
       laborMode: clientLaborMode,
       laborPercent: clientLaborPercent,
@@ -2898,40 +2945,26 @@ export async function registerRoutes(
 
     // Always persist the job durably as 'pending' first so atomic claiming handles
     // deployment-wide concurrency, per-tenant exclusivity, and fair workspace scheduling.
-    let historyId = clientHistoryId;
-    if (historyId) {
-      const existing = await storage.getPushHistoryItem(Number(historyId));
-      if (!existing || existing.workspaceId !== req.workspace!.id || existing.tenantId !== tenantId) {
-        return res.status(403).json({ message: "Invalid push history reference for this tenant." });
-      }
-      await storage.updatePushHistory(existing.id, {
-        status: 'pending',
-        jobParams: JSON.stringify(jobParams),
-      });
-      historyId = existing.id;
-    } else {
-      const history = await storage.createPushHistory({
-        tenantId,
-        status: 'pending',
-        pushType: 'update',
-        categoryIds: JSON.stringify(categoryIds),
-        targetMePercent: storedTargetPercent.toString(),
-        salesTaxPercent: salesTaxPercent.toString(),
-        laborMode,
-        laborHourlyRate: laborHourlyRate.toString(),
-        laborPercent: laborPercent.toString(),
-        laborBurdenPercent: laborBurdenPercent.toString(),
-        commissionPercent: commissionPercent.toString(),
-        commissionBurdenPercent: commissionBurdenPercent.toString(),
-        financingFeePercent: financingFeePercent.toString(),
-        roundUp: shouldRoundUp,
-        skipZeroEquipment,
-        jobParams: JSON.stringify(jobParams),
-        pushedByUserId: req.user?.id ?? null,
-        pushedByName: req.user?.name ?? null,
-      });
-      historyId = history.id;
-    }
+    const { id: historyId } = await storage.createPushHistory({
+      tenantId,
+      status: 'pending',
+      pushType: 'update',
+      categoryIds: JSON.stringify(categoryIds),
+      targetMePercent: storedTargetPercent.toString(),
+      salesTaxPercent: salesTaxPercent.toString(),
+      laborMode,
+      laborHourlyRate: laborHourlyRate.toString(),
+      laborPercent: laborPercent.toString(),
+      laborBurdenPercent: laborBurdenPercent.toString(),
+      commissionPercent: commissionPercent.toString(),
+      commissionBurdenPercent: commissionBurdenPercent.toString(),
+      financingFeePercent: financingFeePercent.toString(),
+      roundUp: shouldRoundUp,
+      skipZeroEquipment,
+      jobParams: JSON.stringify(jobParams),
+      pushedByUserId: req.user?.id ?? null,
+      pushedByName: req.user?.name ?? null,
+    });
 
     // Trigger durable worker claim immediately
     await pushQueue.triggerDrain();
@@ -3207,44 +3240,6 @@ export async function registerRoutes(
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
       res.json(item);
-    } catch (err: any) {
-      res.status(500).json({ message: err.message });
-    }
-  });
-
-  app.post("/api/push-history", requirePushAccess, async (req, res) => {
-    try {
-      const tenantId = Number(req.body?.tenantId);
-      if (!Number.isInteger(tenantId) || !(await canAccessTenant(req, tenantId))) {
-        return res.status(403).json({ message: "You don't have access to this tenant" });
-      }
-      const { workspaceId: _ignoredWs, ...safeBody } = req.body ?? {};
-      const item = await storage.createPushHistory({
-        ...safeBody,
-        tenantId,
-        pushedByUserId: req.user?.id ?? null,
-        pushedByName: req.user?.name ?? null,
-      });
-      res.status(201).json(item);
-    } catch (err: any) {
-      res.status(500).json({ message: err.message });
-    }
-  });
-
-  app.patch("/api/push-history/:id", requirePushAccess, async (req, res) => {
-    try {
-      const id = Number(req.params.id);
-      if (isNaN(id)) {
-        return res.status(400).json({ message: "Invalid ID" });
-      }
-      const existing = await storage.getPushHistoryItem(id);
-      if (!existing) return res.status(404).json({ message: "Push history item not found" });
-      if (!(await canAccessTenant(req, existing.tenantId))) {
-        return res.status(403).json({ message: "You don't have access to this tenant" });
-      }
-      const { workspaceId: _ignoredWs, tenantId: _ignoredTenant, id: _ignoredId, ...safeUpdates } = req.body ?? {};
-      const updated = await storage.updatePushHistory(id, safeUpdates);
-      res.json(updated);
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -3526,6 +3521,9 @@ export async function registerRoutes(
       }
       if (req.user?.role !== "admin" && (req.user?.pushPermission === "add_new_only" || req.user?.pushPermission === "none")) {
         return res.status(403).json({ message: "You don't have permission to reprice the pricebook" });
+      }
+      if (historyItem.pushType === "new_system" || historyItem.pushType === "new_repair") {
+        return res.status(400).json({ message: "A single new task can't be run again. Create it from Add New instead." });
       }
 
       const tenant = await storage.getTenantWithCredentials(historyItem.tenantId, req.workspace!.id);

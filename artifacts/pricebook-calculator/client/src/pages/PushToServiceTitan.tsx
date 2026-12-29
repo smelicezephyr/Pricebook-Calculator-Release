@@ -695,6 +695,19 @@ export default function PushToServiceTitan() {
       // Add account name (required field for service creation)
       // ServiceTitan uses account names like "Sales", not numeric IDs
       serviceData.account = newTaskGlAccount || "Sales";
+      serviceData.history = {
+        pushType: "new_system",
+        targetMePercent,
+        salesTaxPercent,
+        laborMode,
+        laborHourlyRate,
+        laborPercent,
+        laborBurdenPercent,
+        commissionPercent,
+        commissionBurdenPercent,
+        financingFeePercent,
+        roundUp,
+      };
 
       const response = await fetch(`/api/servicetitan/${selectedTenantId}/services`, {
         method: 'POST',
@@ -755,34 +768,19 @@ export default function PushToServiceTitan() {
         }
       }
 
-      toast({
-        title: "Success",
-        description: `Task "${newTaskName}" created successfully with price $${newTaskCalculatedPrice.toFixed(2)}`,
-      });
-
-      fetch("/api/push-history", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          tenantId: selectedTenantId,
-          status: "completed",
-          pushType: "new_system",
-          categoryIds: "[]",
-          targetMePercent,
-          salesTaxPercent,
-          laborMode,
-          laborHourlyRate,
-          laborHours: newTaskHours,
-          laborPercent,
-          laborBurdenPercent,
-          commissionPercent,
-          commissionBurdenPercent,
-          financingFeePercent,
-          roundUp,
-          updatedCount: 1,
-          processedCount: 1,
-        }),
-      }).catch(() => {});
+      if (createdService.historyRecorded === false) {
+        toast({
+          title: "Created in ServiceTitan, not saved to Push History",
+          description: `Task "${newTaskName}" now exists in ServiceTitan at $${newTaskCalculatedPrice.toFixed(2)}. Do not create it again. Only the local history entry is missing.`,
+          variant: "destructive",
+          duration: 60000,
+        });
+      } else {
+        toast({
+          title: "Success",
+          description: `Task "${newTaskName}" created successfully with price $${newTaskCalculatedPrice.toFixed(2)}`,
+        });
+      }
 
       resetNewTaskForm();
     } catch (err: any) {
@@ -896,6 +894,19 @@ export default function PushToServiceTitan() {
       // Add account name (required field for service creation)
       // ServiceTitan uses account names like "Sales", not numeric IDs
       serviceData.account = repairGlAccount || "Sales";
+      serviceData.history = {
+        pushType: "new_repair",
+        targetMePercent,
+        salesTaxPercent: repairSalesTaxPercent,
+        laborMode: repairLaborMode,
+        laborHourlyRate: repairLaborRate,
+        laborPercent,
+        laborBurdenPercent: String(safeNum(settings?.laborBurdenPercent, PRICING_DEFAULTS.LABOR_BURDEN_PCT)),
+        commissionPercent: repairCommissionPercent,
+        commissionBurdenPercent,
+        financingFeePercent: repairFinancingFeePercent,
+        roundUp,
+      };
 
       const response = await fetch(`/api/servicetitan/${selectedTenantId}/services`, {
         method: 'POST',
@@ -956,34 +967,19 @@ export default function PushToServiceTitan() {
         }
       }
 
-      toast({
-        title: "Success",
-        description: `Repair task "${repairName}" created successfully with price $${repairCalculatedPrice.toFixed(2)}`,
-      });
-
-      fetch("/api/push-history", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          tenantId: selectedTenantId,
-          status: "completed",
-          pushType: "new_repair",
-          categoryIds: "[]",
-          targetMePercent,
-          salesTaxPercent: repairSalesTaxPercent,
-          laborMode: repairLaborMode,
-          laborHourlyRate: repairLaborRate,
-          laborHours: repairLaborHours,
-          laborPercent,
-          laborBurdenPercent: String(safeNum(settings?.laborBurdenPercent, PRICING_DEFAULTS.LABOR_BURDEN_PCT)),
-          commissionPercent: repairCommissionPercent,
-          commissionBurdenPercent,
-          financingFeePercent: repairFinancingFeePercent,
-          roundUp,
-          updatedCount: 1,
-          processedCount: 1,
-        }),
-      }).catch(() => {});
+      if (createdService.historyRecorded === false) {
+        toast({
+          title: "Created in ServiceTitan, not saved to Push History",
+          description: `Repair task "${repairName}" now exists in ServiceTitan at $${repairCalculatedPrice.toFixed(2)}. Do not create it again. Only the local history entry is missing.`,
+          variant: "destructive",
+          duration: 60000,
+        });
+      } else {
+        toast({
+          title: "Success",
+          description: `Repair task "${repairName}" created successfully with price $${repairCalculatedPrice.toFixed(2)}`,
+        });
+      }
 
       resetRepairForm();
     } catch (err: any) {
