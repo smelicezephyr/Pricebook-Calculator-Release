@@ -364,3 +364,31 @@ mtime_ms = 1798566801228
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/55aefb88-10c3-420d-94be-54a64caf9f09/02422fa8-7f4a-4fb6-a69b-e2a278b6c81d"
 storage_version_token = "1798567606495620"
 content_type = "text/markdown"
+
+[[outputs]]
+id = "j8CT288TRFM4zmKIKiI-3"
+uri = "file://artifacts/pricebook-calculator/docs/phase6g12f6c7d-request-integrity.md"
+type = "text"
+title = "Report 1: withdrawal request fixes"
+description = "What the browser now keeps, server checks, screen messages and limits."
+logical_id = "42cd9c34-712a-4d55-aeba-977d8ded5dbd"
+content_hash = "sha256:b7c8fae7badca218656118fd2d2c46483d70105de313de0ab207e30a56575d05"
+size = 1697
+mtime_ms = 1798570704789
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/42cd9c34-712a-4d55-aeba-977d8ded5dbd/a3f1ae82-f724-4eb6-bd71-234930702e60"
+storage_version_token = "1798571136585678"
+content_type = "text/markdown"
+
+[[outputs]]
+id = "9-qcXfWtOCxLcpMLriHxc"
+uri = "file://artifacts/pricebook-calculator/docs/phase6g12f6c7d-suppression-attribution-design.md"
+type = "text"
+title = "Report 2: suppression attribution design"
+description = "Proposal for email corrections. Design only, nothing changed."
+logical_id = "73ff0cae-c6ff-498b-8954-3286c6c1708a"
+content_hash = "sha256:a38652387d9993bb70e198092665cc2d103170457fe6b2e55370e6fb9f73afe4"
+size = 7190
+mtime_ms = 1798570699801
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/73ff0cae-c6ff-498b-8954-3286c6c1708a/8b097f79-e31a-4594-98e3-ead33f94e63d"
+storage_version_token = "1798571136978523"
+content_type = "text/markdown"
