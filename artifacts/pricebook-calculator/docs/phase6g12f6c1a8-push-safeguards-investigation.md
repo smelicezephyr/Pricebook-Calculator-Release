@@ -97,12 +97,28 @@ Records with originals cannot be deleted. No new table is required.
 **Deploying:** drain or cancel queued jobs before release. Jobs queued by the old version lack the new target fields
 and should fail with "submit again", writing nothing.
 
-## Decisions needed
+## Proposed requirements for independent review (not authorized for implementation)
 
-1. Remove the cost test and single-item reprice routes? (Recommended.)
-2. Do admins and managers stay exempt from the minimum margin, and should it cover every calculation mode?
-3. Who may clear an uncertain-outcome lock: workspace owner or platform owner?
-4. Should bulk repricing count against the managed item limit?
+These design directions were given after the investigation. Where they differ from the sections above, these govern.
+
+| # | Requirement | Findings | Still to be defined |
+|---|---|---|---|
+| R1 | Remove the unused cost-test and single-item reprice actions, preserving legitimate supported workflows. | F1, F16 | Confirm no screen or outside caller depends on them. |
+| R2 | Enforce the configured minimum margin in all applicable pricing modes, using final calculated results. | F5, F9, F21 | How margin is calculated for each mode. |
+| R3 | Replace silent manager and administrator exemptions with explicit, documented, authorized overrides. | F9 | Who may override, required reason, audit record. |
+| R4 | Preserve intentionally zero-priced services and credits through a separately defined policy. | design step 3 | The policy. It replaces the blanket "not negative" check. |
+| R5 | Require reconciliation before clearing an uncertain ServiceTitan operation lock. | F7, F15 | Evidence that counts as reconciled. |
+| R6 | Limit reconciliation authority to workspace owners and specifically authorized workspace administrators. | F7 | How an administrator is authorized and revoked. |
+| R7 | Count distinct active managed services against plan capacity, including bulk repricing. | F22 | Existing catalogs already over capacity. |
+| R8 | Never count an already managed service twice. | F22 | Existing reservation key already supports this. |
+| R9 | Preserve original pricing evidence before external writes. | F2 | None. |
+| R10 | Never allow deletion of active execution or recovery evidence. | F3 | Retention of finished, unreversed records. |
+| R11 | Preserve accurate partial reversal outcomes. | F12, F13 | None. |
+
+## Still open
+
+- How long to keep finished push records that have not been reversed.
+- Whether add-only users may cancel a reprice (F23).
 
 ## Until corrected
 
