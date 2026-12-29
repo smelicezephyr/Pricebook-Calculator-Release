@@ -17,6 +17,8 @@ import {
   setRateLimitEnvForTests,
 } from "./salesInquiries";
 import { compareManifest } from "./consentLifecycle";
+import { sendWithdrawal } from "../client/src/lib/withdrawalRequestId";
+import { randomUUID } from "node:crypto";
 import { marketingExportBody } from "./consentTestSupport";
 import { transform } from "esbuild";
 
@@ -176,9 +178,11 @@ async function prepare(admin: Api["admin"], tag: string) {
   return { id, email, next, requests };
 }
 
-// Phase 6G.12F.6C.1A.7 investigation. "FINDING" tests state the required behaviour and fail until an approved
-// fix lands. "CONTROL" tests must keep passing. "OBSERVED" tests record current behaviour for the design review.
+// Phase 6G.12F.6C.1A.7. "FINDING" tests failed before the 1A.7B fix. "APPROVED" tests replace the investigation's
+// records of the earlier behaviour with the approved behaviour.
 
+const reviewRows = async (id: number) => (await pool.query(
+  `SELECT * FROM prospect_privacy_requests WHERE inquiry_id = $1 AND reason LIKE 'Earlier email address%' ORDER BY id`, [id])).rows;
 const bodyFor = (kind: Kind) => (kind === "record-inquiry-withdrawal" ? withdrawBody : marketingBody);
 const correct = async (admin: Api["admin"], id: number, to: string) =>
   assert.equal((await admin(`inquiries/${id}/correct-email`, correctionBody(to))).status, 200);
@@ -246,7 +250,7 @@ for (const kind of KINDS) {
     });
   });
 
-  test(`OBSERVED: ${kind} after two corrections reaches the seen and current addresses, not the one between`, async () => {
+  test(`APPROVED: ${kind} after two corrections reaches only the current address and reviews both earlier ones`, async () => {
     await withApp(async ({ admin }) => {
       const [x, y, z] = ["x", "y", "z"].map((n) => `chain-${n}-${kind}@example.invalid`);
       const a = await seed(x, { company: `chain ${kind}` });
@@ -254,7 +258,8 @@ for (const kind of KINDS) {
       await correct(admin, a, z);
       assert.equal((await get(a)).marketing_consent, false, "a correction never grants permission");
       assert.equal((await admin(`inquiries/${a}/${kind}`, { ...bodyFor(kind), expectedEmail: x })).status, 200);
-      assert.deepEqual([await active(x), await active(y), await active(z)], [true, false, true]);
+      assert.deepEqual([await active(x), await active(y), await active(z)], [false, false, true]);
+      assert.equal((await reviewRows(a)).filter((r) => r.status === "verification_pending").length, 2);
     });
   });
 }
@@ -311,7 +316,7 @@ test("OBSERVED: a resent request is indistinguishable from a new one and also mo
   });
 });
 
-test("OBSERVED: a privacy request raised before a correction completes on the new address alone", async () => {
+test("APPROVED: a privacy request raised before a correction cannot complete while the old address is unresolved", async () => {
   await withApp(async ({ admin }) => {
     const old = "subject-old@example.invalid", next = "subject-new@example.invalid";
     const a = await seed(old, { company: "subject" });
@@ -319,7 +324,8 @@ test("OBSERVED: a privacy request raised before a correction completes on the ne
     const requestId = (await created.json()).privacyRequest.id;
     await correct(admin, a, next);
     assert.equal((await admin(`inquiries/${a}/withdraw-marketing-consent`, marketingBody)).status, 200);
-    assert.equal((await admin(`inquiries/${a}/privacy-requests/${requestId}`, { status: "completed", reason: "Handled" }, {}, "PATCH")).status, 200);
+    assert.equal((await admin(`inquiries/${a}/privacy-requests/${requestId}`, { status: "completed", reason: "Handled" }, {}, "PATCH")).status, 409);
+    assert.equal((await reviewRows(a)).length, 1, "the block leaves a visible review behind");
     assert.equal(await active(old), false);
   });
 });
@@ -334,20 +340,254 @@ test("OBSERVED: another owner's opt-out follows an inquiry that is corrected awa
   });
 });
 
-test("OBSERVED: the recovery file does not reflect a withdrawal made again after reconsent", async () => {
-  await withApp(async ({ admin }) => {
-    const email = "recovery@example.invalid";
+// ── Earlier-address review ────────────────────────────────────────────────
+
+const complete = (admin: Api["admin"], id: number, requestId: number) =>
+  admin(`inquiries/${id}/privacy-requests/${requestId}`, { status: "completed", reason: "Handled" }, {}, "PATCH");
+const suppressBody = (previousEmail: string, confirmedInquiryCount: number) => ({
+  decision: "suppress", previousEmail, evidence: "request_sent_from_address", requestReference: "REQ-0003",
+  confirmedInquiryCount, reason: "Verified from that mailbox", confirm: true,
+});
+const code = async (r: Response) => [r.status, (await r.json()).code];
+
+test("APPROVED: a review stays open through corrections, withdrawals, reopening and status edits", async () => {
+  await withApp(async ({ admin, base, headers }) => {
+    const adminGet = (p: string) => fetch(`${base}/api/platform-admin/${p}`, { headers: headers() });
+    const [x, y, z] = ["x", "y", "z"].map((n) => `sticky-${n}@example.invalid`);
+    const a = await seed(x, { company: "sticky" });
+    const made = await admin(`inquiries/${a}/privacy-requests`, { requestType: "inquiry_withdrawal", reason: "Prospect asked" });
+    const originalRequest = (await made.json()).privacyRequest.id;
+    await correct(admin, a, y);
+    const res = await admin(`inquiries/${a}/record-inquiry-withdrawal`, { ...withdrawBody, expectedEmail: x });
+    const body = await res.json();
+    assert.deepEqual([body.previousAddressUnresolved, body.previousAddressInquiryCount, body.suppressionActive], [true, 0, true]);
+    const [review] = await reviewRows(a);
+    assert.match(review.reason, /NOT suppressed/);
+    const listed = await (await adminGet(`inquiries/${a}`)).json();
+    assert.equal(listed.privacyRequests.find((r: any) => r.id === review.id).previous_address_review, "open");
+
+    const patch = (status: string) => admin(`inquiries/${a}/privacy-requests/${review.id}`, { status, reason: "Tidy up" }, {}, "PATCH");
+    for (const status of ["completed", "declined"]) assert.deepEqual(await code(await patch(status)), [409, "review_resolution_required"]);
+    assert.equal((await patch("received")).status, 200);
+    await correct(admin, a, z);
+    assert.equal((await admin(`inquiries/${a}/withdraw-marketing-consent`, marketingBody)).status, 200);
+    assert.equal((await admin(`inquiries/${a}/reopen`, { reason: "Asked to resume", confirmReopen: true })).status, 200);
+    assert.deepEqual(await code(await patch("completed")), [409, "review_resolution_required"], "still under review");
+    assert.equal((await admin(`inquiries/${a}/record-inquiry-withdrawal`, withdrawBody)).status, 200);
+    assert.deepEqual(await code(await complete(admin, a, originalRequest)), [409, "previous_address_unresolved"]);
+    // The later correction (y to z) is reviewed too, so each earlier address is resolved on its own.
+    assert.equal((await reviewRows(a)).length, 2);
+    for (const r of await reviewRows(a)) {
+      assert.equal((await admin(`inquiries/${a}/privacy-requests/${r.id}/resolve-previous-address`,
+        { decision: "not_requesters", reason: "Mistyped address", confirm: true })).status, 200);
+    }
+    assert.equal((await complete(admin, a, originalRequest)).status, 200);
+    // x was never current during a withdrawal; y and z were.
+    assert.deepEqual([await active(x), await active(y), await active(z)], [false, true, true]);
+  });
+});
+
+test("APPROVED: suppressing an earlier address needs its own verification and shows who is affected", async () => {
+  await withApp(async (api) => {
+    const { admin, submit } = api;
+    const s = await mistypedThenOwnerJoins(api, "resolve");
+    assert.equal((await admin(`inquiries/${s.a}/withdraw-marketing-consent`, { ...marketingBody, expectedEmail: s.shared })).status, 200);
+    const [review] = await reviewRows(s.a);
+    const url = (action: string) => `inquiries/${s.a}/privacy-requests/${review.id}/${action}`;
+    const evidenceBefore = await get(s.a);
+
+    assert.deepEqual(await code(await admin(url("previous-address-preview"), { previousEmail: "someone-else@example.invalid" })), [409, "address_mismatch"]);
+    assert.deepEqual(await (await admin(url("previous-address-preview"), { previousEmail: s.shared })).json(),
+      { matchingInquiryCount: 1, otherInquiryCount: 1, alreadySuppressed: false });
+    assert.equal(await active(s.shared), false, "looking changes nothing");
+    const resolve = (body: object, extra = {}) => admin(url("resolve-previous-address"), body, extra);
+    assert.equal((await resolve({ ...suppressBody(s.shared, 1), evidence: undefined })).status, 400, "no verification");
+    assert.equal((await resolve(suppressBody(s.shared, 1), { "x-test-role": "admin2" })).status, 403);
+    assert.deepEqual(await code(await resolve(suppressBody("someone-else@example.invalid", 0))), [409, "address_mismatch"]);
+    assert.deepEqual(await code(await resolve(suppressBody(s.shared, 0))), [409, "affected_count_changed"]);
+    assert.equal(await active(s.shared), false);
+
+    assert.equal((await resolve(suppressBody(s.shared, 1))).status, 200);
+    assert.equal(await active(s.shared), true);
+    assert.equal((await get(s.b.id)).marketing_consent, false, "the whole mailbox is opted out once verified");
+    const after = await get(s.a);
+    for (const column of ["marketing_consent", "original_marketing_consent", "consent_recorded_at", "disclosure_version"]) {
+      assert.deepEqual(after[column], evidenceBefore[column], column);
+    }
+    assert.deepEqual(await code(await resolve(suppressBody(s.shared, 1))), [409, "review_closed"]);
+    assert.deepEqual(await code(await admin(`inquiries/${s.a}/privacy-requests/${review.id}`, { status: "received", reason: "Reopen it" }, {}, "PATCH")), [409, "review_closed"]);
+    assert.ok((await submit(s.shared, "C resolve")).ok);
+    assert.equal((await byEmail(s.shared, "C resolve")).marketing_consent, false);
+
+    // The review itself stores no address and no new email hash.
+    const stored = JSON.stringify([await reviewRows(s.a), (await pool.query(
+      `SELECT details FROM platform_audit_logs WHERE action LIKE 'prospect.previous_address_review%' AND details->>'inquiryId' = $1`, [String(s.a)])).rows]);
+    assert.doesNotMatch(stored, /@|[0-9a-f]{12}/);
+  });
+});
+
+test("APPROVED: declining an earlier address leaves its owner's consent alone and grants none", async () => {
+  await withApp(async (api) => {
+    const s = await mistypedThenOwnerJoins(api, "decline");
+    const sent = { ...marketingBody, expectedEmail: s.shared, requestId: randomUUID() };
+    for (const replayed of [false, true]) {
+      const body = await (await api.admin(`inquiries/${s.a}/withdraw-marketing-consent`, sent)).json();
+      assert.deepEqual([body.replayed, body.previousAddressUnresolved], [replayed, true]);
+    }
+    assert.equal((await reviewRows(s.a)).length, 1);
+    const [review] = await reviewRows(s.a);
+    assert.equal((await api.admin(`inquiries/${s.a}/privacy-requests/${review.id}/resolve-previous-address`,
+      { decision: "not_requesters", reason: "Mistyped address", confirm: true })).status, 200);
+    assert.equal((await get(s.b.id)).marketing_consent, true);
+    assert.equal((await get(s.a)).marketing_consent, false);
+    assert.equal(await active(s.shared), false);
+    assert.equal((await reviewRows(s.a))[0].status, "declined");
+  });
+});
+
+// ── Repeat withdrawals and duplicate requests ─────────────────────────────
+
+for (const kind of KINDS) {
+  test(`APPROVED: copies of one ${kind} are processed once; a new one is recorded`, async () => {
+    await withApp(async ({ admin }) => {
+      const email = `dedupe-${kind}@example.invalid`;
+      const a = await seed(email, { company: `dedupe ${kind}` });
+      const send = (requestId: string, reason = "Prospect asked", id = a, path: string = kind) =>
+        admin(`inquiries/${id}/${path}`, { ...bodyFor(path as Kind), reason, requestId });
+      assert.equal((await send(randomUUID())).status, 200);
+      const first = await suppression(email), before = await evidence(a);
+
+      const repeat = randomUUID();
+      const copies = await Promise.all(Array.from({ length: 6 }, () => send(repeat, "Asked a second time")));
+      assert.deepEqual(copies.map((r) => r.status), [200, 200, 200, 200, 200, 200]);
+      assert.equal((await Promise.all(copies.map((r) => r.json()))).filter((b) => b.replayed).length, 5);
+      assert.deepEqual(await evidence(a), { lifecycle: before.lifecycle + 1, inquiry: before.inquiry + 1, platform: before.platform + 1 });
+      const second = await suppression(email);
+      assert.deepEqual(second.suppressed_at, first.suppressed_at);
+      assert.ok(second.updated_at > first.updated_at);
+
+      const event = (await pool.query("SELECT * FROM consent_lifecycle_events WHERE inquiry_id = $1 ORDER BY id DESC LIMIT 1", [a])).rows[0];
+      assert.deepEqual([event.event_type, event.environment, event.actor_name, event.reason], ["marketing_withdrawn", "development", "owner", "Asked a second time"]);
+      assert.ok(event.created_at);
+      assert.deepEqual([event.details.repeat, event.details.suppressionActive], [true, true]);
+      assert.equal(new Date(event.details.originalSuppressedAt).getTime(), first.suppressed_at.getTime());
+      assert.ok(event.details.reconsentCutoff);
+      await assert.rejects(pool.query("UPDATE consent_lifecycle_events SET reason = 'x' WHERE id = $1", [event.id]), /immutable/);
+
+      // A late retry after a reconsent writes nothing and does not withdraw again.
+      if (kind === "record-inquiry-withdrawal") {
+        assert.equal((await admin(`inquiries/${a}/reopen`, { reason: "Asked to resume", confirmReopen: true })).status, 200);
+      }
+      assert.equal((await admin(`inquiries/${a}/marketing-reconsent`, reconsentBody(email))).status, 200);
+      const settled = [await evidence(a), await suppression(email), await get(a)];
+      const late = await (await send(repeat, "Asked a second time")).json();
+      assert.deepEqual([late.replayed, late.suppressionActive], [true, false], "the reply says consent is not currently withdrawn");
+      assert.deepEqual([await evidence(a), await suppression(email), await get(a)], settled);
+
+      const other = await seed(`dedupe-other-${kind}@example.invalid`, { company: `other ${kind}` });
+      assert.deepEqual(await code(await send(repeat, "Other record", other)), [409, "request_id_reused"]);
+      assert.deepEqual(await code(await send(repeat, "Other action", a, KINDS.find((k) => k !== kind)!)), [409, "request_id_reused"]);
+      assert.equal((await get(other)).marketing_consent, true);
+
+      assert.equal((await send(randomUUID(), "A new request")).status, 200);
+      assert.equal(await active(email), true);
+    });
+  });
+}
+
+test("APPROVED: the screen reuses a request id until it gets a definite answer, including after a refresh", async () => {
+  const saved = new Map<string, string>();
+  const store = { getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => void saved.set(k, v), removeItem: (k: string) => void saved.delete(k) };
+  const ids: string[] = [];
+  const attempt = (status?: number, reason = "Prospect asked", now = 1_000) =>
+    sendWithdrawal({ action: "marketing", inquiryId: 7, reason }, async (id) => {
+      ids.push(id);
+      if (status !== 200) throw Object.assign(new Error("failed"), status ? { status } : {});
+    }, store, now).catch(() => {});
+  await attempt();          // no response
+  await attempt(503);       // a page refresh keeps the same storage
+  await attempt(403);
+  await attempt(200);
+  assert.equal(new Set(ids).size, 1);
+  await attempt(200);       // a new deliberate withdrawal
+  assert.equal(new Set(ids).size, 2);
+  await attempt(409);
+  await attempt(500);
+  assert.equal(new Set(ids).size, 4);
+  await attempt(500, "A different request");
+  await attempt(200, "Prospect asked", 1_000 + 16 * 60 * 1000);
+  assert.equal(new Set(ids).size, 6);
+});
+
+// ── Recovery files ────────────────────────────────────────────────────────
+
+test("APPROVED: recovery files tell withdrawal, reconsent and a newer withdrawal apart, or stay blocked", async () => {
+  await withApp(async ({ base, headers, admin }) => {
+    const email = "recovery@example.invalid", hash = marketingSuppressionEmailHash(email);
     const a = await seed(email, { company: "recovery" });
-    assert.equal((await admin(`inquiries/${a}/withdraw-marketing-consent`, marketingBody)).status, 200);
-    const made = await admin("marketing-recovery/manifest", { startNewHistory: true, reason: "Synthetic history" });
-    assert.equal(made.status, 200);
-    const manifest = await made.json();
+    await seed("recovery-other@example.invalid", { company: "recovery other" });
+    const file = async (body: object) => (await admin("marketing-recovery/manifest", body)).json();
+    const exportWith = async (manifest: object) => {
+      const res = await fetch(`${base}/api/platform-admin/inquiries/export`, { method: "POST", headers: headers(),
+        body: JSON.stringify({ exportProfile: "marketing", recoveryManifest: manifest, confirmNewestRecoveryFile: true }) });
+      return res.status === 200 ? "exported" : (await res.json()).code;
+    };
+    const withdraw = () => admin(`inquiries/${a}/withdraw-marketing-consent`, marketingBody);
+    const pause = () => new Promise((done) => setTimeout(done, 5));
+
+    // 1. The original withdrawal is on the file.
+    await withdraw();
+    await pause();
+    const original = await file({ startNewHistory: true, reason: "Synthetic history" });
+    assert.ok(original.entries.includes(hash));
+    assert.equal(await exportWith(original), "exported");
+
+    // 2. Verified reconsent. The old file cannot show this is still the latest state. This is also exactly what a
+    //    database restored to before a later withdrawal looks like.
     assert.equal((await admin(`inquiries/${a}/marketing-reconsent`, reconsentBody(email))).status, 200);
-    // This is also the state a restore to this moment would have after the next withdrawal is lost.
+    assert.equal(await exportWith(original), "recovery_lift_unconfirmed");
+    for (const confirmLiftedEntries of [undefined, 2]) {
+      const refused = await file({ previousManifest: original, confirmLiftedEntries });
+      assert.deepEqual([refused.code, refused.liftedCount], ["recovery_lift_confirmation_required", 1]);
+    }
+
+    // 3. A newer withdrawal: neither file made before it is accepted.
+    const afterReconsent = await file({ previousManifest: original, confirmLiftedEntries: 1 });
+    assert.equal(afterReconsent.entries.includes(hash), false);
+    assert.equal(await exportWith(afterReconsent), "exported");
+    await pause();
+    await withdraw();
+    assert.equal(await exportWith(original), "recovery_manifest_outdated");
+    assert.equal(await exportWith(afterReconsent), "recovery_manifest_outdated");
+
+    // 4. An owner who lost the newer withdrawal in a restore, and holds the old file, can put it back.
+    const latest = await file({ previousManifest: afterReconsent });
+    assert.equal(await exportWith(latest), "exported");
+    assert.equal((await admin(`inquiries/${a}/marketing-reconsent`, reconsentBody(email))).status, 200);
+    assert.equal(await exportWith(latest), "recovery_lift_unconfirmed");
+    const reconciled = await admin("marketing-recovery/reconcile",
+      { manifest: latest, reason: "Cannot confirm the lift", confirmReconciliation: true, resuppressLifted: true });
+    assert.deepEqual(await reconciled.json(), { approved: true, restored: 1 });
+    assert.equal(await active(email), true);
+    assert.equal((await get(a)).marketing_consent, false);
+    assert.equal(await exportWith(latest), "exported");
+
+    // A repeat withdrawal of a listed address also dates the file.
+    await pause();
+    await withdraw();
+    assert.equal(await exportWith(latest), "recovery_manifest_outdated");
+  });
+});
+
+// The known limit, recorded so nobody mistakes the checks above for complete protection.
+test("LIMIT: a withdrawal made after the newest file and then lost cannot be detected without outside storage", async () => {
+  await withApp(async ({ admin }) => {
+    const a = await seed("limit@example.invalid", { company: "limit" });
+    const made = await admin("marketing-recovery/manifest", { startNewHistory: true, reason: "Synthetic history" });
+    const manifest = await made.json();
+    // Restoring a snapshot from before the next withdrawal gives exactly this present state.
     const restored = await compareManifest(pool, "development", manifest);
-    assert.equal(restored.valid && !restored.missing.includes(marketingSuppressionEmailHash(email)), true);
-    assert.equal((await admin(`inquiries/${a}/withdraw-marketing-consent`, marketingBody)).status, 200);
-    const current = await compareManifest(pool, "development", manifest);
-    assert.equal(current.valid && !current.missing.includes(marketingSuppressionEmailHash(email)), true);
+    assert.equal(restored.valid && !restored.missing.length && !restored.lifted.length && !restored.withdrawnSince, true);
+    assert.ok(a);
   });
 });

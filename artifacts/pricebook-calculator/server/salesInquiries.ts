@@ -12,12 +12,19 @@ import {
   getConsentLifecycleReady,
   isInquiryCurrentlyWithdrawn,
   lockForWithdrawal,
+  lockInquiryActions,
   lockSuppressionKeys,
   checkMarketingExport,
   getOpenRecoveryHold,
   recordLifecycleEvent,
   registerConsentLifecycle,
 } from "./consentLifecycle";
+import {
+  REVIEW_STATE_COLUMN,
+  isWithdrawalRequestType,
+  listReviews,
+  openPreviousAddressReviews,
+} from "./previousAddressReview";
 import { MARKETING_EXPORT_LOCK, isMarketingExportLocked } from "./marketingExportLock";
 import { PROVISIONAL_RETENTION_POLICY } from "@shared/retentionPolicy";
 import { INQUIRY_DISCLOSURE_VERSION } from "@shared/inquiryConsent";
@@ -3016,8 +3023,8 @@ export function registerSalesInquiries(app: Express) {
             ? pool.query(
                 `SELECT id, inquiry_id, environment, request_type, status, requested_at,
                         completed_at, actor_user_id, actor_name, reason, fulfillment_evidence,
-                        created_at, updated_at
-                   FROM prospect_privacy_requests
+                        created_at, updated_at, ${REVIEW_STATE_COLUMN}
+                   FROM prospect_privacy_requests AS r
                   WHERE environment = $1
                   ORDER BY created_at DESC, id DESC
                   LIMIT 500`,
@@ -3141,8 +3148,9 @@ export function registerSalesInquiries(app: Express) {
       const privacyRequests = privacySchema.storageReady
         ? (await pool.query(
             `SELECT id, inquiry_id, environment, request_type, status, requested_at,
-                    completed_at, actor_user_id, actor_name, reason, fulfillment_evidence, created_at, updated_at
-               FROM prospect_privacy_requests WHERE environment = $1 AND inquiry_id = $2
+                    completed_at, actor_user_id, actor_name, reason, fulfillment_evidence, created_at, updated_at,
+                    ${REVIEW_STATE_COLUMN}
+               FROM prospect_privacy_requests AS r WHERE environment = $1 AND inquiry_id = $2
               ORDER BY created_at DESC, id DESC`, [environment, id])).rows
         : [];
       const testHistory = governanceReady
@@ -3722,6 +3730,8 @@ export function registerSalesInquiries(app: Express) {
             reason: z.string().trim().min(5, "Provide a brief administrative reason (at least 5 characters).").max(500),
             // The address shown to the administrator when they chose to withdraw.
             expectedEmail: z.string().trim().max(320).optional(),
+            // Identifies one deliberate withdrawal, so a resent copy is not processed again.
+            requestId: z.string().uuid().optional(),
           })
           .strict();
         const parsed = schema.safeParse(req.body ?? {});
@@ -3734,27 +3744,43 @@ export function registerSalesInquiries(app: Express) {
         try {
           await client.query("BEGIN");
           // Lock order: inquiry, then addresses (as public submission does), then the row.
-          const locked = await lockForWithdrawal(client, { environment, id, expectedEmail: parsed.data.expectedEmail, lifecycleReady });
-          if (!("emails" in locked)) {
+          const locked = await lockForWithdrawal(client, {
+            environment, id, expectedEmail: parsed.data.expectedEmail, lifecycleReady,
+            requestId: parsed.data.requestId, action: "marketing_withdrawal",
+          });
+          if ("status" in locked) {
             await client.query("ROLLBACK");
             return res.status(locked.status).json({ code: locked.code, message: locked.message });
           }
+          const actor = { id: req.user?.id ?? null, name: req.user?.name ?? req.user?.email ?? "Platform Owner" };
           const { rows: [existing] } = await client.query(
-            `SELECT inquiry_type FROM sales_inquiries WHERE id = $1 AND environment = $2`, [id, environment]);
-
-          // Suppresses every matching inquiry in this environment. Never changes sales stage.
-          const outcomes = [];
-          for (const email of locked.emails) {
-            outcomes.push(await applyMarketingSuppression(client, {
+            `SELECT inquiry_type, business_email FROM sales_inquiries WHERE id = $1 AND environment = $2`, [id, environment]);
+          let outcome: { alreadyWithdrawn: boolean; affectedCount: number };
+          let review: { reviewIds: number[]; inquiryCount: number | null } = { reviewIds: [], inquiryCount: null };
+          if ("replay" in locked) {
+            outcome = { alreadyWithdrawn: Boolean(locked.replay.repeat), affectedCount: Number(locked.replay.suppressedInquiryCount) };
+            review.reviewIds = (await listReviews(client, environment, id)).filter((r) => !r.resolved).map((r) => r.requestId);
+          } else {
+            // Suppresses every inquiry sharing the current address. Never changes sales stage.
+            outcome = await applyMarketingSuppression(client, {
               environment,
-              email,
+              email: locked.email,
               inquiryId: id,
               inquiryType: existing.inquiry_type,
-              actor: { id: req.user?.id ?? null, name: req.user?.name ?? req.user?.email ?? "Platform Owner" },
+              actor,
               reason: parsed.data.reason,
               lifecycleReady,
-            }));
+              requestedAction: "marketing_withdrawal",
+              requestId: parsed.data.requestId,
+            });
+            if (locked.earlierEmail) {
+              review = {
+                reviewIds: await openPreviousAddressReviews(client, { environment, inquiryId: id, actor }),
+                inquiryCount: (await getMarketingSuppressionStatus(client, environment, locked.earlierEmail)).matchingInquiryCount,
+              };
+            }
           }
+          const current = await getMarketingSuppressionStatus(client, environment, existing.business_email);
 
           const { rows: [updatedTarget] } = await client.query(
             `SELECT id, environment, inquiry_type, status, qualification_status,
@@ -3770,9 +3796,12 @@ export function registerSalesInquiries(app: Express) {
 
           await client.query("COMMIT");
           return res.status(200).json({
-            alreadyWithdrawn: outcomes.every((o) => o.alreadyWithdrawn),
-            suppressedInquiryCount: outcomes.reduce((n, o) => n + o.affectedCount, 0),
-            previousAddressAlsoSuppressed: locked.emails.length > 1,
+            alreadyWithdrawn: outcome.alreadyWithdrawn,
+            suppressedInquiryCount: outcome.affectedCount,
+            replayed: "replay" in locked,
+            suppressionActive: current.suppressionActive,
+            previousAddressUnresolved: review.reviewIds.length > 0,
+            previousAddressInquiryCount: review.inquiryCount,
             inquiry: updatedTarget,
           });
         } catch (txErr) {
@@ -3848,6 +3877,7 @@ export function registerSalesInquiries(app: Express) {
               errorMap: () => ({ message: "Choose how the withdrawal request was verified." }),
             }),
             expectedEmail: z.string().trim().max(320).optional(),
+            requestId: z.string().uuid().optional(),
             effectiveAt: z.string().datetime({ message: "Effective date is invalid." }).optional(),
           })
           .strict()
@@ -3865,30 +3895,54 @@ export function registerSalesInquiries(app: Express) {
           const columns = `id, inquiry_type, business_email, status, qualification_status, inquiry_withdrawn_at,
                            inquiry_withdrawal_effective_at, inquiry_withdrawn_by_name,
                            inquiry_withdrawal_verification_method, inquiry_withdrawal_reason, inquiry_reopened_at`;
-          const locked = await lockForWithdrawal(client, { environment, id, expectedEmail: parsed.data.expectedEmail, lifecycleReady: true });
-          if (!("emails" in locked)) {
+          const locked = await lockForWithdrawal(client, {
+            environment, id, expectedEmail: parsed.data.expectedEmail, lifecycleReady: true,
+            requestId: parsed.data.requestId, action: "inquiry_withdrawal",
+          });
+          if ("status" in locked) {
             await client.query("ROLLBACK");
             return res.status(locked.status).json({ code: locked.code, message: locked.message });
           }
           const { rows: [existing] } = await client.query(
             `SELECT ${columns} FROM sales_inquiries WHERE id = $1 AND environment = $2`, [id, environment]);
           const actor = { id: req.user?.id ?? null, name: req.user?.name ?? req.user?.email ?? "Platform Owner" };
-          // Marketing withdrawal happens in the same transaction, including on a repeat click.
-          for (const email of locked.emails) {
-            await applyMarketingSuppression(client, {
-              environment,
-              email,
-              inquiryId: id,
-              inquiryType: existing.inquiry_type,
-              actor,
-              reason: parsed.data.reason,
-              lifecycleReady: true,
+          if ("replay" in locked) {
+            const current = await getMarketingSuppressionStatus(client, environment, existing.business_email);
+            await client.query("COMMIT");
+            const { business_email: _omitted, ...view } = existing;
+            return res.status(200).json({
+              alreadyWithdrawn: true, replayed: true, suppressionActive: current.suppressionActive,
+              previousAddressUnresolved: (await listReviews(client, environment, id)).some((r) => !r.resolved),
+              inquiry: view,
             });
           }
+          // Marketing withdrawal happens in the same transaction, including on a repeat.
+          await applyMarketingSuppression(client, {
+            environment,
+            email: locked.email,
+            inquiryId: id,
+            inquiryType: existing.inquiry_type,
+            actor,
+            reason: parsed.data.reason,
+            lifecycleReady: true,
+            requestedAction: "inquiry_withdrawal",
+            requestId: parsed.data.requestId,
+            verificationMethod: parsed.data.verificationMethod,
+          });
+          const reviewIds = locked.earlierEmail
+            ? await openPreviousAddressReviews(client, { environment, inquiryId: id, actor })
+            : [];
+          const outcome = {
+            suppressionActive: true,
+            previousAddressUnresolved: reviewIds.length > 0,
+            previousAddressInquiryCount: locked.earlierEmail
+              ? (await getMarketingSuppressionStatus(client, environment, locked.earlierEmail)).matchingInquiryCount
+              : null,
+          };
           const publicView = ({ business_email: _omitted, ...row }: Record<string, unknown>) => row;
           if (isInquiryCurrentlyWithdrawn(existing)) {
             await client.query("COMMIT");
-            return res.status(200).json({ alreadyWithdrawn: true, inquiry: publicView(existing) });
+            return res.status(200).json({ alreadyWithdrawn: true, ...outcome, inquiry: publicView(existing) });
           }
           const actorName = req.user?.name ?? req.user?.email ?? "Platform Owner";
           const { rows: [updated] } = await client.query(
@@ -3930,7 +3984,7 @@ export function registerSalesInquiries(app: Express) {
             effectiveAt: updated.inquiry_withdrawal_effective_at,
           });
           await client.query("COMMIT");
-          return res.status(200).json({ alreadyWithdrawn: false, inquiry: publicView(updated) });
+          return res.status(200).json({ alreadyWithdrawn: false, ...outcome, inquiry: publicView(updated) });
         } catch (txErr) {
           await client.query("ROLLBACK").catch(() => {});
           throw txErr;
@@ -4118,8 +4172,9 @@ export function registerSalesInquiries(app: Express) {
         const client = await pool.connect();
         try {
           await client.query("BEGIN");
+          await lockInquiryActions(client, environment, id);
           const { rows: [existing] } = await client.query(
-            `SELECT r.id, r.inquiry_id, r.environment, r.request_type, r.status, r.requested_at, r.completed_at,
+            `SELECT r.id, r.inquiry_id, r.environment, r.request_type, r.status, r.requested_at, r.completed_at, r.created_at, r.reason,
                     i.inquiry_type, i.status AS inquiry_status, i.qualification_status, i.business_email,
                     i.marketing_consent, i.marketing_consent_withdrawn_at,
                     i.inquiry_withdrawn_at, i.inquiry_withdrawal_effective_at, ${reopenedCol}
@@ -4133,6 +4188,14 @@ export function registerSalesInquiries(app: Express) {
           if (!existing) {
             await client.query("ROLLBACK");
             return res.status(404).json({ code: "privacy_request_not_found", message: "Privacy request not found in this environment." });
+          }
+
+          const review = (await listReviews(client, environment, id)).find((r) => r.requestId === requestId);
+          if (review && (review.resolved || parsed.data.status === "completed" || parsed.data.status === "declined")) {
+            await client.query("ROLLBACK");
+            return res.status(409).json(review.resolved
+              ? { code: "review_closed", message: "This earlier-address review is resolved and cannot be changed." }
+              : { code: "review_resolution_required", message: "Resolve this review by verifying the earlier address. It cannot be completed or declined here." });
           }
 
           let verifiedEvidence: Record<string, unknown> | null = null;
@@ -4220,6 +4283,22 @@ export function registerSalesInquiries(app: Express) {
           }
 
           const actorName = req.user?.name ?? req.user?.email ?? "Platform Owner";
+          if (parsed.data.status === "completed" && isWithdrawalRequestType(existing.request_type)) {
+            // A withdrawal is not finished while an earlier address of this inquiry is unresolved, including one
+            // replaced after the request was made.
+            const open = reopenedCol
+              ? await openPreviousAddressReviews(client, {
+                  environment, inquiryId: id, actor: { id: req.user?.id ?? null, name: actorName }, since: existing.created_at,
+                })
+              : [];
+            if (open.length) {
+              await client.query("COMMIT");
+              return res.status(409).json({
+                code: "previous_address_unresolved",
+                message: "Not completed: an earlier email address of this inquiry is still unresolved. Resolve its review first.",
+              });
+            }
+          }
           const { rows: [updated] } = await client.query(
             `UPDATE prospect_privacy_requests
                 SET status = $4,
@@ -4240,7 +4319,8 @@ export function registerSalesInquiries(app: Express) {
               parsed.data.status,
               req.user?.id ?? null,
               actorName,
-              parsed.data.reason,
+              // A review keeps the text that says what is unresolved; the administrator's reason is in the audit.
+              review ? existing.reason : parsed.data.reason,
               verifiedEvidence ? JSON.stringify(verifiedEvidence) : null,
             ],
           );

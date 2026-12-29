@@ -12,6 +12,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { paGet, paSend, fmtDate, errorText } from "@/lib/platformAdmin";
+import { sendWithdrawal } from "@/lib/withdrawalRequestId";
 
 type RequestType = "access" | "correction" | "marketing_withdrawal" | "inquiry_withdrawal" | "personal_data_deletion";
 type RequestStatus = "received" | "verification_pending" | "verified" | "in_progress" | "completed" | "declined";
@@ -146,7 +147,8 @@ export default function PrivacyFulfillmentDialog({
   const applySuppression = () => {
     if (reasonMissing()) return;
     void run(async () => {
-      await paSend("POST", `/inquiries/${request.inquiry_id}/withdraw-marketing-consent`, { reason: reason.trim(), expectedEmail: inquiry.business_email });
+      await sendWithdrawal({ action: "marketing", inquiryId: request.inquiry_id, reason: reason.trim() }, (requestId) =>
+        paSend("POST", `/inquiries/${request.inquiry_id}/withdraw-marketing-consent`, { reason: reason.trim(), expectedEmail: inquiry.business_email, requestId }));
       await suppression.refetch();
       onEvidenceRecorded();
     });
@@ -156,13 +158,15 @@ export default function PrivacyFulfillmentDialog({
     if (!method) return setError("Choose how the withdrawal request was verified.");
     if (reasonMissing()) return;
     void run(async () => {
-      await paSend("POST", `/inquiries/${request.inquiry_id}/record-inquiry-withdrawal`, {
-        reason: reason.trim(),
-        verificationMethod: method,
-        expectedEmail: inquiry.business_email,
-        // Date-only input: midnight UTC of the chosen day (never in the future).
-        ...(effectiveDate ? { effectiveAt: `${effectiveDate}T00:00:00.000Z` } : {}),
-      });
+      await sendWithdrawal({ action: "inquiry", inquiryId: request.inquiry_id, reason: reason.trim() }, (requestId) =>
+        paSend("POST", `/inquiries/${request.inquiry_id}/record-inquiry-withdrawal`, {
+          reason: reason.trim(),
+          verificationMethod: method,
+          expectedEmail: inquiry.business_email,
+          requestId,
+          // Date-only input: midnight UTC of the chosen day (never in the future).
+          ...(effectiveDate ? { effectiveAt: `${effectiveDate}T00:00:00.000Z` } : {}),
+        }));
       onEvidenceRecorded();
     });
   };

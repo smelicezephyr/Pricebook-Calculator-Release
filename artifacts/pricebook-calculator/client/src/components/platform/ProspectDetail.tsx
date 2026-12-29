@@ -9,6 +9,8 @@ import { paGet, paSend, fmtDate, errorText } from "@/lib/platformAdmin";
 import { setUnsavedChanges } from "@/lib/unsavedChanges";
 import OutsideListNotice, { type ListingState } from "./OutsideListNotice";
 import PrivacyFulfillmentDialog from "./PrivacyFulfillmentDialog";
+import PreviousAddressReviewDialog from "./PreviousAddressReviewDialog";
+import { sendWithdrawal } from "@/lib/withdrawalRequestId";
 import TestRecordSection, { type TestHistoryEntry } from "./TestRecordSection";
 import ConsentActionDialog, { type ConsentAction } from "./ConsentActionDialog";
 import { buildProspectTimelineNewestFirst, getInternalNotesNewestFirst } from "@shared/prospectTimeline";
@@ -114,6 +116,7 @@ function ProspectRecord({
   const [newPrivacyReason, setNewPrivacyReason] = useState("");
   const [submittingPrivacyReq, setSubmittingPrivacyReq] = useState(false);
   const [fulfillmentRequest, setFulfillmentRequest] = useState<PrivacyRequestRow | null>(null);
+  const [addressReview, setAddressReview] = useState<PrivacyRequestRow | null>(null);
   const [consentAction, setConsentAction] = useState<ConsentAction | null>(null);
 
   const unsaved = edit !== null ||
@@ -232,19 +235,23 @@ function ProspectRecord({
     setWithdrawingMarketing(true);
     setPrivacyActionMessage(null);
     try {
-      const res = await paSend<{ alreadyWithdrawn?: boolean; previousAddressAlsoSuppressed?: boolean }>(
-        "POST",
-        `/inquiries/${selected.id}/withdraw-marketing-consent`,
-        { reason: trimmed, expectedEmail: selected.business_email },
-      );
+      const res = await sendWithdrawal({ action: "marketing", inquiryId: selected.id, reason: trimmed }, (requestId) =>
+        paSend<{ alreadyWithdrawn?: boolean; replayed?: boolean; suppressionActive?: boolean; previousAddressUnresolved?: boolean; previousAddressInquiryCount?: number | null }>(
+          "POST",
+          `/inquiries/${selected.id}/withdraw-marketing-consent`,
+          { reason: trimmed, expectedEmail: selected.business_email, requestId },
+        ));
       setWithdrawReason("");
-      setPrivacyActionMessage(
-        res.alreadyWithdrawn
-          ? "Marketing consent was already withdrawn (original withdrawal timestamp preserved)."
-          : res.previousAddressAlsoSuppressed
-            ? "Marketing consent withdrawn and audited. The email was corrected while you were working, so both the previous and the current address are excluded from Marketing-Safe exports."
-            : "Marketing consent withdrawn and audited. Contact is now excluded from Marketing-Safe exports.",
-      );
+      const base = res.replayed
+        ? res.suppressionActive
+          ? "This request had already been recorded; nothing was added."
+          : "This request had already been recorded, but consent has been given again since. Submit again to record a new withdrawal."
+        : res.alreadyWithdrawn
+          ? "Repeat withdrawal recorded and audited (the original withdrawal is preserved)."
+          : "Marketing consent withdrawn and audited. Contact is now excluded from Marketing-Safe exports.";
+      setPrivacyActionMessage(res.previousAddressUnresolved
+        ? `${base} The email was corrected, so this applies to the current address only. The earlier address is NOT suppressed (${res.previousAddressInquiryCount ?? 0} inquiry record(s) use it). Resolve it under Privacy Requests.`
+        : base);
       await qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
     } catch (e) {
       setPrivacyActionMessage(errorText(e));
@@ -527,16 +534,16 @@ function ProspectRecord({
                       <span className="rounded border border-border bg-muted px-1.5 py-0.5 text-[10px] font-semibold">
                         {PRIVACY_REQUEST_STATUS_LABELS[pr.status]}
                       </span>
-                      {canManagePrivacyFulfillment && (
+                      {canManagePrivacyFulfillment && pr.previous_address_review !== "resolved" && (
                         <Button
                           type="button"
                           size="sm"
                           variant="ghost"
                           className="h-5 px-1.5 text-[10px]"
-                          onClick={() => setFulfillmentRequest(pr)}
+                          onClick={() => (pr.previous_address_review ? setAddressReview(pr) : setFulfillmentRequest(pr))}
                           data-testid={`button-edit-privacy-request-${pr.id}`}
                         >
-                          Update
+                          {pr.previous_address_review ? "Resolve earlier address" : "Update"}
                         </Button>
                       )}
                     </div>
@@ -624,6 +631,19 @@ function ProspectRecord({
               void qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
             }}
             onEvidenceRecorded={() => void qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] })}
+          />
+        )}
+
+        {addressReview && addressReview.inquiry_id === selected.id && (
+          <PreviousAddressReviewDialog
+            key={addressReview.id}
+            request={addressReview}
+            onClose={() => setAddressReview(null)}
+            onSaved={(message) => {
+              setAddressReview(null);
+              setPrivacyActionMessage(message);
+              void qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
+            }}
           />
         )}
 
@@ -850,6 +870,8 @@ function ProspectRecord({
                       ? "Marketing Consent Withdrawn"
                       : ev.newStatus === "inquiry_withdrawal_recorded"
                         ? "Inquiry Withdrawal Recorded"
+                      : ev.newStatus === "marketing_withdrawal_repeated"
+                        ? "Marketing Withdrawal Repeated"
                       : ev.newStatus === "inquiry_reopened"
                         ? "Inquiry Reopened"
                       : ev.newStatus === "email_corrected"

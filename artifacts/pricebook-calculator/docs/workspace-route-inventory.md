@@ -79,6 +79,8 @@ No route's workspace protection is unresolved. This says nothing about other per
 | POST | `/api/platform-admin/inquiries/:id/marketing-reconsent` | Platform-level action |
 | GET | `/api/platform-admin/inquiries/:id/marketing-suppression-status` | Platform-level action |
 | POST | `/api/platform-admin/inquiries/:id/notes` | Platform-level action |
+| POST | `/api/platform-admin/inquiries/:id/privacy-requests/:requestId/previous-address-preview` | Platform-level action |
+| POST | `/api/platform-admin/inquiries/:id/privacy-requests/:requestId/resolve-previous-address` | Platform-level action |
 | PATCH | `/api/platform-admin/inquiries/:id/privacy-requests/:requestId` | Platform-level action |
 | POST | `/api/platform-admin/inquiries/:id/privacy-requests` | Platform-level action |
 | POST | `/api/platform-admin/inquiries/:id/record-inquiry-withdrawal` | Platform-level action |

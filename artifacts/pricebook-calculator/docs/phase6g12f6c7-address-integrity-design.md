@@ -1,6 +1,7 @@
 # 6G.12F.6C.1A.7 — Consent evidence and historical addresses
 
-Status: **proposal, awaiting independent review. Nothing here is implemented.**
+Status: **approved with modifications and implemented in 1A.7B.** The sections below are the original proposal;
+where they differ, the "As implemented" section at the end governs.
 Reviewed commit: `1cdb229`. Tests: `server/phase6g12f6c7-address-integrity.test.ts`
 (8 pass, 9 `FINDING` tests fail on purpose until a fix lands).
 
@@ -109,3 +110,28 @@ allowed event type) and existing privacy request statuses. No historical rows ar
 stale screen, privacy, stress). Those assertions encode the behavior in finding 1. Changing them needs
 explicit approval; they would be replaced by "current address suppressed, earlier address untouched
 and held for resolution". The `FINDING 3` tests would also send a `requestId`.
+
+## As implemented (1A.7B)
+
+- No new email data is stored. A review points at the immutable correction event id; privacy requests do **not**
+  record a subject address hash (replaces section 7, first bullet). Completion instead requires every correction
+  made after the request to have a resolved review.
+- A review is a `prospect_privacy_requests` row plus immutable `prospect.previous_address_review_opened` /
+  `_resolved` audit entries, which are what decide whether it is open. It can only be closed by resolving it.
+- The 12-character prefix never selects an address. It lets an out-of-date view proceed on the current address, and
+  rejects a mistyped entry at resolution. Authority to suppress is the administrator's attestation and reference.
+- `requestId` is optional so that old browser tabs can still record an opt-out; without it a request is deliberate.
+- No migration, new table or historical change.
+
+### Changed test expectations
+
+| Test | Before | Now | Why |
+|------|--------|-----|-----|
+| 6c6 order reconsent, correct, withdraw (both kinds) | earlier address suppressed | left unsuppressed, review open | no automatic historical suppression |
+| 6c6 stale screen | both addresses suppressed; earlier cannot opt in | current only; review open | same |
+| 6c6 stale screen, repeat | no new event | one new audit event, no new inquiry withdrawal or review | repeats are audited |
+| 6c6 privacy completion | completes after withdrawal | waits for the review | premature completion |
+| 6c6 stress | earlier address always suppressed | fixed only when reconsent was refused | order dependent |
+| 6c6 shared address | original address suppressed | only corrected addresses asserted | order dependent |
+| 6c7 two corrections, privacy request | recorded the old behavior | approved behavior | replaced observations |
+| 6c7 recovery observation | file accepted after reconsent and new withdrawal | replaced by refusal tests | recovery gap |

@@ -90,6 +90,8 @@ export interface PrivacyRequestRow {
   reason: string;
   created_at: string;
   updated_at: string;
+  /** Set on reviews of an earlier email address; they are resolved through their own action. */
+  previous_address_review?: "open" | "resolved" | null;
 }
 
 export interface SalesInquiryAuditRow {

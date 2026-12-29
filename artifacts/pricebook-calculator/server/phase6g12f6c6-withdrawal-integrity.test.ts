@@ -144,17 +144,23 @@ async function inOrder(id: number, requests: Array<() => Promise<Response>>) {
 
 const events = async (id: number) => (await pool.query("SELECT event_type, details FROM consent_lifecycle_events WHERE inquiry_id = $1 ORDER BY id", [id])).rows;
 const audits = async (id: number) => (await pool.query("SELECT new_status FROM sales_inquiry_audit WHERE inquiry_id = $1 ORDER BY id", [id])).rows.map((r) => r.new_status);
+const openReviews = async (id: number) =>
+  (await pool.query(`SELECT id FROM prospect_privacy_requests WHERE inquiry_id = $1 AND status = 'verification_pending'`, [id])).rows;
 const active = async (email: string) => { const s = await suppression(email); return Boolean(s) && s.reconsented_at === null; };
 
-/** The same end state is required whichever of the three is served first. */
-async function assertWithdrawn(kind: Kind, id: number, email: string, next: string, bystander: any, label: string) {
+/**
+ * The current address ends withdrawn whichever of the three is served first.
+ * Changed by 6G.12F.6C.1A.7B: the earlier address is no longer suppressed automatically, so it stays suppressed only
+ * if it was withdrawn while it was current. `previous` states which; null means either order was possible.
+ */
+async function assertWithdrawn(kind: Kind, id: number, email: string, next: string, bystander: any, label: string, previous: boolean | null) {
   const row = await get(id);
   assert.equal(row.business_email, next, `${label}: correction applied`);
   assert.equal(row.marketing_consent, false, `${label}: consent`);
   assert.equal(row.original_marketing_consent, true, `${label}: original consent`);
   assert.equal(row.disclosure_version, "synthetic-v0", `${label}: original evidence`);
   assert.equal(Boolean(row.inquiry_withdrawn_at), kind === "record-inquiry-withdrawal", `${label}: inquiry state`);
-  assert.equal(await active(email), true, `${label}: previous address suppressed`);
+  if (previous !== null) assert.equal(await active(email), previous, `${label}: previous address`);
   assert.equal(await active(next), true, `${label}: corrected address suppressed`);
   const types = (await events(id)).map((e) => e.event_type);
   assert.equal(types.filter((t) => t === "email_corrected").length, 1, label);
@@ -188,7 +194,13 @@ for (const kind of KINDS) {
         assert.equal(by.withdraw.status, 200, `withdrawal answered ${by.withdraw.status} ${JSON.stringify(by.withdraw.body)}`);
         const reconsentFirst = order[0] === "reconsent";
         assert.equal(by.reconsent.status, reconsentFirst ? 200 : 409, JSON.stringify(by.reconsent.body));
-        await assertWithdrawn(kind, s.id, s.email, s.next, bystander, order.join(","));
+        // Reconsent, then correction, then withdrawal: the earlier address is left for review, not suppressed.
+        const leftForReview = order.join() === "reconsent,correct,withdraw";
+        await assertWithdrawn(kind, s.id, s.email, s.next, bystander, order.join(","), !leftForReview);
+        if (leftForReview) {
+          assert.equal(by.withdraw.body.previousAddressUnresolved, true);
+          assert.equal((await openReviews(s.id)).length, 1);
+        }
       });
     });
   }
@@ -219,7 +231,8 @@ test("a repeated withdrawal is newer than any reconsent request made before it",
   });
 });
 
-test("a withdrawal from a screen still showing the old address covers both addresses of that inquiry only", async () => {
+// Changed by 6G.12F.6C.1A.7B: previously asserted that both addresses were suppressed.
+test("a withdrawal from a screen still showing the old address withdraws the current one and opens a review", async () => {
   await withApp(async ({ admin, submit }) => {
     for (const kind of KINDS) {
       const bystander = await get(await seed(`bystander-${kind}@example.invalid`, { company: "Unrelated" }));
@@ -240,18 +253,22 @@ test("a withdrawal from a screen still showing the old address covers both addre
 
       const done = await admin(`inquiries/${s.id}/${kind}`, { ...body, expectedEmail: s.email.toUpperCase() });
       assert.equal(done.status, 200);
-      await assertWithdrawn(kind, s.id, s.email, s.next, bystander, kind);
+      assert.equal((await done.json()).previousAddressUnresolved, true);
+      await assertWithdrawn(kind, s.id, s.email, s.next, bystander, kind, false);
+      assert.equal((await openReviews(s.id)).length, 1);
 
-      // Neither address can come back through a new public submission.
-      for (const address of [s.email, s.next]) {
+      // The current address cannot come back through a new public submission.
+      for (const address of [s.next]) {
         assert.ok((await submit(address, `Again ${kind}`)).ok);
         const { rows } = await pool.query("SELECT marketing_consent FROM sales_inquiries WHERE lower(business_email) = $1", [address]);
         assert.ok(rows.length > 0 && rows.every((r) => r.marketing_consent === false), address);
       }
-      // Repeating it adds no second withdrawal.
-      const counts = [await events(s.id), await audits(s.id)];
+      // Changed: a deliberate repeat is now audited once. It adds no second inquiry withdrawal or review.
+      const before2 = (await events(s.id)).length;
       assert.equal((await admin(`inquiries/${s.id}/${kind}`, { ...body, expectedEmail: s.email })).status, 200);
-      assert.deepEqual([await events(s.id), await audits(s.id)], counts);
+      assert.equal((await events(s.id)).length, before2 + 1);
+      assert.equal((await events(s.id)).filter((e) => e.event_type === "inquiry_withdrawn").length, kind === "record-inquiry-withdrawal" ? 1 : 0);
+      assert.equal((await openReviews(s.id)).length, 1);
     }
   });
 });
@@ -268,6 +285,15 @@ test("privacy requests are completed only once the withdrawal is really recorded
       assert.equal((await admin(`inquiries/${id}/correct-email`, correctionBody(next))).status, 200);
       assert.equal((await complete()).status, 409, "a correction alone fulfils nothing");
       assert.equal((await admin(`inquiries/${id}/${kind}`, { ...(kind === "record-inquiry-withdrawal" ? withdrawBody : marketingBody), expectedEmail: email })).status, 200);
+      // Changed by 6G.12F.6C.1A.7B: completion now waits for the earlier address to be resolved.
+      assert.equal(await active(email), false);
+      const blocked = await complete();
+      assert.deepEqual([blocked.status, (await blocked.json()).code], [409, "previous_address_unresolved"]);
+      const [review] = await openReviews(id);
+      assert.equal((await admin(`inquiries/${id}/privacy-requests/${review.id}/resolve-previous-address`, {
+        decision: "suppress", previousEmail: email, evidence: "request_sent_from_address", requestReference: "REQ-0002",
+        confirmedInquiryCount: 0, reason: "Verified from that mailbox", confirm: true,
+      })).status, 200);
       assert.equal((await complete()).status, 200);
       assert.equal(await active(email) && await active(next), true);
     }
@@ -289,7 +315,8 @@ test("120 rounds of simultaneous withdrawal, correction and reconsent always end
       assert.equal(by.correct, 200, `round ${n}: correction answered ${by.correct}`);
       assert.ok([200, 409].includes(by.reconsent), `round ${n}: reconsent answered ${by.reconsent}`);
       served[`reconsent ${by.reconsent}`] = (served[`reconsent ${by.reconsent}`] ?? 0) + 1;
-      await assertWithdrawn(kind, s.id, s.email, s.next, bystander, `round ${n}`);
+      // The earlier address may stay open only when a reconsent had lifted it before the correction.
+      await assertWithdrawn(kind, s.id, s.email, s.next, bystander, `round ${n}`, by.reconsent === 409 ? true : null);
     }
     const { rows: [idle] } = await pool.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle in transaction'");
     assert.equal(idle.n, 0);
@@ -311,9 +338,11 @@ test("two inquiries sharing an address, corrections and public submissions toget
       ]);
       assert.deepEqual(results.slice(0, 4).map((r) => r.status), [200, 200, 200, 200], `round ${n}`);
       assert.ok(results[4].status < 500, `round ${n}: submission answered ${results[4].status}`);
-      for (const address of [email, nextA, nextB]) assert.equal(await active(address), true, `round ${n}: ${address}`);
+      // Changed by 6G.12F.6C.1A.7B: the original shared address is suppressed only if a withdrawal was served while it
+      // was still current, so only the corrected addresses have a fixed outcome.
+      for (const address of [nextA, nextB]) assert.equal(await active(address), true, `round ${n}: ${address}`);
       assert.ok((await get(b)).inquiry_withdrawn_at);
-      const { rows } = await pool.query("SELECT 1 FROM sales_inquiries WHERE business_email = ANY($1) AND marketing_consent", [[email, nextA, nextB]]);
+      const { rows } = await pool.query("SELECT 1 FROM sales_inquiries WHERE business_email = ANY($1) AND marketing_consent", [[nextA, nextB]]);
       assert.equal(rows.length, 0, `round ${n}`);
     }
   });

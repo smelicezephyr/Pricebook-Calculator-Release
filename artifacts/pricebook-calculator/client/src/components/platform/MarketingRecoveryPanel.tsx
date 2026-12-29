@@ -33,6 +33,10 @@ export default function MarketingRecoveryPanel({ environment, recoveryRequired, 
   const [reason, setReason] = useState("");
   const [confirmed, setConfirmed] = useState(false);
   const [restoreMissing, setRestoreMissing] = useState(false);
+  const [resuppressLifted, setResuppressLifted] = useState(false);
+  // Set when the server asks the owner to confirm entries that show a later reconsent.
+  const [lifted, setLifted] = useState(0);
+  const [liftConfirmed, setLiftConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
@@ -54,6 +58,8 @@ export default function MarketingRecoveryPanel({ environment, recoveryRequired, 
   const choose = (input: File | undefined) => {
     setEvidence(null);
     setConfirmed(false);
+    setLifted(0);
+    setLiftConfirmed(false);
     if (!input) return;
     void run(async () => {
       let manifest: RecoveryFile;
@@ -69,7 +75,19 @@ export default function MarketingRecoveryPanel({ environment, recoveryRequired, 
 
   // Continues the retained history; the server refuses if anything on the file is missing.
   const update = () => run(async () => {
-    const file = await paSend<RecoveryFile>("POST", "/marketing-recovery/manifest", { previousManifest: evidence!.manifest });
+    let file: RecoveryFile;
+    try {
+      file = await paSend<RecoveryFile>("POST", "/marketing-recovery/manifest", {
+        previousManifest: evidence!.manifest, ...(lifted && liftConfirmed ? { confirmLiftedEntries: lifted } : {}),
+      });
+    } catch (e) {
+      if ((e as { code?: string }).code === "recovery_lift_confirmation_required") {
+        setLifted(parseInt(errorText(e), 10) || 0);
+        setLiftConfirmed(false);
+      }
+      throw e;
+    }
+    setLifted(0);
     save(file);
     setEvidence({ manifest: file, confirmedNewest: evidence!.confirmedNewest });
     setMessage("Updated file saved. Replace your old copy with it.");
@@ -92,7 +110,7 @@ export default function MarketingRecoveryPanel({ environment, recoveryRequired, 
 
   const reconcile = () => run(async () => {
     const res = await paSend<{ restored: number }>("POST", "/marketing-recovery/reconcile", {
-      manifest: evidence!.manifest, reason: reason.trim(), restoreMissing, confirmReconciliation: confirmed,
+      manifest: evidence!.manifest, reason: reason.trim(), restoreMissing, resuppressLifted, confirmReconciliation: confirmed,
     });
     setReason("");
     setMessage(`Recovery verified and approved${res.restored ? `; ${res.restored} withdrawal(s) restored` : ""}. Save an updated file before exporting.`);
@@ -132,6 +150,7 @@ export default function MarketingRecoveryPanel({ environment, recoveryRequired, 
           {reasonInput}
           <label className="flex items-start gap-2"><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} data-testid="checkbox-recovery-newest" /><span>This is the newest file I saved before the problem, not one made since.</span></label>
           <label className="flex items-start gap-2"><input type="checkbox" checked={restoreMissing} onChange={(e) => setRestoreMissing(e.target.checked)} data-testid="checkbox-restore-missing" /><span>Restore any missing withdrawals. This never opts anyone in.</span></label>
+          <label className="flex items-start gap-2"><input type="checkbox" checked={resuppressLifted} onChange={(e) => setResuppressLifted(e.target.checked)} data-testid="checkbox-resuppress-lifted" /><span>Also withdraw again any address shown as reconsented since this file. Use this if you cannot confirm the reconsent is still current.</span></label>
           <Button type="button" size="sm" disabled={busy || !evidence || !confirmed || !reasonOk} onClick={reconcile} data-testid="button-approve-reconciliation">
             Verify and approve recovery
           </Button>
@@ -143,10 +162,16 @@ export default function MarketingRecoveryPanel({ environment, recoveryRequired, 
             <input type="checkbox" checked={evidence.confirmedNewest} onChange={(e) => setEvidence({ ...evidence, confirmedNewest: e.target.checked })} data-testid="checkbox-newest-file" />
             <span>This is the newest recovery file I hold.</span>
           </label>
-          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={update} data-testid="button-update-recovery">
+          {lifted > 0 && (
+            <label className="flex items-start gap-2">
+              <input type="checkbox" checked={liftConfirmed} onChange={(e) => setLiftConfirmed(e.target.checked)} data-testid="checkbox-confirm-lifted" />
+              <span>I checked my own records: none of these {lifted} address(es) asked to be withdrawn again.</span>
+            </label>
+          )}
+          <Button type="button" size="sm" variant="outline" disabled={busy || (lifted > 0 && !liftConfirmed)} onClick={update} data-testid="button-update-recovery">
             Save updated recovery file
           </Button>
-          <p className="text-muted-foreground">Needed after new withdrawals.</p>
+          <p className="text-muted-foreground">Needed after new withdrawals or reconsents.</p>
         </>
       ) : (
         <p className="text-muted-foreground">Export is unavailable until you choose your file.</p>
