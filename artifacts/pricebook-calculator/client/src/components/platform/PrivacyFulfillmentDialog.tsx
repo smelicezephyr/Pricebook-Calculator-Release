@@ -21,6 +21,7 @@ interface Props {
   typeLabel: string;
   statusLabels: Record<RequestStatus, string>;
   inquiry: {
+    business_email: string;
     inquiry_withdrawn_at?: string | null;
     inquiry_is_withdrawn?: boolean;
     inquiry_withdrawal_effective_at?: string | null;
@@ -145,7 +146,7 @@ export default function PrivacyFulfillmentDialog({
   const applySuppression = () => {
     if (reasonMissing()) return;
     void run(async () => {
-      await paSend("POST", `/inquiries/${request.inquiry_id}/withdraw-marketing-consent`, { reason: reason.trim() });
+      await paSend("POST", `/inquiries/${request.inquiry_id}/withdraw-marketing-consent`, { reason: reason.trim(), expectedEmail: inquiry.business_email });
       await suppression.refetch();
       onEvidenceRecorded();
     });
@@ -158,6 +159,7 @@ export default function PrivacyFulfillmentDialog({
       await paSend("POST", `/inquiries/${request.inquiry_id}/record-inquiry-withdrawal`, {
         reason: reason.trim(),
         verificationMethod: method,
+        expectedEmail: inquiry.business_email,
         // Date-only input: midnight UTC of the chosen day (never in the future).
         ...(effectiveDate ? { effectiveAt: `${effectiveDate}T00:00:00.000Z` } : {}),
       });

@@ -66,6 +66,56 @@ export async function lockSuppressionKeys(client: Db, environment: string, email
   for (const key of keys) await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [key]);
 }
 
+/**
+ * Taken first by every action addressed to one inquiry (before any address or row lock), so those actions run one
+ * at a time and the inquiry's email cannot be corrected underneath another. Public submissions never take it.
+ */
+export async function lockInquiryActions(client: Db, environment: string, id: number) {
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`prospect_inquiry:${environment}:${id}`]);
+}
+
+const NOT_RECORDED = "The withdrawal was NOT recorded.";
+
+/**
+ * Locks for a withdrawal. A verified correction never cancels one: it applies to the inquiry's current address and,
+ * if the requester was looking at an earlier address of this same inquiry, to that address as well. Any other
+ * address is refused, so a withdrawal is never applied on the strength of an address this inquiry never had.
+ */
+export async function lockForWithdrawal(
+  client: Db, p: { environment: string; id: number; expectedEmail?: string; lifecycleReady: boolean },
+): Promise<
+  | { emails: string[] }
+  | { status: 404 | 409; code: string; message: string }
+> {
+  const notFound = { status: 404 as const, code: "inquiry_not_found", message: `Inquiry not found in this environment. ${NOT_RECORDED}` };
+  const stale = { status: 409 as const, code: "stale_prospect_state", message: `${NOT_RECORDED} This prospect changed while you were working. Refresh and retry.` };
+  const read = async (forUpdate = false): Promise<string | undefined> => (await client.query(
+    `SELECT business_email FROM sales_inquiries WHERE id = $1 AND environment = $2${forUpdate ? " FOR UPDATE" : ""}`,
+    [p.id, p.environment])).rows[0]?.business_email;
+
+  // The address when the request arrived, before waiting for anything that may be correcting it.
+  const onArrival = await read();
+  if (onArrival === undefined) return notFound;
+  await lockInquiryActions(client, p.environment, p.id);
+  const current = await read();
+  if (current === undefined) return notFound;
+
+  const emails = [current];
+  for (const seen of [p.expectedEmail, onArrival]) {
+    if (!seen || emails.some((e) => marketingSuppressionEmailHash(e) === marketingSuppressionEmailHash(seen))) continue;
+    const { rows } = p.lifecycleReady ? await client.query(
+      `SELECT 1 FROM consent_lifecycle_events
+        WHERE environment = $1 AND inquiry_id = $2 AND event_type = 'email_corrected' AND details->>'previousEmailHashPrefix' = $3`,
+      [p.environment, p.id, marketingSuppressionEmailHash(seen).slice(0, 12)]) : { rows: [] };
+    if (!rows.length) return stale;
+    emails.push(seen);
+  }
+  await lockSuppressionKeys(client, p.environment, emails);
+  const locked = await read(true);
+  if (locked === undefined || marketingSuppressionEmailHash(locked) !== marketingSuppressionEmailHash(current)) return stale;
+  return { emails };
+}
+
 export async function recordLifecycleEvent(
   client: Db, environment: string, inquiryId: number | null, type: string,
   actor: Actor, reason: string, details: Record<string, unknown>,
@@ -105,8 +155,8 @@ export async function applyMarketingSuppression(
   const emailHash = marketingSuppressionEmailHash(emailNorm);
   const { rows: [inserted] } = await client.query(
     `INSERT INTO marketing_consent_suppressions
-       (environment, email_hash, suppressed_at, actor_user_id, actor_name, reason, source_inquiry_id)
-     VALUES ($1, $2, now(), $3, $4, $5, $6)
+       (environment, email_hash, suppressed_at, actor_user_id, actor_name, reason, source_inquiry_id, updated_at)
+     VALUES ($1, $2, now(), $3, $4, $5, $6, clock_timestamp())
      ON CONFLICT (environment, email_hash) DO NOTHING
      RETURNING id, suppressed_at, actor_user_id, actor_name, reason`,
     [p.environment, emailHash, p.actor.id, p.actor.name, p.reason, p.inquiryId],
@@ -123,7 +173,7 @@ export async function applyMarketingSuppression(
       ({ rows: [row] } = await client.query(
         `UPDATE marketing_consent_suppressions
             SET suppressed_at = now(), actor_user_id = $3, actor_name = $4, reason = $5,
-                source_inquiry_id = $6, reconsented_at = NULL, updated_at = now()
+                source_inquiry_id = $6, reconsented_at = NULL, updated_at = clock_timestamp()
           WHERE environment = $1 AND email_hash = $2
           RETURNING id, suppressed_at, actor_user_id, actor_name, reason`,
         [p.environment, emailHash, p.actor.id, p.actor.name, p.reason, p.inquiryId],
@@ -131,6 +181,9 @@ export async function applyMarketingSuppression(
     } else {
       row = current;
       existed = true;
+      // Keeps the first suppression time as evidence, while noting that a withdrawal was made again.
+      await client.query(
+        `UPDATE marketing_consent_suppressions SET updated_at = GREATEST(updated_at, clock_timestamp()) WHERE id = $1`, [current.id]);
     }
   }
 
@@ -344,6 +397,7 @@ export function registerConsentLifecycle(app: Express) {
 
   /** Address lock(s) first, then the row lock; refuses if the address changed in between. */
   async function lockInquiry(client: PoolClient, environment: string, id: number, extraEmails: string[] = []) {
+    await lockInquiryActions(client, environment, id);
     const { rows: [seen] } = await client.query(
       `SELECT business_email FROM sales_inquiries WHERE id = $1 AND environment = $2`, [id, environment]);
     if (!seen) throw new Refusal(404, "inquiry_not_found", "Inquiry not found in this environment.");
@@ -449,7 +503,7 @@ export function registerConsentLifecycle(app: Express) {
         throw new Refusal(409, HOLD_REFUSAL.code, HOLD_REFUSAL.message);
       }
       const { rows: [sup] } = await client.query(
-        `SELECT id, suppressed_at FROM marketing_consent_suppressions
+        `SELECT id, suppressed_at, updated_at FROM marketing_consent_suppressions
           WHERE environment = $1 AND email_hash = $2 AND reconsented_at IS NULL FOR UPDATE`, [environment, emailHash]);
       const { rows: [pending] } = await client.query(
         `SELECT MAX(email_corrected_at) AS since FROM sales_inquiries
@@ -460,7 +514,8 @@ export function registerConsentLifecycle(app: Express) {
         throw new Refusal(409, "consent_not_required", "Consent can only be recorded for a suppressed address or a corrected address awaiting consent.");
       }
       // The request must be newer than the latest withdrawal and the latest correction to this address.
-      const since = Math.max(sup ? new Date(sup.suppressed_at).getTime() : 0, pending.since ? new Date(pending.since).getTime() : 0);
+      // updated_at is when the latest withdrawal was actually applied, including a repeated one.
+      const since = Math.max(sup ? new Date(sup.suppressed_at).getTime() : 0, sup ? new Date(sup.updated_at).getTime() : 0, pending.since ? new Date(pending.since).getTime() : 0);
       const requested = new Date(body.requestedAt);
       if (requested.getTime() <= since || requested.getTime() > Date.now()) {
         throw new Refusal(409, "request_not_new", "The request must be newer than the withdrawal or email correction, and not in the future.");

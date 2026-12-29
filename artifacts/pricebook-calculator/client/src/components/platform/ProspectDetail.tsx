@@ -232,16 +232,18 @@ function ProspectRecord({
     setWithdrawingMarketing(true);
     setPrivacyActionMessage(null);
     try {
-      const res = await paSend<{ alreadyWithdrawn?: boolean }>(
+      const res = await paSend<{ alreadyWithdrawn?: boolean; previousAddressAlsoSuppressed?: boolean }>(
         "POST",
         `/inquiries/${selected.id}/withdraw-marketing-consent`,
-        { reason: trimmed },
+        { reason: trimmed, expectedEmail: selected.business_email },
       );
       setWithdrawReason("");
       setPrivacyActionMessage(
         res.alreadyWithdrawn
           ? "Marketing consent was already withdrawn (original withdrawal timestamp preserved)."
-          : "Marketing consent withdrawn and audited. Contact is now excluded from Marketing-Safe exports.",
+          : res.previousAddressAlsoSuppressed
+            ? "Marketing consent withdrawn and audited. The email was corrected while you were working, so both the previous and the current address are excluded from Marketing-Safe exports."
+            : "Marketing consent withdrawn and audited. Contact is now excluded from Marketing-Safe exports.",
       );
       await qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
     } catch (e) {

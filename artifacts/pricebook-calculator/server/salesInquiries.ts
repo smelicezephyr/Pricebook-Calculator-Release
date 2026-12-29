@@ -11,6 +11,7 @@ import {
   applyMarketingSuppression,
   getConsentLifecycleReady,
   isInquiryCurrentlyWithdrawn,
+  lockForWithdrawal,
   lockSuppressionKeys,
   checkMarketingExport,
   getOpenRecoveryHold,
@@ -3719,6 +3720,8 @@ export function registerSalesInquiries(app: Express) {
         const schema = z
           .object({
             reason: z.string().trim().min(5, "Provide a brief administrative reason (at least 5 characters).").max(500),
+            // The address shown to the administrator when they chose to withdraw.
+            expectedEmail: z.string().trim().max(320).optional(),
           })
           .strict();
         const parsed = schema.safeParse(req.body ?? {});
@@ -3730,35 +3733,28 @@ export function registerSalesInquiries(app: Express) {
         const client = await pool.connect();
         try {
           await client.query("BEGIN");
-          // Lock order must match public submission (advisory lock, then row lock) to avoid deadlocks.
-          const { rows: [lookup] } = await client.query(
-            `SELECT business_email FROM sales_inquiries WHERE id = $1 AND environment = $2`,
-            [id, environment],
-          );
-          if (lookup) await lockSuppressionKeys(client, environment, [lookup.business_email]);
+          // Lock order: inquiry, then addresses (as public submission does), then the row.
+          const locked = await lockForWithdrawal(client, { environment, id, expectedEmail: parsed.data.expectedEmail, lifecycleReady });
+          if (!("emails" in locked)) {
+            await client.query("ROLLBACK");
+            return res.status(locked.status).json({ code: locked.code, message: locked.message });
+          }
           const { rows: [existing] } = await client.query(
-            `SELECT id, inquiry_type, business_email FROM sales_inquiries WHERE id = $1 AND environment = $2 FOR UPDATE`,
-            [id, environment],
-          );
-          if (!existing) {
-            await client.query("ROLLBACK");
-            return res.status(404).json({ code: "inquiry_not_found", message: "Inquiry not found in this environment." });
-          }
-          if (marketingSuppressionEmailHash(existing.business_email) !== marketingSuppressionEmailHash(lookup.business_email)) {
-            await client.query("ROLLBACK");
-            return res.status(409).json({ code: "stale_prospect_state", message: "This prospect changed while you were working. Refresh and retry." });
-          }
+            `SELECT inquiry_type FROM sales_inquiries WHERE id = $1 AND environment = $2`, [id, environment]);
 
           // Suppresses every matching inquiry in this environment. Never changes sales stage.
-          const outcome = await applyMarketingSuppression(client, {
-            environment,
-            email: existing.business_email,
-            inquiryId: id,
-            inquiryType: existing.inquiry_type,
-            actor: { id: req.user?.id ?? null, name: req.user?.name ?? req.user?.email ?? "Platform Owner" },
-            reason: parsed.data.reason,
-            lifecycleReady,
-          });
+          const outcomes = [];
+          for (const email of locked.emails) {
+            outcomes.push(await applyMarketingSuppression(client, {
+              environment,
+              email,
+              inquiryId: id,
+              inquiryType: existing.inquiry_type,
+              actor: { id: req.user?.id ?? null, name: req.user?.name ?? req.user?.email ?? "Platform Owner" },
+              reason: parsed.data.reason,
+              lifecycleReady,
+            }));
+          }
 
           const { rows: [updatedTarget] } = await client.query(
             `SELECT id, environment, inquiry_type, status, qualification_status,
@@ -3774,8 +3770,9 @@ export function registerSalesInquiries(app: Express) {
 
           await client.query("COMMIT");
           return res.status(200).json({
-            alreadyWithdrawn: outcome.alreadyWithdrawn,
-            suppressedInquiryCount: outcome.affectedCount,
+            alreadyWithdrawn: outcomes.every((o) => o.alreadyWithdrawn),
+            suppressedInquiryCount: outcomes.reduce((n, o) => n + o.affectedCount, 0),
+            previousAddressAlsoSuppressed: locked.emails.length > 1,
             inquiry: updatedTarget,
           });
         } catch (txErr) {
@@ -3785,7 +3782,7 @@ export function registerSalesInquiries(app: Express) {
           client.release();
         }
       } catch {
-        return res.status(500).json({ message: "Unable to withdraw marketing consent." });
+        return res.status(500).json({ message: "Marketing withdrawal could not be confirmed. Refresh and check the record before relying on it." });
       }
     },
   );
@@ -3850,6 +3847,7 @@ export function registerSalesInquiries(app: Express) {
             verificationMethod: z.enum(["email_reply_verified", "owner_direct_verification", "authenticated_admin_review"], {
               errorMap: () => ({ message: "Choose how the withdrawal request was verified." }),
             }),
+            expectedEmail: z.string().trim().max(320).optional(),
             effectiveAt: z.string().datetime({ message: "Effective date is invalid." }).optional(),
           })
           .strict()
@@ -3867,34 +3865,26 @@ export function registerSalesInquiries(app: Express) {
           const columns = `id, inquiry_type, business_email, status, qualification_status, inquiry_withdrawn_at,
                            inquiry_withdrawal_effective_at, inquiry_withdrawn_by_name,
                            inquiry_withdrawal_verification_method, inquiry_withdrawal_reason, inquiry_reopened_at`;
-          const { rows: [lookup] } = await client.query(
-            `SELECT business_email FROM sales_inquiries WHERE id = $1 AND environment = $2`,
-            [id, environment],
-          );
-          if (lookup) await lockSuppressionKeys(client, environment, [lookup.business_email]);
+          const locked = await lockForWithdrawal(client, { environment, id, expectedEmail: parsed.data.expectedEmail, lifecycleReady: true });
+          if (!("emails" in locked)) {
+            await client.query("ROLLBACK");
+            return res.status(locked.status).json({ code: locked.code, message: locked.message });
+          }
           const { rows: [existing] } = await client.query(
-            `SELECT ${columns} FROM sales_inquiries WHERE id = $1 AND environment = $2 FOR UPDATE`,
-            [id, environment],
-          );
-          if (!existing) {
-            await client.query("ROLLBACK");
-            return res.status(404).json({ code: "inquiry_not_found", message: "Inquiry not found in this environment." });
-          }
-          if (marketingSuppressionEmailHash(existing.business_email) !== marketingSuppressionEmailHash(lookup.business_email)) {
-            await client.query("ROLLBACK");
-            return res.status(409).json({ code: "stale_prospect_state", message: "This prospect changed while you were working. Refresh and retry." });
-          }
+            `SELECT ${columns} FROM sales_inquiries WHERE id = $1 AND environment = $2`, [id, environment]);
           const actor = { id: req.user?.id ?? null, name: req.user?.name ?? req.user?.email ?? "Platform Owner" };
           // Marketing withdrawal happens in the same transaction, including on a repeat click.
-          await applyMarketingSuppression(client, {
-            environment,
-            email: existing.business_email,
-            inquiryId: id,
-            inquiryType: existing.inquiry_type,
-            actor,
-            reason: parsed.data.reason,
-            lifecycleReady: true,
-          });
+          for (const email of locked.emails) {
+            await applyMarketingSuppression(client, {
+              environment,
+              email,
+              inquiryId: id,
+              inquiryType: existing.inquiry_type,
+              actor,
+              reason: parsed.data.reason,
+              lifecycleReady: true,
+            });
+          }
           const publicView = ({ business_email: _omitted, ...row }: Record<string, unknown>) => row;
           if (isInquiryCurrentlyWithdrawn(existing)) {
             await client.query("COMMIT");
@@ -3948,7 +3938,7 @@ export function registerSalesInquiries(app: Express) {
           client.release();
         }
       } catch {
-        return res.status(500).json({ message: "Unable to record inquiry withdrawal." });
+        return res.status(500).json({ message: "Inquiry withdrawal could not be confirmed. Refresh and check the record before relying on it." });
       }
     },
   );
