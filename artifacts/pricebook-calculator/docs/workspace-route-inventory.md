@@ -163,10 +163,8 @@ No route's workspace protection is unresolved. This says nothing about other per
 | GET | `/api/servicetitan/:tenantId/service-debug/:serviceId` | Expected context and resource ownership (read that can call a provider or write) |
 | GET | `/api/servicetitan/:tenantId/services/:serviceId/debug` | Expected context and resource ownership (read that can call a provider or write) |
 | POST | `/api/servicetitan/:tenantId/services/:serviceId/image` | Expected context and resource ownership |
-| PATCH | `/api/servicetitan/:tenantId/services/:serviceId` | Expected context and resource ownership |
 | GET | `/api/servicetitan/:tenantId/services` | Expected context and resource ownership (read that can call a provider or write) |
 | POST | `/api/servicetitan/:tenantId/services` | Expected context and resource ownership |
-| POST | `/api/servicetitan/:tenantId/test-cost-update/:serviceId` | Expected context and resource ownership |
 | POST | `/api/servicetitan/:tenantId/test` | Expected context and resource ownership |
 | POST | `/api/servicetitan/prefetch-all-tech-rates` | Expected context |
 | GET | `/api/servicetitan/push-queue/status` | Expected context |

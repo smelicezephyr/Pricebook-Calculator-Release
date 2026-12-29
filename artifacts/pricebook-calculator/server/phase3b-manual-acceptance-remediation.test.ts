@@ -215,7 +215,7 @@ test("MAR-2. End-to-end HTTP authorization, push permissions, manager defaults, 
 
       assert.equal((await reqAs("user-reprice", "GET", `/api/servicetitan/${tenantAssignedId}/categories`)).status, 200);
       assert.equal((await reqAs("user-reprice", "POST", `/api/servicetitan/${tenantAssignedId}/services`, { code: "X", displayName: "X", price: 100 })).status, 403);
-      assert.equal((await reqAs("user-addnew", "PATCH", `/api/servicetitan/${tenantAssignedId}/services/5003`, { price: 300 })).status, 403);
+      assert.equal((await reqAs("user-addnew", "PATCH", `/api/servicetitan/${tenantAssignedId}/services/5003`, { price: 300 })).status, 404, "single-item reprice route was removed");
       assert.equal((await reqAs("user-addnew", "POST", `/api/servicetitan/${tenantAssignedId}/push`, { categoryIds: [101], targetMePercent: 23 })).status, 403);
 
       // 5. Manager default pushPermission = 'both' on promotion, while preserving explicitly restricted existing managers

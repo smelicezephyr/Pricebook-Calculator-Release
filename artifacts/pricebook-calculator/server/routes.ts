@@ -12,6 +12,7 @@ import { pushProgressEmitter } from "./pushProgress";
 import { pushQueue, MAX_CONCURRENT_PUSHES } from "./pushQueue";
 import { resolveUpdateConcurrency, type PersistedJobParams } from "./pushProcessor";
 import { executePushRevert } from "./pushRevert";
+import { cancelQueued, cancelRunning, claimReversal, createRetry, deleteRecord, describeHistory, releaseReversal } from "./pushHistorySafeguards";
 import type { PushHistory } from "@shared/schema";
 import {
   PRICING_FORMULA_VERSION,
@@ -121,6 +122,12 @@ export async function registerRoutes(
     if (role === "admin") return true;
     const assigned = await storage.getUserTenantIds(req.user.id, req.workspace.id);
     return assigned.includes(tenantId);
+  }
+
+  function allowedHistoryActions(req: Request) {
+    const can = (action: "reprice" | "revert") => isPushPermissionAllowed(req.user?.role, req.user?.pushPermission, action);
+    const rollback = req.entitlements?.administratorExempt || req.entitlements?.features?.controlledRollback !== false;
+    return { admin: req.user?.role === "admin", reprice: can("reprice"), revert: can("revert") && rollback };
   }
 
   function hasAnyPushAccess(req: Request): boolean {
@@ -2066,68 +2073,6 @@ export async function registerRoutes(
     }
   });
 
-  app.patch("/api/servicetitan/:tenantId/services/:serviceId", requirePushAccess, async (req, res) => {
-    if (!isPushPermissionAllowed(req.user?.role, req.user?.pushPermission, "reprice")) {
-      return res.status(403).json({ message: "You don't have permission to reprice ServiceTitan services." });
-    }
-    const tenantId = Number(req.params.tenantId);
-    const serviceId = Number(req.params.serviceId);
-    if (isNaN(tenantId) || isNaN(serviceId) || !Number.isInteger(serviceId) || serviceId <= 0) {
-      return res.status(400).json({ message: "Invalid ID" });
-    }
-    // Single-item endpoint scope verification: reject array/batch payloads so bulk operations cannot masquerade as single-item repricing
-    if (Array.isArray(req.body) || Array.isArray((req.body as any)?.serviceIds) || Array.isArray((req.body as any)?.items)) {
-      return res.status(400).json({ message: "This endpoint reprices a single ServiceTitan service item only." });
-    }
-    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
-    if (!tenant) {
-      return res.status(404).json({ message: "Tenant not found" });
-    }
-    if (!(await canAccessTenant(req, tenantId))) {
-      return res.status(403).json({ message: "You don't have access to this tenant" });
-    }
-
-    // Phase 5 Managed Pricebook Item Capacity: single-item repricing is allowed on Starter (and all plans),
-    // subject to distinct managed service limits (500 Starter, 5,000 Growth, unlimited Pro/Enterprise).
-    // Repricing an already managed service consumes 0 additional capacity.
-    const itemLimit = req.entitlements?.administratorExempt ? null : (req.entitlements?.features?.pricebookItemLimit ?? null);
-    const capacity = await reserveManagedItemCapacity({
-      workspaceId: req.workspace!.id,
-      tenantId,
-      externalServiceIds: [String(serviceId)],
-      limit: itemLimit,
-      operationType: "reprice",
-    });
-    if (!capacity.allowed) {
-      return res.status(409).json({
-        code: "managed_item_limit_reached",
-        message: capacity.message,
-        currentCount: capacity.currentCount,
-        limit: capacity.limit,
-      });
-    }
-
-    try {
-      const api = new ServiceTitanAPI(tenant);
-      const updated = await api.updateService(serviceId, req.body);
-      await markManagedItemActive({
-        workspaceId: req.workspace!.id,
-        tenantId,
-        externalServiceId: String(serviceId),
-        operationType: "reprice",
-      });
-      res.json(updated);
-    } catch (err: any) {
-      const classified = classifyError(err);
-      if (classified.isAmbiguous) {
-        await markManagedItemAmbiguous({ workspaceId: req.workspace!.id, tenantId, externalServiceId: String(serviceId) });
-      } else {
-        await releaseManagedItemReservations({ workspaceId: req.workspace!.id, tenantId, externalServiceIds: capacity.newlyReserved });
-      }
-      res.status(500).json({ message: err.message });
-    }
-  });
-
   app.get("/api/servicetitan/:tenantId/gl-accounts", requirePushAccess, async (req, res) => {
     const tenantId = Number(req.params.tenantId);
     if (isNaN(tenantId)) {
@@ -2541,158 +2486,6 @@ export async function registerRoutes(
       console.error(`[CalcDebug] Error:`, err.message);
       res.status(500).json({ message: err.message });
     }
-  });
-
-  // Test endpoint: Try different field names for updating estimated labor cost
-  app.post("/api/servicetitan/:tenantId/test-cost-update/:serviceId", requireAdmin, async (req, res) => {
-    const tenantId = Number(req.params.tenantId);
-    const serviceId = Number(req.params.serviceId);
-    const testValue = req.body.testValue || 1000;
-    
-    if (isNaN(tenantId) || isNaN(serviceId)) {
-      return res.status(400).json({ message: "Invalid ID" });
-    }
-    
-    const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
-    if (!tenant) {
-      return res.status(404).json({ message: "Tenant not found" });
-    }
-    if (!(await canAccessTenant(req, tenantId))) {
-      return res.status(403).json({ message: "You don't have access to this tenant" });
-    }
-    
-    const stApi = new ServiceTitanAPI(tenant);
-    
-    // Get current service state first
-    const originalService = await stApi.getServiceById(serviceId);
-    console.log(`[CostTest] Original service - price: ${originalService.price}, cost: ${originalService.cost}, hours: ${originalService.hours}`);
-    
-    // Field names to test for estimated labor cost
-    const fieldsToTest = [
-      { fieldName: 'laborCost', value: testValue },
-      { fieldName: 'estimatedCost', value: testValue },
-      { fieldName: 'estimatedLaborCost', value: testValue },
-      { fieldName: 'cost', value: testValue },
-    ];
-    
-    const results: any[] = [];
-    
-    for (const test of fieldsToTest) {
-      try {
-        const payload: any = {};
-        payload[test.fieldName] = test.value;
-        
-        console.log(`[CostTest] Testing field "${test.fieldName}" with value ${test.value}`);
-        
-        const response = await fetch(
-          `https://api.servicetitan.io/pricebook/v2/tenant/${tenant.tenantId}/services/${serviceId}`,
-          {
-            method: 'PATCH',
-            headers: {
-              'Authorization': `Bearer ${await stApi.getAccessToken()}`,
-              'Content-Type': 'application/json',
-              'ST-App-Key': tenant.appKey,
-            },
-            body: JSON.stringify(payload),
-          }
-        );
-        
-        const data = await response.json();
-        
-        results.push({
-          fieldName: test.fieldName,
-          status: response.status,
-          success: response.ok,
-          requestPayload: payload,
-          responseCost: data.cost,
-          responseHours: data.hours,
-          costChanged: data.cost !== originalService.cost,
-          error: !response.ok ? data : null,
-        });
-        
-        console.log(`[CostTest] Field "${test.fieldName}" - Status: ${response.status}, Response cost: ${data.cost}`);
-      } catch (err: any) {
-        results.push({
-          fieldName: test.fieldName,
-          error: err.message,
-          success: false,
-        });
-      }
-    }
-    
-    // Also test updating hours to see if that changes the cost
-    try {
-      const hoursPayload = { hours: 10 }; // Test with 10 hours
-      console.log(`[CostTest] Testing "hours" field with value 10`);
-      
-      const hoursResponse = await fetch(
-        `https://api.servicetitan.io/pricebook/v2/tenant/${tenant.tenantId}/services/${serviceId}`,
-        {
-          method: 'PATCH',
-          headers: {
-            'Authorization': `Bearer ${await stApi.getAccessToken()}`,
-            'Content-Type': 'application/json',
-            'ST-App-Key': tenant.appKey,
-          },
-          body: JSON.stringify(hoursPayload),
-        }
-      );
-      
-      const hoursData = await hoursResponse.json();
-      
-      results.push({
-        fieldName: 'hours',
-        status: hoursResponse.status,
-        success: hoursResponse.ok,
-        requestPayload: hoursPayload,
-        originalHours: originalService.hours,
-        responseHours: hoursData.hours,
-        hoursChanged: hoursData.hours !== originalService.hours,
-        originalCost: originalService.cost,
-        responseCost: hoursData.cost,
-        costChangedAfterHoursUpdate: hoursData.cost !== originalService.cost,
-      });
-      
-      console.log(`[CostTest] Hours update - Original hours: ${originalService.hours}, New hours: ${hoursData.hours}, Cost: ${hoursData.cost}`);
-      
-      // Restore original hours if changed
-      if (hoursData.hours !== originalService.hours && originalService.hours) {
-        await fetch(
-          `https://api.servicetitan.io/pricebook/v2/tenant/${tenant.tenantId}/services/${serviceId}`,
-          {
-            method: 'PATCH',
-            headers: {
-              'Authorization': `Bearer ${await stApi.getAccessToken()}`,
-              'Content-Type': 'application/json',
-              'ST-App-Key': tenant.appKey,
-            },
-            body: JSON.stringify({ hours: originalService.hours }),
-          }
-        );
-        console.log(`[CostTest] Restored hours to ${originalService.hours}`);
-      }
-    } catch (err: any) {
-      results.push({
-        fieldName: 'hours',
-        error: err.message,
-        success: false,
-      });
-    }
-    
-    res.json({
-      serviceId,
-      originalState: {
-        price: originalService.price,
-        cost: originalService.cost,
-        hours: originalService.hours,
-      },
-      testValue,
-      results,
-      summary: {
-        fieldsAccepted: results.filter(r => r.success).map(r => r.fieldName),
-        fieldsThatChangedCost: results.filter(r => r.costChanged || r.costChangedAfterHoursUpdate).map(r => r.fieldName),
-      }
-    });
   });
 
   // SSE endpoint for push progress updates
@@ -3217,10 +3010,10 @@ export async function registerRoutes(
       }
       const history = await storage.getPushHistory(tenantId, req.workspace!.id);
       if (req.user!.role === "admin") {
-        return res.json(history);
+        return res.json(await describeHistory(history, allowedHistoryActions(req)));
       }
       const assigned = await storage.getUserTenantIds(req.user!.id, req.workspace!.id);
-      res.json(history.filter((h) => assigned.includes(h.tenantId)));
+      res.json(await describeHistory(history.filter((h) => assigned.includes(h.tenantId)), allowedHistoryActions(req)));
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -3256,7 +3049,8 @@ export async function registerRoutes(
       if (!(await canAccessTenant(req, existing.tenantId))) {
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
-      await storage.deletePushHistory(id);
+      const { refusal } = await deleteRecord(id, req.workspace!.id, req.user!.id);
+      if (refusal) return res.status(refusal.status).json({ code: "push_record_not_eligible", message: refusal.message });
       res.status(204).send();
     } catch (err: any) {
       res.status(500).json({ message: err.message });
@@ -3311,11 +3105,13 @@ export async function registerRoutes(
       if (!(await canAccessTenant(req, tenantId))) {
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
-      if (req.user?.role !== "admin" && req.user?.pushPermission === "none") {
-        return res.status(403).json({ message: "You don't have permission to manage ServiceTitan pushes" });
+      if (!isPushPermissionAllowed(req.user?.role, req.user?.pushPermission, "cancel")) {
+        return res.status(403).json({ message: "You don't have permission to cancel repricing pushes" });
       }
       
-      await pushQueue.requestCancelForTenant(tenantId, req.workspace!.id);
+      if (!(await cancelRunning(tenantId, req.workspace!.id, req.user!.id))) {
+        return res.status(409).json({ message: "There is no running push to cancel for this tenant." });
+      }
       pushProgressEmitter.requestCancel(tenantId);
       console.log(`[Push] Durable cancellation requested for tenant ${tenantId}`);
       
@@ -3339,13 +3135,13 @@ export async function registerRoutes(
       if (!(await canAccessTenant(req, item.tenantId))) {
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
-      if (req.user?.role !== "admin" && req.user?.pushPermission === "none") {
-        return res.status(403).json({ message: "You don't have permission to manage ServiceTitan pushes" });
+      if (!isPushPermissionAllowed(req.user?.role, req.user?.pushPermission, "cancel")) {
+        return res.status(403).json({ message: "You don't have permission to cancel repricing pushes" });
       }
       if (item.status !== 'pending') {
         return res.status(400).json({ message: "Only pending (queued) pushes can be cancelled this way." });
       }
-      const cancelled = await pushQueue.cancelQueuedJob(id, req.workspace!.id);
+      const cancelled = await cancelQueued(id, req.workspace!.id, req.user!.id);
       if (!cancelled) {
         return res.status(409).json({ message: "Push is no longer pending and could not be cancelled from the queue." });
       }
@@ -3396,8 +3192,8 @@ export async function registerRoutes(
         return res.status(404).json({ message: "Tenant not found" });
       }
 
-      const originalValues = JSON.parse(historyItem.originalValues);
-      if (!Array.isArray(originalValues) || originalValues.length === 0) {
+      // Unreadable or incomplete originals are refused with an explanation when the reversal is claimed.
+      if (historyItem.originalValues === "[]") {
         return res.status(400).json({ message: "No services to revert." });
       }
 
@@ -3411,6 +3207,16 @@ export async function registerRoutes(
         });
       }
 
+      const claim = await claimReversal(id, req.workspace!.id, req.user?.id ?? null);
+      if (claim.refusal) {
+        return res.status(claim.refusal.status).json({ code: "push_record_not_eligible", message: claim.refusal.message });
+      }
+      const claimed = claim.record;
+      // The claim is kept once writes may have happened. Otherwise it is given back before the answer is
+      // sent, so that an immediate second attempt is not refused.
+      let claimSettled = false;
+      const giveBack = async () => { await releaseReversal(id); claimSettled = true; };
+      try {
       const reservationAttempt = await acquireExternalTenantReservation({
         externalTenantId: tenant.tenantId,
         environment: (tenant as any).isIntegration ? "integration" : "production",
@@ -3421,6 +3227,7 @@ export async function registerRoutes(
         initiatedByUserId: req.user?.id ?? null,
       });
       if (!reservationAttempt.acquired) {
+        await giveBack();
         return res.status(409).json({
           message:
             reservationAttempt.conflict.status === "ambiguous_reconciliation_required"
@@ -3434,10 +3241,12 @@ export async function registerRoutes(
       let result;
       try {
         if (!(await verifyExternalTenantReservation(externalTenantKey, ownerToken))) {
+          await giveBack();
           return res.status(409).json({ message: "External tenant reservation ownership was lost before revert dispatch." });
         }
+        claimSettled = true;
         result = await executePushRevert({
-          historyItem,
+          historyItem: claimed,
           tenant,
           actorUserId: req.user?.id ?? null,
           actorName: req.user?.name ?? null,
@@ -3455,13 +3264,14 @@ export async function registerRoutes(
           );
         } else {
           await releaseExternalTenantReservation(externalTenantKey, ownerToken);
+          claimSettled = false;
         }
         throw revertErr;
       }
 
       const priorAudits: any[] = (() => {
         try {
-          return historyItem.revertAudit ? JSON.parse(historyItem.revertAudit) : [];
+          return claimed.revertAudit ? JSON.parse(claimed.revertAudit) : [];
         } catch {
           return [];
         }
@@ -3470,6 +3280,8 @@ export async function registerRoutes(
 
       if (result.status === "conflict_blocked") {
         await storage.updatePushHistory(id, {
+          revertedAt: null,
+          revertedByUserId: null,
           revertAudit: JSON.stringify(updatedAudits),
         });
         return res.status(409).json({
@@ -3497,6 +3309,9 @@ export async function registerRoutes(
         conflictsOverwritten: result.conflicts.length,
         errors: result.errors,
       });
+      } finally {
+        if (!claimSettled) await releaseReversal(id);
+      }
     } catch (err: any) {
       console.error(`[Revert] Error: ${err.message}`);
       res.status(500).json({ message: err.message });
@@ -3522,54 +3337,42 @@ export async function registerRoutes(
       if (req.user?.role !== "admin" && (req.user?.pushPermission === "add_new_only" || req.user?.pushPermission === "none")) {
         return res.status(403).json({ message: "You don't have permission to reprice the pricebook" });
       }
-      if (historyItem.pushType === "new_system" || historyItem.pushType === "new_repair") {
-        return res.status(400).json({ message: "A single new task can't be run again. Create it from Add New instead." });
-      }
-
       const tenant = await storage.getTenantWithCredentials(historyItem.tenantId, req.workspace!.id);
       if (!tenant) {
         return res.status(404).json({ message: "Tenant not found" });
       }
 
-      const tenantId = historyItem.tenantId;
-
-      const categoryIds: number[] = JSON.parse(historyItem.categoryIds);
-      const targetMePercent = parseFloat(historyItem.targetMePercent);
-      const salesTaxPercent = parseFloat(historyItem.salesTaxPercent);
-      const laborMode = historyItem.laborMode;
-      const laborHourlyRate = parseFloat(historyItem.laborHourlyRate);
-      const laborPercent = parseFloat(historyItem.laborPercent);
-      const laborBurdenPercent = parseFloat(historyItem.laborBurdenPercent);
-      const commissionPercent = parseFloat(historyItem.commissionPercent);
-      const commissionBurdenPercent = parseFloat(historyItem.commissionBurdenPercent);
-      const financingFeePercent = parseFloat(historyItem.financingFeePercent);
-      const roundUp = historyItem.roundUp;
-      const skipZeroEquipment = historyItem.skipZeroEquipment ?? false;
-
-      const newHistory = await storage.createPushHistory({
-        tenantId,
-        status: 'pending',
-        pushType: historyItem.pushType ?? 'update',
-        categoryIds: JSON.stringify(categoryIds),
-        targetMePercent: targetMePercent.toString(),
-        salesTaxPercent: salesTaxPercent.toString(),
-        laborMode,
-        laborHourlyRate: laborHourlyRate.toString(),
-        laborPercent: laborPercent.toString(),
-        laborBurdenPercent: laborBurdenPercent.toString(),
-        commissionPercent: commissionPercent.toString(),
-        commissionBurdenPercent: commissionBurdenPercent.toString(),
-        financingFeePercent: financingFeePercent.toString(),
-        roundUp,
-        skipZeroEquipment,
-        jobParams: historyItem.jobParams ?? JSON.stringify({
+      const retry = await createRetry(id, req.workspace!.id, (original) => {
+        const skipZeroEquipment = original.skipZeroEquipment ?? false;
+        return {
+          tenantId: original.tenantId,
+          status: 'pending',
+          pushType: original.pushType ?? 'update',
+          categoryIds: JSON.stringify(JSON.parse(original.categoryIds)),
+          targetMePercent: parseFloat(original.targetMePercent).toString(),
+          salesTaxPercent: parseFloat(original.salesTaxPercent).toString(),
+          laborMode: original.laborMode,
+          laborHourlyRate: parseFloat(original.laborHourlyRate).toString(),
+          laborPercent: parseFloat(original.laborPercent).toString(),
+          laborBurdenPercent: parseFloat(original.laborBurdenPercent).toString(),
+          commissionPercent: parseFloat(original.commissionPercent).toString(),
+          commissionBurdenPercent: parseFloat(original.commissionBurdenPercent).toString(),
+          financingFeePercent: parseFloat(original.financingFeePercent).toString(),
+          roundUp: original.roundUp,
           skipZeroEquipment,
-          skipNoMaterials: skipZeroEquipment,
-          zeroEquipmentSetZeroPrice: false,
-        }),
-        pushedByUserId: req.user?.id ?? null,
-        pushedByName: req.user?.name ?? null,
+          jobParams: original.jobParams ?? JSON.stringify({
+            skipZeroEquipment,
+            skipNoMaterials: skipZeroEquipment,
+            zeroEquipmentSetZeroPrice: false,
+          }),
+          pushedByUserId: req.user?.id ?? null,
+          pushedByName: req.user?.name ?? null,
+        };
       });
+      if (retry.refusal) {
+        return res.status(retry.refusal.status).json({ code: "push_record_not_eligible", message: retry.refusal.message });
+      }
+      const newHistory = retry.created;
 
       await pushQueue.triggerDrain();
       const pos = await pushQueue.getDurableQueuePosition(newHistory.id);

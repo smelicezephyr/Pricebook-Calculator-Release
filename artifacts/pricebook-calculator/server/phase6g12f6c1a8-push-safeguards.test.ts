@@ -1,9 +1,10 @@
 /**
- * Phase 6G.12F.6C.1A.8: investigation of ServiceTitan push safeguards. NOTHING HERE IS FIXED YET.
+ * ServiceTitan push safeguards: investigation (6G.12F.6C.1A.8) and first corrections (1A.8A).
  *
- * Every "OBSERVED" test asserts what the application does today, so that each finding is reproducible.
- * A correction is expected to make its test fail; replace it then with the approved behaviour.
- * "CONTROL" tests record a protection that does work.
+ * "SAFEGUARD" tests require the corrected behaviour. F1, F3, F11, F14, F16 and the cancellation part of F23.
+ * "OBSERVED" tests are UNRESOLVED defects: each asserts what the application still does today. A correction is
+ * expected to make its test fail; replace it then with the approved behaviour.
+ * "CONTROL" tests record a protection that already worked.
  *
  * ServiceTitan is an in-process fake installed over fetch. Synthetic data, disposable database.
  */
@@ -106,10 +107,12 @@ type Call = (method: string, path: string, body?: unknown, as?: As) => Promise<{
 let call: Call;
 let world_: World;
 let server: ReturnType<typeof createServer>;
+let application: any;
 
 test.before(async () => {
   await initializeBillingFoundation();
   const app = express();
+  application = app;
   app.use(express.json({ limit: "1mb" }));
   app.use((req: any, _res, next) => {
     const as = JSON.parse(req.get("x-test-as") ?? "{}");
@@ -129,7 +132,8 @@ test.before(async () => {
       headers: { "content-type": "application/json", "x-test-as": JSON.stringify(as) },
     });
     const text = await res.text();
-    return { status: res.status, body: text ? JSON.parse(text) : null };
+    // An unregistered route answers with Express's HTML page, not JSON.
+    return { status: res.status, body: text.startsWith("{") || text.startsWith("[") ? JSON.parse(text) : text || null };
   };
 });
 test.after(async () => {
@@ -207,23 +211,6 @@ test("OBSERVED F9: the company minimum margin is not applied in the other calcul
   assert.ok((price - 100) / price < 0.5, `written price ${price} on parts cost 100 is under the 50% minimum`);
 });
 
-test("OBSERVED F14: retry accepts a push that is still waiting, creating a duplicate", async () => {
-  const w = await use();
-  const held = await lock.acquireExternalTenantReservation({ externalTenantId: w.external, environment: "production", operationType: "create_service", operationId: "hold-f14", workspaceId: w.workspaceId });
-  assert.ok(held.acquired);
-  const waiting = await row(w, "pending", { cancelRequestedAt: new Date() });
-  const retried = await call("POST", `push-history/${waiting}/retry`, {});
-  assert.equal(retried.status, 200);
-  assert.notEqual(retried.body.historyId, waiting);
-  await pool.query("UPDATE push_history SET cancel_requested_at = now() WHERE id = $1", [retried.body.historyId]);
-  // No worker loop runs in tests, so drive the queue until the retried job has been swept.
-  await until(async () => {
-    await pushQueue.triggerDrain();
-    return (await history(retried.body.historyId)).status === "cancelled";
-  }, "retry cancelled");
-  await lock.releaseExternalTenantReservation(held.reservation.externalTenantKey, held.reservation.ownerToken);
-});
-
 // ── Execution-time checks ─────────────────────────────────────────────────
 test("OBSERVED F6: the worker writes after the requester's access has been removed", async () => {
   const w = await use();
@@ -245,31 +232,6 @@ test("OBSERVED F10: a queued push follows the connection to a different ServiceT
 });
 
 // ── Cancellation, deletion and reversal ───────────────────────────────────
-test("OBSERVED F3: a running push record can be deleted; writing continues and the original prices are lost", async () => {
-  const w = await use();
-  let deleted = 0;
-  fake.intercept = async (_method, path) => {
-    // Deleted while the catalog is still loading, before the first write.
-    if (path !== "/materials" || deleted) return;
-    const { rows: [running] } = await pool.query("SELECT id FROM push_history WHERE tenant_id = $1 AND status = 'in_progress'", [w.tenantId]);
-    deleted = (await call("DELETE", `push-history/${running.id}`)).status;
-  };
-  const id = (await call("POST", `servicetitan/${w.tenantId}/push`, pushBody())).body.historyId;
-  await until(() => fake.writes.length === 3, "writes after deletion");
-  await sleep(200);
-  assert.equal(deleted, 204);
-  assert.equal(await history(id), undefined, "nothing records the prices that were replaced");
-});
-
-test("OBSERVED F11: reversal does not check that the push has finished", async () => {
-  const w = await use();
-  const id = await row(w, "in_progress", { originalValues: originals([[101, 5, 10]]), leaseExpiresAt: new Date(Date.now() + 60_000) });
-  const res = await call("POST", `push-history/${id}/revert`);
-  assert.equal(res.status, 200);
-  assert.equal((await history(id)).status, "reverted");
-  assert.equal(fake.prices.get(101), 5);
-});
-
 test("CONTROL F11: while a push holds its reservation, reversal is refused", async () => {
   const w = await use();
   let id = 0, during = 0;
@@ -357,7 +319,9 @@ test("OBSERVED F15: after a worker dies mid-write, the next operation starts wit
   await pool.query("UPDATE external_tenant_reservations SET lease_expires_at = $2 WHERE operation_id = $1", [`push-${dead}`, past]);
   await pushQueue.recoverExpiredLeases();
   assert.equal((await history(dead)).status, "failed");
-  const next = await call("POST", `push-history/${dead}/retry`, {});
+  // Retrying that record is now refused (1A.8A), but a new push still starts over the unknown state.
+  assert.equal((await call("POST", `push-history/${dead}/retry`, {})).status, 409);
+  const next = await call("POST", `servicetitan/${w.tenantId}/push`, pushBody());
   assert.equal((await finished(next.body.historyId)).status, "completed");
 });
 
@@ -384,28 +348,6 @@ test("OBSERVED F17: a push in which every update failed is recorded as completed
 });
 
 // ── Other routes that write to ServiceTitan ───────────────────────────────
-test("OBSERVED F1: the cost test action writes to the live pricebook and does not restore it", async () => {
-  const w = await use();
-  const held = await lock.acquireExternalTenantReservation({ externalTenantId: w.external, environment: "production", operationType: "bulk_system_push", operationId: "f1", workspaceId: w.workspaceId });
-  assert.ok(held.acquired);
-  const res = await call("POST", `servicetitan/${w.tenantId}/test-cost-update/101`, {}, { features: { bulkRepricing: false } });
-  assert.equal(res.status, 200);
-  assert.deepEqual(fake.writes.map((x) => Object.keys(x.body)[0]), ["laborCost", "estimatedCost", "estimatedLaborCost", "cost", "hours"]);
-  assert.equal(fake.writes.at(-1)!.body.hours, 10, "the fake reports hours unchanged, so no restore is sent");
-  await lock.releaseExternalTenantReservation(held.reservation.externalTenantKey, held.reservation.ownerToken);
-});
-
-test("OBSERVED F16: single-item reprice accepts a negative price during another operation, with no history", async () => {
-  const w = await use();
-  const held = await lock.acquireExternalTenantReservation({ externalTenantId: w.external, environment: "production", operationType: "bulk_system_push", operationId: "f16", workspaceId: w.workspaceId });
-  assert.ok(held.acquired);
-  await setMinimum(w, 50);
-  assert.equal((await call("PATCH", `servicetitan/${w.tenantId}/services/101`, { price: -25 })).status, 200);
-  assert.equal(fake.prices.get(101), -25);
-  assert.equal((await pool.query("SELECT 1 FROM push_history WHERE tenant_id = $1", [w.tenantId])).rowCount, 0);
-  await lock.releaseExternalTenantReservation(held.reservation.externalTenantKey, held.reservation.ownerToken);
-});
-
 test("OBSERVED F19: an add-only user can replace the image of an existing service", async () => {
   const w = await use();
   await pool.query("INSERT INTO user_tenant_access (user_id, tenant_id) VALUES ($1, $2)", [w.ownerId, w.tenantId]);
@@ -419,4 +361,339 @@ test("OBSERVED F20: the success message replaces the image warning", () => {
   let state = reducer({ toasts: [] }, { type: "ADD_TOAST", toast: { id: "1", title: "Task Created", description: "image upload failed" } } as any);
   state = reducer(state, { type: "ADD_TOAST", toast: { id: "2", title: "Success" } } as any);
   assert.deepEqual(state.toasts.map((t: any) => t.title), ["Success"]);
+});
+
+// ── SAFEGUARD: helpers ────────────────────────────────────────────────────
+const rowCount = async (w: World) => (await pool.query("SELECT 1 FROM push_history WHERE tenant_id = $1", [w.tenantId])).rowCount;
+const audits = async (action: string, historyId: number) => (await pool.query(
+  "SELECT actor_user_id, workspace_id, details, outcome, created_at FROM platform_audit_logs WHERE action = $1 AND details->>'historyId' = $2",
+  [action, String(historyId)])).rows;
+/** Holds ServiceTitan requests matching the filter until released. */
+function gate(match: (method: string, path: string) => boolean) {
+  let open!: () => void, reached = false;
+  const closed = new Promise<void>((r) => { open = r; });
+  fake.intercept = async (method, path) => { if (match(method, path)) { reached = true; await closed; } };
+  return { open, reached: () => until(() => reached, "the held request") };
+}
+const ahead = () => new Date(Date.now() + 120_000);
+const written = () => ({ updatedCount: 1, attemptCount: 1, externalWritesStarted: true, originalValues: originals([[101, 5, 10]]) });
+/** Every state from which neither a retry nor a reversal may start. */
+const INELIGIBLE: Array<[string, string, object]> = [
+  ["queued", "pending", {}],
+  ["running", "in_progress", { leaseExpiresAt: ahead() }],
+  ["running with an expired lease", "in_progress", { leaseExpiresAt: new Date(Date.now() - 60_000) }],
+  ["being cancelled", "in_progress", { leaseExpiresAt: ahead(), cancelRequestedAt: new Date() }],
+  ["already reverted", "reverted", { revertedAt: new Date() }],
+  ["reversal in progress or interrupted", "completed", { revertedAt: new Date() }],
+  ["uncertain writes", "completed", { ambiguousCount: 1 }],
+  ["stopped after writing began", "failed", { externalWritesStarted: true }],
+];
+const settle = (w: World) => pool.query("UPDATE push_history SET status = 'cancelled' WHERE tenant_id = $1 AND status IN ('pending','in_progress')", [w.tenantId]);
+
+// ── SAFEGUARD: removed actions (F1, F16) ──────────────────────────────────
+test("SAFEGUARD F1/F16: the removed actions are not registered and write nothing", async () => {
+  const w = await use();
+  const t = `servicetitan/${w.tenantId}`;
+  for (const [method, path] of [
+    ["POST", `${t}/test-cost-update/101`], ["POST", `${t}/test-cost-update/101/`], ["POST", `${t}/TEST-COST-UPDATE/101`],
+    ["PATCH", `${t}/services/101`], ["PATCH", `${t}/services/101/`], ["PUT", `${t}/services/101`], ["POST", `${t}/services/101`],
+  ]) {
+    assert.equal((await call(method, path, { price: -25, testValue: 1 })).status, 404, `${method} ${path}`);
+  }
+  assert.equal(fake.writes.length, 0);
+  const routes: string[] = application.router.stack.filter((l: any) => l.route)
+    .flatMap((l: any) => Object.keys(l.route.methods).map((m) => `${m.toUpperCase()} ${l.route.path}`));
+  assert.ok(routes.length > 50, "route table was read");
+  assert.deepEqual(routes.filter((r) => /test-cost|cost-update/i.test(r)), []);
+  assert.deepEqual(routes.filter((r) => /^(PATCH|PUT|POST) .*\/services\/:\w+$/.test(r)), []);
+  assert.ok(routes.includes("POST /api/servicetitan/:tenantId/services"), "task creation is kept");
+  assert.ok(routes.includes("POST /api/servicetitan/:tenantId/services/:serviceId/image"), "image upload is kept");
+});
+
+test("SAFEGUARD F1/F16: task creation still works for installation and repair tasks", async () => {
+  const w = await use();
+  const snapshotFor = (pushType: string) => ({ pushType, targetMePercent: 40, salesTaxPercent: 0, laborMode: "percent", laborHourlyRate: 0,
+    laborPercent: 7, laborBurdenPercent: 20, commissionPercent: 10, commissionBurdenPercent: 20, financingFeePercent: 6, roundUp: false });
+  for (const pushType of ["new_system", "new_repair"]) {
+    const res = await call("POST", `servicetitan/${w.tenantId}/services`,
+      { code: `T-${pushType}`, displayName: "New task", description: "d", price: 500, history: snapshotFor(pushType) });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+  }
+  assert.equal(fake.writes.filter((x) => x.method === "POST" && x.path === "/services").length, 2);
+});
+
+// ── SAFEGUARD: history deletion (F3) ──────────────────────────────────────
+test("SAFEGUARD F3: a running push can't be deleted and keeps its original prices", async () => {
+  const w = await use();
+  const held = gate((_m, path) => path === "/materials");
+  const id = (await call("POST", `servicetitan/${w.tenantId}/push`, pushBody())).body.historyId;
+  await held.reached();
+  const attempts = await Promise.all([1, 2, 3, 4].map(() => call("DELETE", `push-history/${id}`)));
+  assert.deepEqual(attempts.map((a) => a.status), [409, 409, 409, 409]);
+  held.open();
+  const end = await finished(id);
+  assert.equal(JSON.parse(end.original_values).length, 3);
+  assert.equal((await call("DELETE", `push-history/${id}`)).status, 409, "completed record with originals");
+  assert.equal((await audits("push_history.deleted", id)).length, 0);
+});
+
+test("SAFEGUARD F3: records holding evidence or unfinished work are refused", async () => {
+  const w = await use();
+  const cases: Array<[string, string, object]> = [
+    ...INELIGIBLE,
+    ["completed with originals", "completed", written()],
+    ["cancelled with originals", "cancelled", written()],
+    ["updates but no originals", "completed", { updatedCount: 2, attemptCount: 1 }],
+    ["writes started, no count", "completed", { externalWritesStarted: true, attemptCount: 1 }],
+    ["reversal audit", "completed", { attemptCount: 1, revertAudit: "[{}]" }],
+    ["new task record", "completed", { pushType: "new_system", attemptCount: 1 }],
+    ["older record without a write marker", "completed", {}],
+    ["older failed record", "failed", {}],
+  ];
+  for (const [name, status, extra] of cases) {
+    const id = await row(w, status, extra);
+    const res = await call("DELETE", `push-history/${id}`);
+    assert.equal(res.status, 409, name);
+    assert.ok(await history(id), name);
+    await settle(w);
+  }
+  const flagged = await row(w, "failed", { attemptCount: 1 });
+  const held = await lock.acquireExternalTenantReservation({ externalTenantId: w.external, environment: "production", operationType: "bulk_system_push", operationId: `push-${flagged}`, workspaceId: w.workspaceId });
+  assert.ok(held.acquired);
+  await lock.markExternalTenantReservationAmbiguous(held.reservation.externalTenantKey, held.reservation.ownerToken, "synthetic");
+  assert.equal((await call("DELETE", `push-history/${flagged}`)).status, 409, "requires reconciliation");
+  assert.equal(fake.writes.length, 0);
+});
+
+test("SAFEGUARD F3: a record that never wrote can be deleted once, and the deletion is recorded", async () => {
+  const w = await use();
+  for (const [status, extra] of [["cancelled", { cancelRequestedAt: new Date() }], ["failed", { attemptCount: 1 }], ["completed", { attemptCount: 1, updatedCount: 0 }]] as const) {
+    const id = await row(w, status, extra);
+    assert.equal((await call("DELETE", `push-history/${id}`, undefined, { role: "user" })).status, 403);
+    const both = await Promise.all([call("DELETE", `push-history/${id}`), call("DELETE", `push-history/${id}`)]);
+    assert.equal(both.filter((r) => r.status === 204).length, 1, status);
+    assert.equal(await history(id), undefined);
+    const [entry, ...more] = await audits("push_history.deleted", id);
+    assert.equal(more.length, 0);
+    assert.deepEqual([entry.actor_user_id, entry.workspace_id, entry.outcome, entry.details.tenantId, entry.details.pushType, entry.details.previousStatus],
+      [w.ownerId, w.workspaceId, "success", w.tenantId, "update", status]);
+    assert.ok(entry.created_at);
+  }
+});
+
+test("SAFEGUARD F3: deletion waits for a concurrent worker change and then refuses", async () => {
+  const w = await use();
+  const id = await row(w, "failed", { attemptCount: 1 });
+  const worker = await pool.connect();
+  try {
+    await worker.query("BEGIN");
+    await worker.query("UPDATE push_history SET external_writes_started = true WHERE id = $1", [id]);
+    const deletion = call("DELETE", `push-history/${id}`);
+    await sleep(200);
+    await worker.query("COMMIT");
+    assert.equal((await deletion).status, 409);
+  } finally {
+    worker.release();
+  }
+  assert.ok(await history(id));
+});
+
+// ── SAFEGUARD: retry and reversal eligibility (F11, F14) ──────────────────
+test("SAFEGUARD F11/F14: retry and reversal are refused from every ineligible state, with no writes", async () => {
+  const w = await use();
+  for (const [name, status, extra] of INELIGIBLE) {
+    const id = await row(w, status, { ...written(), ...extra });
+    const before = await history(id), rows = await rowCount(w);
+    const retry = await call("POST", `push-history/${id}/retry`, {});
+    const revert = await call("POST", `push-history/${id}/revert`, { forceOverwrite: true, authorizationReason: "x" });
+    assert.equal(retry.status, 409, `retry: ${name}`);
+    assert.equal(revert.status, status === "reverted" ? 400 : 409, `revert: ${name}`);
+    assert.equal(await rowCount(w), rows, `no new job: ${name}`);
+    assert.deepEqual(await history(id), before, `record unchanged: ${name}`);
+    await settle(w);
+  }
+  const failedEarly = await row(w, "failed", { attemptCount: 1, originalValues: originals([[101, 5, 10]]) });
+  assert.equal((await call("POST", `push-history/${failedEarly}/revert`)).status, 409, "only completed or cancelled");
+  assert.equal(fake.writes.length, 0);
+});
+
+test("SAFEGUARD F11: a running push can't be reverted even with no tenant reservation", async () => {
+  const w = await use();
+  const held = gate((method) => method === "PATCH");
+  const id = (await call("POST", `servicetitan/${w.tenantId}/push`, pushBody())).body.historyId;
+  await held.reached();
+  await pool.query("UPDATE push_history SET original_values = $2 WHERE id = $1", [id, originals([[101, 5, 10]])]);
+  await pool.query("DELETE FROM external_tenant_reservations WHERE operation_id = $1", [`push-${id}`]);
+  assert.equal((await call("POST", `push-history/${id}/revert`)).status, 409);
+  assert.equal(fake.writes.length, 0);
+  held.open();
+  await until(async () => (await history(id)).status !== "in_progress", "end");
+});
+
+test("SAFEGUARD F11: missing or incomplete recovery evidence refuses reversal with no writes", async () => {
+  const w = await use();
+  const cases: Array<[string, object, number]> = [
+    ["no originals", { originalValues: null }, 400],
+    ["empty list", { originalValues: "[]" }, 400],
+    ["unreadable", { originalValues: "{not json" }, 409],
+    ["fewer originals than updates", { updatedCount: 3 }, 409],
+    ["no pushed price to compare", { originalValues: JSON.stringify([{ serviceId: 101, originalPrice: 5 }]) }, 409],
+    ["negative original", { originalValues: originals([[101, -1, 10]]) }, 409],
+  ];
+  for (const [name, extra, status] of cases) {
+    const id = await row(w, "completed", { ...written(), ...extra });
+    assert.equal((await call("POST", `push-history/${id}/revert`)).status, status, name);
+    assert.equal((await history(id)).reverted_at, null, name);
+  }
+  assert.equal(fake.writes.length, 0);
+});
+
+test("SAFEGUARD F11: an eligible reversal runs once when requested many times at once", async () => {
+  const w = await use();
+  const id = await row(w, "completed", { ...written(), updatedCount: 2, originalValues: originals([[101, 5, 10], [102, 6, 10]]) });
+  const held = gate((method) => method === "PATCH");
+  const all = [1, 2, 3, 4, 5].map(() => call("POST", `push-history/${id}/revert`));
+  await held.reached();
+  assert.equal((await call("POST", `push-history/${id}/retry`, {})).status, 409, "no retry during a reversal");
+  assert.equal((await call("DELETE", `push-history/${id}`)).status, 409, "no deletion during a reversal");
+  held.open();
+  const results = await Promise.all(all);
+  assert.equal(results.filter((r) => r.status === 200).length, 1);
+  assert.ok(results.filter((r) => r.status !== 200).every((r) => r.status === 409 || r.status === 400));
+  assert.equal(fake.writes.length, 2);
+  assert.equal((await history(id)).status, "reverted");
+  assert.equal((await call("POST", `push-history/${id}/retry`, {})).status, 409);
+  assert.equal((await call("DELETE", `push-history/${id}`)).status, 409, "completed reversal is evidence");
+});
+
+test("SAFEGUARD F11: a reversal that wrote nothing can be requested again", async () => {
+  const w = await use();
+  const id = await row(w, "completed", written());
+  const busy = await lock.acquireExternalTenantReservation({ externalTenantId: w.external, environment: "production", operationType: "create_service", operationId: "busy", workspaceId: w.workspaceId });
+  assert.ok(busy.acquired);
+  assert.equal((await call("POST", `push-history/${id}/revert`)).status, 409);
+  assert.equal((await history(id)).reverted_at, null);
+  await lock.releaseExternalTenantReservation(busy.reservation.externalTenantKey, busy.reservation.ownerToken);
+  fake.prices.set(101, 99);
+  assert.equal((await call("POST", `push-history/${id}/revert`)).body.code, "revert_conflict");
+  assert.equal((await history(id)).reverted_at, null);
+  fake.prices.set(101, 10);
+  assert.equal((await call("POST", `push-history/${id}/revert`)).status, 200);
+});
+
+test("SAFEGUARD F14: simultaneous retries queue one job", async () => {
+  const w = await use();
+  const id = await row(w, "completed", written());
+  const held = gate((_m, path) => path === "/materials");
+  const results = await Promise.all([1, 2, 3, 4, 5].map(() => call("POST", `push-history/${id}/retry`, {})));
+  assert.deepEqual(results.map((r) => r.status).sort(), [200, 409, 409, 409, 409]);
+  assert.equal(await rowCount(w), 2);
+  const retried = results.find((r) => r.status === 200)!.body.historyId;
+  assert.equal(JSON.parse((await history(retried)).job_params).retryOf, id);
+  assert.equal((await call("POST", `push-history/${id}/revert`)).status, 409, "no reversal while its retry runs");
+  held.open();
+  await finished(retried);
+});
+
+test("SAFEGUARD F11/F14: a simultaneous retry and reversal never both start", async () => {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const w = await use();
+    const id = await row(w, "completed", written());
+    const [a, b] = await Promise.all([call("POST", `push-history/${id}/retry`, {}), call("POST", `push-history/${id}/revert`)]);
+    assert.equal([a, b].filter((r) => r.status === 200).length, 1, `${a.status}/${b.status}`);
+    if (a.status === 200) await finished(a.body.historyId);
+  }
+});
+
+// ── SAFEGUARD: cancellation authority (F23) ───────────────────────────────
+test("SAFEGUARD F23: only someone who may reprice this tenant can cancel its push", async () => {
+  const w = await use();
+  const running = await row(w, "in_progress", { leaseExpiresAt: ahead() });
+  const queued = await row(w, "pending");
+  const attempt = async (as: As) => [
+    (await call("POST", `servicetitan/${w.tenantId}/push/cancel`, {}, as)).status,
+    (await call("POST", `push-history/${queued}/cancel-queued`, {}, as)).status,
+  ];
+  assert.deepEqual(await attempt({ role: "user", permission: "reprice_only" }), [403, 403], "tenant not assigned");
+  await pool.query("INSERT INTO user_tenant_access (user_id, tenant_id) VALUES ($1, $2)", [w.ownerId, w.tenantId]);
+  for (const permission of ["add_new_only", "none"]) {
+    assert.deepEqual(await attempt({ role: "user", permission }), [403, 403], permission);
+  }
+  assert.deepEqual(await attempt({ role: "everyone", permission: "both" }), [403, 403]);
+  assert.equal((await history(running)).cancel_requested_at, null);
+  assert.equal((await history(queued)).status, "pending");
+  assert.equal((await audits("push.cancel_requested", running)).length + (await audits("push.cancelled_queued", queued)).length, 0);
+
+  assert.deepEqual(await attempt({ role: "user", permission: "reprice_only" }), [200, 200]);
+  assert.ok((await history(running)).cancel_requested_at);
+  assert.equal((await history(queued)).status, "cancelled");
+  for (const [action, id] of [["push.cancel_requested", running], ["push.cancelled_queued", queued]] as const) {
+    const [entry] = await audits(action, id);
+    assert.deepEqual([entry.actor_user_id, entry.workspace_id, entry.details.tenantId, entry.outcome], [w.ownerId, w.workspaceId, w.tenantId, "success"]);
+  }
+  assert.equal((await call("POST", `servicetitan/${w.tenantId}/push/cancel`, {})).status, 200, "an administrator can stop it");
+  await settle(w);
+  assert.equal(fake.writes.length, 0);
+});
+
+test("SAFEGUARD F23: a push that finishes first is not reported or recorded as cancelled", async () => {
+  const w = await use();
+  const id = await row(w, "in_progress", { leaseExpiresAt: ahead() });
+  const worker = await pool.connect();
+  try {
+    await worker.query("BEGIN");
+    await worker.query("UPDATE push_history SET status = 'completed' WHERE id = $1", [id]);
+    const cancel = call("POST", `servicetitan/${w.tenantId}/push/cancel`, {});
+    await sleep(200);
+    await worker.query("COMMIT");
+    assert.equal((await cancel).status, 409);
+  } finally {
+    worker.release();
+  }
+  assert.equal((await history(id)).cancel_requested_at, null);
+  assert.equal((await audits("push.cancel_requested", id)).length, 0);
+});
+
+// ── SAFEGUARD: isolation and what the screen offers ───────────────────────
+test("SAFEGUARD: another workspace can't delete, retry, revert or cancel, and nothing is written", async () => {
+  const a = await use();
+  const done = await row(a, "completed", written());
+  const removable = await row(a, "failed", { attemptCount: 1 });
+  const queued = await row(a, "pending");
+  const running = await row(a, "in_progress", { leaseExpiresAt: ahead() });
+  const b = await use();
+  for (const [method, path] of [["DELETE", `push-history/${removable}`], ["POST", `push-history/${done}/retry`], ["POST", `push-history/${done}/revert`],
+    ["POST", `push-history/${queued}/cancel-queued`], ["POST", `servicetitan/${a.tenantId}/push/cancel`]]) {
+    assert.ok([403, 404].includes((await call(method, path, {})).status), `${method} ${path}`);
+  }
+  assert.equal((await history(done)).reverted_at, null);
+  assert.ok(await history(removable));
+  assert.equal((await history(queued)).status, "pending");
+  assert.equal((await history(running)).cancel_requested_at, null);
+  assert.equal(await rowCount(a), 4);
+  assert.equal(await rowCount(b), 0);
+  assert.equal(fake.writes.length, 0);
+  await settle(a);
+});
+
+test("SAFEGUARD: the history list offers only actions the server will accept", async () => {
+  const w = await use();
+  await pool.query("INSERT INTO user_tenant_access (user_id, tenant_id) VALUES ($1, $2)", [w.ownerId, w.tenantId]);
+  const done = await row(w, "completed", written());
+  const removable = await row(w, "failed", { attemptCount: 1 });
+  const unsure = await row(w, "completed", { ...written(), ambiguousCount: 1 });
+  const queued = await row(w, "pending");
+  const list = async (as: As = {}) => Object.fromEntries((await call("GET", "push-history", undefined, as)).body.map((i: any) => [i.id, i.actions]));
+  const admin = await list();
+  const flags = (x: any) => [x.canDelete, x.canRetry, x.canRevert, x.canCancel];
+  assert.deepEqual(flags(admin[done]), [false, true, true, false]);
+  assert.deepEqual(flags(admin[removable]), [true, true, false, false]);
+  assert.deepEqual(flags(admin[unsure]), [false, false, false, false]);
+  assert.deepEqual(flags(admin[queued]), [false, false, false, true]);
+  assert.match(admin[unsure].notice, /unknown outcome/);
+  assert.equal(admin[done].notice, null);
+  const addOnly = await list({ role: "user", permission: "add_new_only" });
+  assert.deepEqual(flags(addOnly[queued]), [false, false, false, false]);
+  assert.deepEqual(flags(addOnly[done]), [false, false, false, false]);
+  await settle(w);
 });

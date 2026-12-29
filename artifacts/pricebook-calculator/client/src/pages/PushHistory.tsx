@@ -26,6 +26,11 @@ import { queryClient, apiRequest } from "@/lib/queryClient";
 import { format } from "date-fns";
 import type { PushHistory } from "@shared/schema";
 
+/** What the server will currently accept for a record. Buttons are offered only for these. */
+type HistoryItem = PushHistory & {
+  actions?: { canDelete: boolean; canRetry: boolean; canRevert: boolean; canCancel: boolean; notice: string | null };
+};
+
 interface PushProgress {
   stage: string;
   message: string;
@@ -91,7 +96,7 @@ export default function PushHistoryPage() {
     ? '/api/push-history' 
     : `/api/push-history?tenantId=${selectedTenantId}`;
     
-  const { data: history = [], isLoading: isHistoryLoading, refetch } = useQuery<PushHistory[]>({
+  const { data: history = [], isLoading: isHistoryLoading, refetch } = useQuery<HistoryItem[]>({
     queryKey: [historyUrl],
   });
 
@@ -283,8 +288,8 @@ export default function PushHistoryPage() {
       });
       toast({ title: "Deleted", description: "Push history entry removed." });
     },
-    onError: () => {
-      toast({ title: "Error", description: "Failed to delete entry.", variant: "destructive" });
+    onError: (error: any) => {
+      toast({ title: "Not deleted", description: error.message || "Failed to delete entry.", variant: "destructive" });
     },
   });
 
@@ -713,6 +718,12 @@ export default function PushHistoryPage() {
                           </div>
                         )}
 
+                        {item.actions?.notice && (
+                          <p className="mt-2 text-xs text-amber-700 dark:text-amber-400" data-testid={`text-record-notice-${item.id}`}>
+                            {item.actions.notice}
+                          </p>
+                        )}
+
                         {errorMessages.length > 0 && (() => {
                           const isExpanded = expandedErrors.has(item.id);
                           const shown = isExpanded ? errorMessages : errorMessages.slice(0, 3);
@@ -741,7 +752,7 @@ export default function PushHistoryPage() {
                       </div>
 
                       <div className="flex sm:flex-col flex-row flex-wrap gap-2 shrink-0">
-                        {item.status === 'pending' && (
+                        {item.status === 'pending' && item.actions?.canCancel && (
                           <Button
                             variant="outline"
                             size="sm"
@@ -758,7 +769,7 @@ export default function PushHistoryPage() {
                             Cancel
                           </Button>
                         )}
-                        {item.status === 'in_progress' && (
+                        {item.status === 'in_progress' && item.actions?.canCancel && (
                           <Button
                             variant="outline"
                             size="sm"
@@ -775,10 +786,7 @@ export default function PushHistoryPage() {
                             Cancel
                           </Button>
                         )}
-                        {(item.status === 'completed' ||
-                          item.status === 'failed' ||
-                          item.status === 'cancelled' ||
-                          item.status === 'reverted') && !item.pushType?.startsWith('new_') && (
+                        {item.actions?.canRetry && (
                           <Button
                             variant="outline"
                             size="sm"
@@ -795,7 +803,7 @@ export default function PushHistoryPage() {
                             Retry
                           </Button>
                         )}
-                        {isAdmin && revertibleIds.has(item.id) && (
+                        {isAdmin && revertibleIds.has(item.id) && item.actions?.canRevert && (
                           <Button
                             variant="outline"
                             size="sm"
@@ -824,7 +832,7 @@ export default function PushHistoryPage() {
                             Changes
                           </Button>
                         )}
-                        {isAdmin && (
+                        {item.actions?.canDelete && (
                           <Button
                             variant="ghost"
                             size="icon"

@@ -1,0 +1,247 @@
+/**
+ * What may be done to a push history record: delete, retry, reverse or cancel (Phase 6G.12F.6C.1A.8A).
+ *
+ * Every decision is taken from the stored record while its row is locked, so a worker, a second request
+ * or another instance cannot change the answer between the check and the action.
+ *
+ * A reversal is marked on the record itself (reverted_at set while status is not yet "reverted"). The mark is
+ * removed only when it is certain nothing was written, so an interrupted reversal stays locked.
+ */
+import { drizzle } from "drizzle-orm/node-postgres";
+import { eq } from "drizzle-orm";
+import type { PoolClient } from "pg";
+import { pushHistory, type PushHistory } from "@shared/schema";
+import type { NewPushHistory } from "./storage";
+import { pool } from "./db";
+import { audit } from "./platformSecurity";
+import { pushQueue } from "./pushQueue";
+
+export interface Refusal { status: 400 | 404 | 409; message: string }
+
+/** Facts about a record that live outside its own row. */
+export interface RecordFacts { reconciliationRequired: boolean; retryActive: boolean }
+
+const isNewTask = (r: PushHistory) => r.pushType === "new_system" || r.pushType === "new_repair";
+const isUnfinished = (r: PushHistory) => r.status === "pending" || r.status === "in_progress";
+const no = (message: string, status: Refusal["status"] = 409): Refusal => ({ status, message });
+
+const UNFINISHED_MESSAGE = "This push is still queued or running. Wait until it finishes, or cancel it first.";
+const RETRY_ACTIVE_MESSAGE = "A retry of this push is already queued or running.";
+
+/** Why the outcome of this record is not yet known for certain, or null. */
+export function unresolvedReason(r: PushHistory, facts: RecordFacts): string | null {
+  if (r.revertedAt && r.status !== "reverted") {
+    return "A reversal of this push is in progress or did not finish. Check the prices in ServiceTitan.";
+  }
+  if ((r.ambiguousCount ?? 0) > 0) {
+    return "Some price updates have an unknown outcome. Check them in ServiceTitan.";
+  }
+  if (r.status === "failed" && r.externalWritesStarted) {
+    return "This push stopped after it began writing to ServiceTitan, so what changed is uncertain.";
+  }
+  if (facts.reconciliationRequired) {
+    return "This operation requires reconciliation with ServiceTitan.";
+  }
+  return null;
+}
+
+/** True only if the stored original prices cover every update the record says it made. */
+function hasCompleteEvidence(r: PushHistory): boolean {
+  try {
+    const entries = JSON.parse(r.originalValues ?? "null");
+    return Array.isArray(entries) && entries.length > 0 && entries.length >= (r.updatedCount ?? 0)
+      && entries.every((e) => Number.isInteger(e?.serviceId)
+        && Number.isFinite(e.originalPrice) && e.originalPrice >= 0 && Number.isFinite(e.newPrice));
+  } catch {
+    return false;
+  }
+}
+
+export function retryRefusal(r: PushHistory, facts: RecordFacts): Refusal | null {
+  if (isNewTask(r)) return no("A single new task can't be run again. Create it from Add New instead.", 400);
+  if (isUnfinished(r)) return no(UNFINISHED_MESSAGE);
+  if (r.status === "reverted") return no("This push has been reverted and can't be retried. Start a new push instead.");
+  const unresolved = unresolvedReason(r, facts);
+  if (unresolved) return no(`Retry is unavailable. ${unresolved}`);
+  if (facts.retryActive) return no(RETRY_ACTIVE_MESSAGE);
+  return null;
+}
+
+export function revertRefusal(r: PushHistory, facts: RecordFacts): Refusal | null {
+  if (!r.originalValues) return no("No original values stored for this push. Cannot revert.", 400);
+  if (r.status === "reverted") return no("This push has already been reverted.", 400);
+  if (isUnfinished(r)) return no(UNFINISHED_MESSAGE);
+  const unresolved = unresolvedReason(r, facts);
+  if (unresolved) return no(`Reversal is unavailable. ${unresolved}`);
+  if (r.status !== "completed" && r.status !== "cancelled") return no("Only a completed or cancelled push can be reverted.");
+  if (facts.retryActive) return no(RETRY_ACTIVE_MESSAGE);
+  if (!hasCompleteEvidence(r)) {
+    return no("Reversal is unavailable because the stored original prices are missing or incomplete for this push.");
+  }
+  return null;
+}
+
+/** Only a record that demonstrably never wrote to ServiceTitan may be deleted. */
+export function deleteRefusal(r: PushHistory, facts: RecordFacts): Refusal | null {
+  if (isUnfinished(r)) return no("A queued or running push can't be deleted. Cancel it and wait until it stops.");
+  const unresolved = unresolvedReason(r, facts);
+  if (unresolved) return no(`This record can't be deleted. ${unresolved}`);
+  if (isNewTask(r) || r.originalValues || r.revertedAt || r.revertAudit || r.externalWritesStarted || (r.updatedCount ?? 0) > 0) {
+    return no("This record is kept because it documents changes made in ServiceTitan.");
+  }
+  // Records from before the durable queue carry no reliable write marker.
+  const neverClaimed = r.status === "cancelled" && r.cancelRequestedAt !== null;
+  if (!neverClaimed && !((r.attemptCount ?? 0) > 0)) {
+    return no("This record is kept because it can't be confirmed that nothing was changed in ServiceTitan.");
+  }
+  return null;
+}
+
+function retryOf(jobParams: string | null): number | null {
+  try {
+    return JSON.parse(jobParams ?? "null")?.retryOf ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Facts for many records at once. `db` is the locked transaction when a decision is being made. */
+async function factsFor(records: PushHistory[], db: Pick<PoolClient, "query"> = pool): Promise<Map<number, RecordFacts>> {
+  const operations = records.flatMap((r) => [`push-${r.id}`, `revert-${r.id}`]);
+  const { rows: ambiguous } = await db.query(
+    `SELECT operation_id FROM external_tenant_reservations
+      WHERE status = 'ambiguous_reconciliation_required' AND operation_id = ANY($1::text[])`, [operations]);
+  const flagged = new Set(ambiguous.map((r: any) => r.operation_id));
+  const { rows: active } = await db.query(
+    `SELECT job_params FROM push_history WHERE status IN ('pending', 'in_progress') AND tenant_id = ANY($1::int[])`,
+    [Array.from(new Set(records.map((r) => r.tenantId)))]);
+  const retried = new Set(active.map((r: any) => retryOf(r.job_params)));
+  return new Map(records.map((r) => [r.id, {
+    reconciliationRequired: flagged.has(`push-${r.id}`) || flagged.has(`revert-${r.id}`),
+    retryActive: retried.has(r.id),
+  }]));
+}
+
+/** What the history screen may offer for each record. The routes check again under a row lock. */
+export async function describeHistory(records: PushHistory[], allowed: { reprice: boolean; revert: boolean; admin: boolean }) {
+  if (records.length === 0) return [];
+  const facts = await factsFor(records);
+  return records.map((r) => {
+    const f = facts.get(r.id)!;
+    return {
+      ...r,
+      actions: {
+        canDelete: allowed.admin && !deleteRefusal(r, f),
+        canRetry: allowed.reprice && !retryRefusal(r, f),
+        canRevert: allowed.revert && !revertRefusal(r, f),
+        canCancel: allowed.reprice && isUnfinished(r),
+        notice: isUnfinished(r) ? null
+          : unresolvedReason(r, f)
+            ?? (r.originalValues && r.status !== "reverted" && !hasCompleteEvidence(r)
+              ? "Reversal is unavailable because the stored original prices are missing or incomplete." : null),
+      },
+    };
+  });
+}
+
+async function transaction<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await work(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/** Runs `work` with one record of this workspace locked against every other change. */
+function withLockedRecord<T>(
+  id: number,
+  workspaceId: number,
+  work: (client: PoolClient, record: PushHistory, facts: RecordFacts) => Promise<T>,
+): Promise<T | { refusal: Refusal }> {
+  return transaction(async (client) => {
+    const { rowCount } = await client.query(
+      `SELECT 1 FROM push_history ph JOIN tenants t ON t.id = ph.tenant_id
+        WHERE ph.id = $1 AND t.workspace_id = $2 AND (ph.workspace_id IS NULL OR ph.workspace_id = $2)
+        FOR UPDATE OF ph`, [id, workspaceId]);
+    if (!rowCount) return { refusal: no("Push history item not found", 404) };
+    // Read on the same connection: taking a second one while holding the lock could exhaust the pool.
+    const [record] = await drizzle(client).select().from(pushHistory).where(eq(pushHistory.id, id));
+    return work(client, record, (await factsFor([record], client)).get(id)!);
+  });
+}
+
+const identity = (r: PushHistory) => ({ historyId: r.id, tenantId: r.tenantId, pushType: r.pushType, previousStatus: r.status });
+
+export function deleteRecord(id: number, workspaceId: number, actorId: number) {
+  return withLockedRecord(id, workspaceId, async (client, record, facts) => {
+    const refusal = deleteRefusal(record, facts);
+    if (refusal) return { refusal };
+    await client.query("DELETE FROM push_history WHERE id = $1", [id]);
+    await audit(client, actorId, "push_history.deleted", workspaceId, null, null, identity(record));
+    return { refusal: null };
+  });
+}
+
+/** Queues the retry while the original is locked, so only one retry or reversal can start from it. */
+export function createRetry(id: number, workspaceId: number, build: (original: PushHistory) => NewPushHistory) {
+  return withLockedRecord(id, workspaceId, async (client, record, facts) => {
+    const refusal = retryRefusal(record, facts);
+    if (refusal) return { refusal };
+    const item = build(record);
+    const params = JSON.parse(item.jobParams ?? "{}");
+    const [created] = await drizzle(client).insert(pushHistory)
+      .values({ ...item, workspaceId, jobParams: JSON.stringify({ ...params, retryOf: id }) })
+      .returning();
+    return { refusal: null, created };
+  });
+}
+
+export function claimReversal(id: number, workspaceId: number, actorId: number | null) {
+  return withLockedRecord(id, workspaceId, async (client, record, facts) => {
+    const refusal = revertRefusal(record, facts);
+    if (refusal) return { refusal };
+    await client.query("UPDATE push_history SET reverted_at = now(), reverted_by_user_id = $2 WHERE id = $1", [id, actorId]);
+    return { refusal: null, record };
+  });
+}
+
+/** Only for a reversal that certainly wrote nothing. */
+export async function releaseReversal(id: number): Promise<void> {
+  await pool.query(
+    "UPDATE push_history SET reverted_at = NULL, reverted_by_user_id = NULL WHERE id = $1 AND status <> 'reverted'", [id]);
+}
+
+/** Cancels a push that no worker has claimed. Returns false if it was no longer queued. */
+export function cancelQueued(id: number, workspaceId: number, actorId: number): Promise<boolean> {
+  return transaction(async (client) => {
+    const { rows: [row] } = await client.query(
+      `SELECT id, tenant_id AS "tenantId", push_type AS "pushType", status FROM push_history
+        WHERE id = $1 AND workspace_id = $2 AND status = 'pending' FOR UPDATE`, [id, workspaceId]);
+    if (!row || !(await pushQueue.cancelQueuedJob(id, workspaceId, client))) return false;
+    await audit(client, actorId, "push.cancelled_queued", workspaceId, null, null, identity(row));
+    return true;
+  });
+}
+
+/** Asks the running push of a tenant to stop. Returns how many were asked. */
+export function cancelRunning(tenantId: number, workspaceId: number, actorId: number): Promise<number> {
+  return transaction(async (client) => {
+    // A push that finishes first is no longer in_progress once its row lock is obtained.
+    const { rows } = await client.query(
+      `SELECT id, tenant_id AS "tenantId", push_type AS "pushType", status FROM push_history
+        WHERE tenant_id = $1 AND workspace_id = $2 AND status = 'in_progress' FOR UPDATE`, [tenantId, workspaceId]);
+    if (rows.length === 0) return 0;
+    await pushQueue.requestCancelForTenant(tenantId, workspaceId, client);
+    for (const row of rows) {
+      await audit(client, actorId, "push.cancel_requested", workspaceId, null, null, identity(row));
+    }
+    return rows.length;
+  });
+}

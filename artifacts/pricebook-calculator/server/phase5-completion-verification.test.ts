@@ -240,7 +240,7 @@ test("P5C-4. Managed pricebook item capacity: 499/500/501 Starter, 4999/5000/500
   }
 });
 
-test("P5C-5. Starter single-item repricing & creation allowed (with scope verification) + Enterprise cross-organization isolation", async () => {
+test("P5C-5. Starter single-item creation allowed (with scope verification) + Enterprise cross-organization isolation", async () => {
   await initializeBillingFoundation();
   const tag = `p5c-iso-${randomUUID().slice(0, 8)}`;
   const server = createServer();
@@ -299,28 +299,20 @@ test("P5C-5. Starter single-item repricing & creation allowed (with scope verifi
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     const base = `http://127.0.0.1:${(server.address() as any).port}`;
 
-    // 1) Starter single-item PATCH rejects batch/array masquerade with 400 (never trusts client single-item classification)
-    const batchPatch = await fetch(`${base}/api/servicetitan/${tStarter.id}/services/101`, {
+    // 1) The single-item reprice route was removed (6G.12F.6C.1A.8A)
+    const removedPatch = await fetch(`${base}/api/servicetitan/${tStarter.id}/services/101`, {
       method: "PATCH",
       headers: { "content-type": "application/json", "x-actor": "starter" },
-      body: JSON.stringify({ serviceIds: [101, 102], price: 250 }),
+      body: JSON.stringify({ price: 250 }),
     });
-    assert.equal(batchPatch.status, 400);
+    assert.equal(removedPatch.status, 404);
 
-    // 2) Starter single-item PATCH reaches capacity check (NOT blocked by bulkRepricing 403!) -> at 500/500, new service returns 409 managed_item_limit_reached
+    // 2) Fill the Starter managed item capacity
     await pool.query(
       `INSERT INTO managed_pricebook_items(workspace_id, tenant_id, external_service_id, status)
        SELECT $1, $2, 's-' || gs::text, 'active' FROM generate_series(1, 500) gs`,
       [wsStarter.id, tStarter.id],
     );
-    const overCapPatch = await fetch(`${base}/api/servicetitan/${tStarter.id}/services/99999`, {
-      method: "PATCH",
-      headers: { "content-type": "application/json", "x-actor": "starter" },
-      body: JSON.stringify({ price: 250 }),
-    });
-    assert.equal(overCapPatch.status, 409);
-    assert.equal((await overCapPatch.json()).code, "managed_item_limit_reached");
-
     // 3) Starter single-item POST /services also enforces managed item capacity (409) instead of bulk 403
     const overCapCreate = await fetch(`${base}/api/servicetitan/${tStarter.id}/services`, {
       method: "POST",

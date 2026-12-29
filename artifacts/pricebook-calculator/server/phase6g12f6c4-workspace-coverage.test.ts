@@ -382,7 +382,6 @@ const workOperations = (w: { t: number[]; location: number; quote: number }) => 
   ["GET", `/api/servicetitan/${w.t[0]}/services?categoryId=1`, undefined],
   ["GET", `/api/servicetitan/${w.t[0]}/gl-accounts`, undefined],
   ["POST", `/api/servicetitan/${w.t[0]}/services`, { name: "x" }],
-  ["PATCH", `/api/servicetitan/${w.t[0]}/services/1`, { price: 1 }],
   ["POST", `/api/servicetitan/${w.t[0]}/services/1/image`, {}],
   ["POST", `/api/servicetitan/${w.t[0]}/push`, { categoryIds: [1] }],
   ["POST", `/api/servicetitan/${w.t[0]}/push-repair`, { categoryIds: [1] }],

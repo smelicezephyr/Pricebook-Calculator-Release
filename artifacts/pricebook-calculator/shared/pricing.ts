@@ -1152,10 +1152,10 @@ export function isPushPermissionAllowed(
   if (role === "everyone" || !role) return false;
   if (!pushPermission || pushPermission === "none") return false;
   if (operation === "add_new") return pushPermission === "both" || pushPermission === "add_new_only";
-  if (operation === "reprice" || operation === "revert" || operation === "retry") {
+  // Cancel stops a bulk reprice, so it needs the same permission: adding tasks is not enough.
+  if (operation === "reprice" || operation === "revert" || operation === "retry" || operation === "cancel") {
     return pushPermission === "both" || pushPermission === "reprice_only";
   }
-  if (operation === "cancel") return true;
   return false;
 }
 

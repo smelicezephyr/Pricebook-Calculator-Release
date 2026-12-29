@@ -172,9 +172,9 @@ test("P3A-5. Complete pushPermission authorization matrix (none, reprice_only, a
   assert.equal(isPushPermissionAllowed("user", "reprice_only", "cancel"), true);
   assert.equal(isPushPermissionAllowed("user", "reprice_only", "add_new"), false);
 
-  // add_new_only -> allowed add_new/cancel, denied reprice/retry
+  // add_new_only -> allowed add_new, denied reprice/retry/cancel (cancel stops a reprice; 6G.12F.6C.1A.8A)
   assert.equal(isPushPermissionAllowed("user", "add_new_only", "add_new"), true);
-  assert.equal(isPushPermissionAllowed("user", "add_new_only", "cancel"), true);
+  assert.equal(isPushPermissionAllowed("user", "add_new_only", "cancel"), false);
   assert.equal(isPushPermissionAllowed("user", "add_new_only", "reprice"), false);
   assert.equal(isPushPermissionAllowed("user", "add_new_only", "retry"), false);
 

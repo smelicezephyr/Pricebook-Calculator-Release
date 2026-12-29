@@ -637,7 +637,7 @@ class PushQueue extends EventEmitter {
     );
   }
 
-  async requestCancelForTenant(tenantId: number, workspaceId?: number): Promise<number> {
+  async requestCancelForTenant(tenantId: number, workspaceId?: number, db: Pick<typeof pool, "query"> = pool): Promise<number> {
     const now = new Date();
     const params: any[] = [tenantId, now];
     let sql = `UPDATE push_history
@@ -647,11 +647,11 @@ class PushQueue extends EventEmitter {
       params.push(workspaceId);
       sql += ` AND workspace_id = $3`;
     }
-    const { rowCount } = await pool.query(sql, params);
+    const { rowCount } = await db.query(sql, params);
     return rowCount ?? 0;
   }
 
-  async cancelQueuedJob(historyId: number, workspaceId?: number): Promise<boolean> {
+  async cancelQueuedJob(historyId: number, workspaceId?: number, db: Pick<typeof pool, "query"> = pool): Promise<boolean> {
     const now = new Date();
     const params: any[] = [historyId, now];
     let sql = `UPDATE push_history
@@ -663,7 +663,7 @@ class PushQueue extends EventEmitter {
       params.push(workspaceId);
       sql += ` AND workspace_id = $3`;
     }
-    const { rowCount } = await pool.query(sql, params);
+    const { rowCount } = await db.query(sql, params);
     this.removeFromQueue(historyId);
     return (rowCount ?? 0) > 0;
   }
