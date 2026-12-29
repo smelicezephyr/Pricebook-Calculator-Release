@@ -80,7 +80,7 @@ const CARD_CONTENT: Record<
       "1 ServiceTitan tenant & up to 2 users",
       "Manage up to 500 active pricebook services",
       "Complete financial pricing engine for installs & repairs",
-      "Single-service creation, repricing & saved quotes",
+      "Single-service creation & saved quotes",
       "Labor rate & independent After Hours multipliers",
       "Administrator-configured manual technician pay rates",
     ],

@@ -1,5 +1,8 @@
 # 6G.12F.6C.1A.8A — Immediate ServiceTitan mutation and execution safeguards
 
+Later changes (Retry and Reversal held, stricter evidence and state rules) are in
+`phase6g12f6c1a8a1-final-immediate-safeguards-report.md`.
+
 For independent review. Follows the investigation in `phase6g12f6c1a8-push-safeguards-investigation.md`.
 All ServiceTitan behaviour below was exercised against an in-process fake only.
 

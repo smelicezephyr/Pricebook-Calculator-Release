@@ -172,7 +172,7 @@ export const COMMERCIAL_PLAN_CATALOG: Record<ActivePlanId, CommercialTierSpec> =
       "Up to 500 managed pricebook items",
       "Forward & Reverse System and Repair pricing engines",
       "Labor Rate & Independent After Hours multipliers",
-      "Single-item ServiceTitan creation & repricing + Saved Quotes",
+      "Single-item ServiceTitan creation + Saved Quotes",
       "Manual technician compensation (admin fallback or policy-authorized input)",
     ],
     features: {
@@ -524,7 +524,7 @@ export const COMMERCIAL_FEATURE_COMPARISON: FeatureComparisonRow[] = [
   { category: "Pricing & Calculations", feature: "Complete Financial Pricing Engine (System & Repair)", starter: "Included", growth: "Included", pro: "Included", enterprise: "Included" },
   { category: "Pricing & Calculations", feature: "Labor Rate & Independent After-Hours Multipliers", starter: "Included", growth: "Included", pro: "Included", enterprise: "Included" },
   { category: "Pricing & Calculations", feature: "Saved Quotes, Duplication & Recalculation", starter: "Included", growth: "Included", pro: "Included", enterprise: "Included" },
-  { category: "Pricebook Automation", feature: "Single-Service Creation & Repricing", starter: "Included", growth: "Included", pro: "Included", enterprise: "Included" },
+  { category: "Pricebook Automation", feature: "Single-Service Creation", starter: "Included", growth: "Included", pro: "Included", enterprise: "Included" },
   { category: "Pricebook Automation", feature: "Bulk Installation & Repair Repricing", starter: "Not included", growth: "Included", pro: "Included", enterprise: "Included" },
   { category: "Pricebook Automation", feature: "Price Change History & Rollback", starter: "Not included", growth: "Included", pro: "Included", enterprise: "Included" },
   { category: "Pricebook Automation", feature: "Automatic Technician Pay Synchronization", starter: "Manual pay rates", growth: "Included", pro: "Included", enterprise: "Included" },
@@ -538,7 +538,7 @@ export const COMMERCIAL_FEATURE_COMPARISON: FeatureComparisonRow[] = [
 export const COMMERCIAL_PRICING_FAQS: Array<{ q: string; a: string }> = [
   {
     q: "Do I need an active ServiceTitan subscription to use Pricebook Calc?",
-    a: "Yes. Pricebook Calc connects to your company's ServiceTitan environment to read catalog items, synchronize technician pay (on Growth and above), and publish updated service prices.",
+    a: "Yes. Pricebook Calc connects to your company's ServiceTitan environment to read catalog items, synchronize technician pay (on Growth and above), and publish new services. Bulk price updates are available on Growth and above.",
   },
   {
     q: "What ServiceTitan API access is required?",
@@ -566,7 +566,7 @@ export const COMMERCIAL_PRICING_FAQS: Array<{ q: string; a: string }> = [
   },
   {
     q: "What happens if my workspace reaches a plan limit?",
-    a: "You can always continue repricing your already-managed active services and viewing historical quotes. Adding new distinct services above your tier allowance requires either releasing inactive services or upgrading your plan.",
+    a: "You can always continue viewing historical quotes, and plans with bulk repricing can continue repricing already-managed active services. Adding new distinct services above your tier allowance requires either releasing inactive services or upgrading your plan.",
   },
   {
     q: "How are subscription changes, downgrades, and cancellations handled?",

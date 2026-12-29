@@ -27,6 +27,9 @@ const { encryptCredential } = await import("./credentialEncryption");
 const { pushQueue } = await import("./pushQueue");
 const { processPush, processClaimedPushJob } = await import("./pushProcessor");
 const lock = await import("./externalTenantLock");
+const { heldOperations } = await import("./pushHistorySafeguards");
+// The application holds Retry and Reversal. Released here so the underlying code stays covered; see the 8A.1 tests.
+heldOperations.retry = heldOperations.reversal = false;
 // The real notification store, bundled as the browser build would (the project tsconfig maps "react" to its types).
 const bundled = await esbuild.build({ entryPoints: ["client/src/hooks/use-toast.ts"], bundle: true, write: false, platform: "node", format: "cjs", tsconfigRaw: {} });
 const toastStore = { exports: {} as any };
@@ -164,10 +167,14 @@ async function use(): Promise<World> {
 }
 const snapshot = { categoryIds: "[1]", targetMePercent: "40", salesTaxPercent: "0", laborMode: "percent", laborHourlyRate: "0", laborPercent: "7",
   laborBurdenPercent: "20", commissionPercent: "10", commissionBurdenPercent: "20", financingFeePercent: "6" };
-const row = async (w: World, status: string, extra: object = {}) => (await storage.createPushHistory({
-  ...snapshot, tenantId: w.tenantId, status: status as any, pushType: "update",
-  jobParams: JSON.stringify({ calculationMode: "gm", targetGmPercent: 40 }), ...extra,
-} as any)).id;
+const row = async (w: World, status: string, extra: { originalValues?: string | null; [key: string]: unknown } = {}) => {
+  let entries = 0;
+  try { entries = JSON.parse(extra.originalValues ?? "[]").length; } catch { /* deliberately unreadable */ }
+  return (await storage.createPushHistory({
+    ...snapshot, tenantId: w.tenantId, status: status as any, pushType: "update", updatedCount: entries, processedCount: entries,
+    jobParams: JSON.stringify({ calculationMode: "gm", targetGmPercent: 40 }), ...extra,
+  } as any)).id;
+};
 const originals = (entries: Array<[number, number, number]>) =>
   JSON.stringify(entries.map(([serviceId, originalPrice, newPrice]) => ({ serviceId, originalPrice, newPrice, originalCost: 0 })));
 
@@ -376,7 +383,7 @@ function gate(match: (method: string, path: string) => boolean) {
   return { open, reached: () => until(() => reached, "the held request") };
 }
 const ahead = () => new Date(Date.now() + 120_000);
-const written = () => ({ updatedCount: 1, attemptCount: 1, externalWritesStarted: true, originalValues: originals([[101, 5, 10]]) });
+const written = () => ({ updatedCount: 1, processedCount: 1, attemptCount: 1, externalWritesStarted: true, originalValues: originals([[101, 5, 10]]) });
 /** Every state from which neither a retry nor a reversal may start. */
 const INELIGIBLE: Array<[string, string, object]> = [
   ["queued", "pending", {}],
@@ -443,7 +450,7 @@ test("SAFEGUARD F3: records holding evidence or unfinished work are refused", as
     ...INELIGIBLE,
     ["completed with originals", "completed", written()],
     ["cancelled with originals", "cancelled", written()],
-    ["updates but no originals", "completed", { updatedCount: 2, attemptCount: 1 }],
+    ["updates but no originals", "completed", { updatedCount: 2, processedCount: 2, attemptCount: 1 }],
     ["writes started, no count", "completed", { externalWritesStarted: true, attemptCount: 1 }],
     ["reversal audit", "completed", { attemptCount: 1, revertAudit: "[{}]" }],
     ["new task record", "completed", { pushType: "new_system", attemptCount: 1 }],
@@ -536,7 +543,7 @@ test("SAFEGUARD F11: missing or incomplete recovery evidence refuses reversal wi
     ["no originals", { originalValues: null }, 400],
     ["empty list", { originalValues: "[]" }, 400],
     ["unreadable", { originalValues: "{not json" }, 409],
-    ["fewer originals than updates", { updatedCount: 3 }, 409],
+    ["fewer originals than updates", { updatedCount: 3, processedCount: 3 }, 409],
     ["no pushed price to compare", { originalValues: JSON.stringify([{ serviceId: 101, originalPrice: 5 }]) }, 409],
     ["negative original", { originalValues: originals([[101, -1, 10]]) }, 409],
   ];
@@ -550,7 +557,7 @@ test("SAFEGUARD F11: missing or incomplete recovery evidence refuses reversal wi
 
 test("SAFEGUARD F11: an eligible reversal runs once when requested many times at once", async () => {
   const w = await use();
-  const id = await row(w, "completed", { ...written(), updatedCount: 2, originalValues: originals([[101, 5, 10], [102, 6, 10]]) });
+  const id = await row(w, "completed", { ...written(), updatedCount: 2, processedCount: 2, originalValues: originals([[101, 5, 10], [102, 6, 10]]) });
   const held = gate((method) => method === "PATCH");
   const all = [1, 2, 3, 4, 5].map(() => call("POST", `push-history/${id}/revert`));
   await held.reached();
@@ -696,4 +703,113 @@ test("SAFEGUARD: the history list offers only actions the server will accept", a
   assert.deepEqual(flags(addOnly[queued]), [false, false, false, false]);
   assert.deepEqual(flags(addOnly[done]), [false, false, false, false]);
   await settle(w);
+});
+
+// ── SAFEGUARD: recovery evidence, unknown states and held operations (1A.8A.1) ─
+/** Runs `work` with the application's own setting: Retry and Reversal held. */
+async function held<T>(work: () => Promise<T>): Promise<T> {
+  heldOperations.retry = heldOperations.reversal = true;
+  try { return await work(); } finally { heldOperations.retry = heldOperations.reversal = false; }
+}
+const two = (entries: unknown[]) => ({ ...written(), updatedCount: 2, processedCount: 2, originalValues: JSON.stringify(entries) });
+const entry = (serviceId: unknown, originalPrice: unknown = 5, newPrice: unknown = 10) => ({ serviceId, originalPrice, newPrice });
+
+test("SAFEGUARD 8A.1: duplicate, incomplete, invalid or miscounted evidence can't be reverted", async () => {
+  const w = await use();
+  const cases: Array<[string, object]> = [
+    ["duplicate service", two([entry(101), entry(101, 6)])],
+    ["identical duplicate", two([entry(101), entry(101)])],
+    ["more originals than updates", { ...two([entry(101), entry(102), entry(103)]) }],
+    ["fewer originals than updates", two([entry(101)])],
+    ["originals but no updates counted", { ...written(), updatedCount: 0 }],
+    ["more updates than processed", { ...two([entry(101), entry(102)]), processedCount: 1 }],
+    ["negative count", { ...two([entry(101), entry(102)]), skippedCount: -1 }],
+    ["missing entry", two([entry(101), null])],
+    ["missing identifier", two([entry(101), { originalPrice: 5, newPrice: 10 }])],
+    ["identifier as text", two([entry(101), entry("101")])],
+    ["zero identifier", two([entry(101), entry(0)])],
+    ["missing original price", two([entry(101), { serviceId: 102, newPrice: 10 }])],
+    ["price as text", two([entry(101), entry(102, "5")])],
+    ["negative pushed price", two([entry(101), entry(102, 5, -1)])],
+    ["new task", { ...written(), pushType: "new_system" }],
+  ];
+  for (const [name, extra] of cases) {
+    const id = await row(w, "completed", extra as any);
+    const before = await history(id);
+    assert.equal((await call("POST", `push-history/${id}/revert`, { forceOverwrite: true, authorizationReason: "x" })).status, 409, name);
+    assert.deepEqual(await history(id), before, `evidence untouched: ${name}`);
+  }
+  assert.equal(fake.writes.length, 0);
+});
+
+test("SAFEGUARD 8A.1: unknown, unsupported and inconsistent states are refused by every operation", async () => {
+  const w = await use();
+  const cases: Array<[string, string, object]> = [
+    ["unrecognized status", "paused_by_operator", { attemptCount: 1 }],
+    ["empty status", "", { attemptCount: 1 }],
+    ["status in another case", "Completed", written()],
+    ["unrecognized type", "completed", { attemptCount: 1, pushType: "purge" }],
+    ["finished but leased", "completed", { attemptCount: 1, leaseExpiresAt: ahead() }],
+    ["finished but held by a worker", "failed", { attemptCount: 1, workerId: "w-1" }],
+    ["reverted without a time", "reverted", { attemptCount: 1 }],
+    ["negative count", "failed", { attemptCount: 1, errorCount: -1 }],
+    ["more updates than processed", "completed", { attemptCount: 1, updatedCount: 1, processedCount: 0 }],
+    ["failed with updates and no write marker", "failed", { attemptCount: 1, updatedCount: 1, processedCount: 1 }],
+  ];
+  for (const [name, status, extra] of cases) {
+    const id = await row(w, status, extra as any);
+    const before = await history(id), rows = await rowCount(w);
+    assert.equal((await call("DELETE", `push-history/${id}`)).status, 409, `delete: ${name}`);
+    assert.equal((await call("POST", `push-history/${id}/retry`, {})).status, 409, `retry: ${name}`);
+    assert.ok([400, 409].includes((await call("POST", `push-history/${id}/revert`)).status), `revert: ${name}`);
+    assert.ok([400, 409].includes((await call("POST", `push-history/${id}/cancel-queued`, {})).status), `cancel queued: ${name}`);
+    assert.equal((await call("POST", `servicetitan/${w.tenantId}/push/cancel`, {})).status, 409, `cancel running: ${name}`);
+    assert.deepEqual(await history(id), before, `record unchanged: ${name}`);
+    assert.equal(await rowCount(w), rows);
+    const item = (await call("GET", "push-history")).body.find((i: any) => i.id === id);
+    assert.deepEqual([item.actions.canDelete, item.actions.canRetry, item.actions.canRevert, item.actions.canCancel], [false, false, false, false], name);
+    assert.ok(item.actions.notice, `explained: ${name}`);
+  }
+  assert.equal(fake.writes.length, 0);
+});
+
+test("SAFEGUARD 8A.1: Retry and Reversal are held for every role, and nothing changes", async () => {
+  const w = await use();
+  await pool.query("INSERT INTO user_tenant_access (user_id, tenant_id) VALUES ($1, $2)", [w.ownerId, w.tenantId]);
+  const id = await row(w, "completed", written()); // eligible on its own merits
+  const before = await history(id);
+  await held(async () => {
+    for (const as of [{}, { role: "user", permission: "both" }, { role: "user", permission: "reprice_only" }]) {
+      for (const [operation, body] of [["retry", {}], ["revert", {}], ["revert", { forceOverwrite: true, authorizationReason: "x" }]] as const) {
+        const res = await Promise.all([1, 2, 3].map(() => call("POST", `push-history/${id}/${operation}`, body, as)));
+        for (const r of res) {
+          assert.equal(r.status, 409, `${operation} ${JSON.stringify(as)}`);
+          assert.match(r.body.message, /temporarily unavailable/);
+        }
+      }
+      const item = (await call("GET", "push-history", undefined, as)).body.find((i: any) => i.id === id);
+      assert.deepEqual([item.actions.canRetry, item.actions.canRevert], [false, false]);
+      assert.match(item.actions.held, /temporarily unavailable/);
+    }
+  });
+  assert.deepEqual(await history(id), before, "record and original prices kept");
+  assert.equal(await rowCount(w), 1);
+  assert.equal((await pool.query("SELECT 1 FROM external_tenant_reservations WHERE operation_id IN ($1, $2)", [`push-${id}`, `revert-${id}`])).rowCount, 0);
+  assert.equal(fake.writes.length, 0);
+});
+
+test("SAFEGUARD 8A.1: the application ships with Retry and Reversal held", async () => {
+  const source = (await import("node:fs")).readFileSync("server/pushHistorySafeguards.ts", "utf8");
+  assert.match(source, /export const heldOperations = \{ retry: true, reversal: true \};/);
+  assert.doesNotMatch(source, /process\.env/);
+});
+
+test("SAFEGUARD 8A.1: customer-facing plan content claims no single-service repricing", async () => {
+  const billing = await import("../shared/billing");
+  const page = (await import("node:fs")).readFileSync("client/src/pages/Pricing.tsx", "utf8");
+  const content = JSON.stringify([billing.COMMERCIAL_PLAN_CATALOG, billing.COMMERCIAL_FEATURE_COMPARISON, billing.COMMERCIAL_PRICING_FAQS]) + page;
+  assert.doesNotMatch(content, /single[- ](item|service)[^"]{0,40}repric/i);
+  assert.match(content, /Single-item ServiceTitan creation \+ Saved Quotes/);
+  assert.match(content, /Single-service creation & saved quotes/);
+  assert.match(content, /Bulk installation & repair pricebook repricing/);
 });

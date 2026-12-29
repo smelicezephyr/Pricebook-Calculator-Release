@@ -100,7 +100,7 @@ export async function reserveManagedItemCapacity(params: {
         currentCount,
         limit: params.limit,
         remaining: Math.max(0, params.limit - currentCount),
-        message: `Managed pricebook item limit reached (${currentCount}/${params.limit} distinct ServiceTitan services). Repricing existing managed services remains available, or upgrade your plan to add more services.`,
+        message: `Managed pricebook item limit reached (${currentCount}/${params.limit} distinct ServiceTitan services). Upgrade your plan to add more services.`,
       };
     }
 

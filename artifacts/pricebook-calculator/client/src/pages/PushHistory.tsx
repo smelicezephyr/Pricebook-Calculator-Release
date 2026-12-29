@@ -28,7 +28,7 @@ import type { PushHistory } from "@shared/schema";
 
 /** What the server will currently accept for a record. Buttons are offered only for these. */
 type HistoryItem = PushHistory & {
-  actions?: { canDelete: boolean; canRetry: boolean; canRevert: boolean; canCancel: boolean; notice: string | null };
+  actions?: { canDelete: boolean; canRetry: boolean; canRevert: boolean; canCancel: boolean; held: string | null; notice: string | null };
 };
 
 interface PushProgress {
@@ -492,6 +492,11 @@ export default function PushHistoryPage() {
           </div>
         </CardHeader>
         <CardContent>
+          {history[0]?.actions?.held && (
+            <p className="mb-3 p-3 rounded-lg border text-sm text-amber-700 dark:text-amber-400" data-testid="text-recovery-unavailable">
+              {history[0].actions.held}
+            </p>
+          )}
           {isHistoryLoading ? (
             <div className="flex items-center justify-center py-12">
               <Loader2 className="w-6 h-6 animate-spin text-primary" />

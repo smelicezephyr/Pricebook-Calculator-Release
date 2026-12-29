@@ -6,6 +6,8 @@
  *
  * A reversal is marked on the record itself (reverted_at set while status is not yet "reverted"). The mark is
  * removed only when it is certain nothing was written, so an interrupted reversal stays locked.
+ *
+ * Every operation names the states it accepts. Anything else, including a status added later, is refused.
  */
 import { drizzle } from "drizzle-orm/node-postgres";
 import { eq } from "drizzle-orm";
@@ -21,12 +23,43 @@ export interface Refusal { status: 400 | 404 | 409; message: string }
 /** Facts about a record that live outside its own row. */
 export interface RecordFacts { reconciliationRequired: boolean; retryActive: boolean }
 
+/**
+ * Retry and Reversal are switched off until their execution-time and recovery protections are built and
+ * accepted (6G.12F.6C.1A.8A.1). Not configurable by request or environment. Tests clear these to keep the
+ * underlying code covered.
+ */
+export const heldOperations = { retry: true, reversal: true };
+export const HELD_MESSAGE =
+  "Retry and Revert are temporarily unavailable while additional safety checks are being built. " +
+  "Your history and original prices are kept. To change prices now, start a new push.";
+
+const UNFINISHED: readonly string[] = ["pending", "in_progress"];
+const RETRYABLE: readonly string[] = ["completed", "failed", "cancelled"];
+const REVERSIBLE: readonly string[] = ["completed", "cancelled"];
+const DELETABLE: readonly string[] = ["completed", "failed", "cancelled"];
+const KNOWN_STATUSES: readonly string[] = [...UNFINISHED, "completed", "failed", "cancelled", "reverted"];
+const BULK_TYPES: readonly string[] = ["update", "update_repair"];
+const KNOWN_TYPES: readonly string[] = [...BULK_TYPES, "new_system", "new_repair"];
+
 const isNewTask = (r: PushHistory) => r.pushType === "new_system" || r.pushType === "new_repair";
-const isUnfinished = (r: PushHistory) => r.status === "pending" || r.status === "in_progress";
+const isUnfinished = (r: PushHistory) => UNFINISHED.includes(r.status);
 const no = (message: string, status: Refusal["status"] = 409): Refusal => ({ status, message });
 
 const UNFINISHED_MESSAGE = "This push is still queued or running. Wait until it finishes, or cancel it first.";
 const RETRY_ACTIVE_MESSAGE = "A retry of this push is already queued or running.";
+
+/** Why the stored record can't be trusted to describe what happened, or null. */
+export function inconsistentReason(r: PushHistory): string | null {
+  if (!KNOWN_STATUSES.includes(r.status)) return "This record has an unrecognized status.";
+  if (!KNOWN_TYPES.includes(r.pushType ?? "")) return "This record has an unrecognized operation type.";
+  const counts = [r.processedCount, r.updatedCount, r.skippedCount, r.errorCount, r.ambiguousCount].map((n) => n ?? 0);
+  if (counts.some((n) => n < 0) || (r.updatedCount ?? 0) > (r.processedCount ?? 0)) {
+    return "The update counts on this record are inconsistent.";
+  }
+  if (!isUnfinished(r) && (r.workerId || r.leaseExpiresAt)) return "A worker may still be attached to this record.";
+  if (r.status === "reverted" && !r.revertedAt) return "This record is marked reverted but has no reversal time.";
+  return null;
+}
 
 /** Why the outcome of this record is not yet known for certain, or null. */
 export function unresolvedReason(r: PushHistory, facts: RecordFacts): string | null {
@@ -36,7 +69,7 @@ export function unresolvedReason(r: PushHistory, facts: RecordFacts): string | n
   if ((r.ambiguousCount ?? 0) > 0) {
     return "Some price updates have an unknown outcome. Check them in ServiceTitan.";
   }
-  if (r.status === "failed" && r.externalWritesStarted) {
+  if (r.status === "failed" && (r.externalWritesStarted || (r.updatedCount ?? 0) > 0 || r.originalValues)) {
     return "This push stopped after it began writing to ServiceTitan, so what changed is uncertain.";
   }
   if (facts.reconciliationRequired) {
@@ -45,13 +78,14 @@ export function unresolvedReason(r: PushHistory, facts: RecordFacts): string | n
   return null;
 }
 
-/** True only if the stored original prices cover every update the record says it made. */
+/** True only if there is exactly one complete, valid original price for each update the record says it made. */
 function hasCompleteEvidence(r: PushHistory): boolean {
+  const price = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0;
   try {
     const entries = JSON.parse(r.originalValues ?? "null");
-    return Array.isArray(entries) && entries.length > 0 && entries.length >= (r.updatedCount ?? 0)
-      && entries.every((e) => Number.isInteger(e?.serviceId)
-        && Number.isFinite(e.originalPrice) && e.originalPrice >= 0 && Number.isFinite(e.newPrice));
+    return Array.isArray(entries) && entries.length > 0 && entries.length === r.updatedCount
+      && entries.every((e) => Number.isInteger(e?.serviceId) && e.serviceId > 0 && price(e.originalPrice) && price(e.newPrice))
+      && new Set(entries.map((e) => e.serviceId)).size === entries.length;
   } catch {
     return false;
   }
@@ -61,8 +95,11 @@ export function retryRefusal(r: PushHistory, facts: RecordFacts): Refusal | null
   if (isNewTask(r)) return no("A single new task can't be run again. Create it from Add New instead.", 400);
   if (isUnfinished(r)) return no(UNFINISHED_MESSAGE);
   if (r.status === "reverted") return no("This push has been reverted and can't be retried. Start a new push instead.");
+  const inconsistent = inconsistentReason(r);
+  if (inconsistent) return no(`Retry is unavailable. ${inconsistent}`);
   const unresolved = unresolvedReason(r, facts);
   if (unresolved) return no(`Retry is unavailable. ${unresolved}`);
+  if (!RETRYABLE.includes(r.status)) return no("Only a finished push can be retried.");
   if (facts.retryActive) return no(RETRY_ACTIVE_MESSAGE);
   return null;
 }
@@ -71,9 +108,12 @@ export function revertRefusal(r: PushHistory, facts: RecordFacts): Refusal | nul
   if (!r.originalValues) return no("No original values stored for this push. Cannot revert.", 400);
   if (r.status === "reverted") return no("This push has already been reverted.", 400);
   if (isUnfinished(r)) return no(UNFINISHED_MESSAGE);
+  const inconsistent = inconsistentReason(r);
+  if (inconsistent) return no(`Reversal is unavailable. ${inconsistent}`);
   const unresolved = unresolvedReason(r, facts);
   if (unresolved) return no(`Reversal is unavailable. ${unresolved}`);
-  if (r.status !== "completed" && r.status !== "cancelled") return no("Only a completed or cancelled push can be reverted.");
+  if (!REVERSIBLE.includes(r.status)) return no("Only a completed or cancelled push can be reverted.");
+  if (!BULK_TYPES.includes(r.pushType ?? "")) return no("Only a bulk reprice can be reverted.");
   if (facts.retryActive) return no(RETRY_ACTIVE_MESSAGE);
   if (!hasCompleteEvidence(r)) {
     return no("Reversal is unavailable because the stored original prices are missing or incomplete for this push.");
@@ -84,8 +124,11 @@ export function revertRefusal(r: PushHistory, facts: RecordFacts): Refusal | nul
 /** Only a record that demonstrably never wrote to ServiceTitan may be deleted. */
 export function deleteRefusal(r: PushHistory, facts: RecordFacts): Refusal | null {
   if (isUnfinished(r)) return no("A queued or running push can't be deleted. Cancel it and wait until it stops.");
+  const inconsistent = inconsistentReason(r);
+  if (inconsistent) return no(`This record can't be deleted. ${inconsistent}`);
   const unresolved = unresolvedReason(r, facts);
   if (unresolved) return no(`This record can't be deleted. ${unresolved}`);
+  if (!DELETABLE.includes(r.status)) return no("Only a finished push can be deleted.");
   if (isNewTask(r) || r.originalValues || r.revertedAt || r.revertAudit || r.externalWritesStarted || (r.updatedCount ?? 0) > 0) {
     return no("This record is kept because it documents changes made in ServiceTitan.");
   }
@@ -132,11 +175,13 @@ export async function describeHistory(records: PushHistory[], allowed: { reprice
       ...r,
       actions: {
         canDelete: allowed.admin && !deleteRefusal(r, f),
-        canRetry: allowed.reprice && !retryRefusal(r, f),
-        canRevert: allowed.revert && !revertRefusal(r, f),
+        canRetry: !heldOperations.retry && allowed.reprice && !retryRefusal(r, f),
+        canRevert: !heldOperations.reversal && allowed.revert && !revertRefusal(r, f),
         canCancel: allowed.reprice && isUnfinished(r),
+        held: heldOperations.retry || heldOperations.reversal ? HELD_MESSAGE : null,
         notice: isUnfinished(r) ? null
-          : unresolvedReason(r, f)
+          : inconsistentReason(r)
+            ?? unresolvedReason(r, f)
             ?? (r.originalValues && r.status !== "reverted" && !hasCompleteEvidence(r)
               ? "Reversal is unavailable because the stored original prices are missing or incomplete." : null),
       },
@@ -192,7 +237,7 @@ export function deleteRecord(id: number, workspaceId: number, actorId: number) {
 /** Queues the retry while the original is locked, so only one retry or reversal can start from it. */
 export function createRetry(id: number, workspaceId: number, build: (original: PushHistory) => NewPushHistory) {
   return withLockedRecord(id, workspaceId, async (client, record, facts) => {
-    const refusal = retryRefusal(record, facts);
+    const refusal = heldOperations.retry ? no(HELD_MESSAGE) : retryRefusal(record, facts);
     if (refusal) return { refusal };
     const item = build(record);
     const params = JSON.parse(item.jobParams ?? "{}");
@@ -205,7 +250,7 @@ export function createRetry(id: number, workspaceId: number, build: (original: P
 
 export function claimReversal(id: number, workspaceId: number, actorId: number | null) {
   return withLockedRecord(id, workspaceId, async (client, record, facts) => {
-    const refusal = revertRefusal(record, facts);
+    const refusal = heldOperations.reversal ? no(HELD_MESSAGE) : revertRefusal(record, facts);
     if (refusal) return { refusal };
     await client.query("UPDATE push_history SET reverted_at = now(), reverted_by_user_id = $2 WHERE id = $1", [id, actorId]);
     return { refusal: null, record };

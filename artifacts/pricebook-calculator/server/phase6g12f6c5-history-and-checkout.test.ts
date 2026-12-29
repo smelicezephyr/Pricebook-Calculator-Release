@@ -16,6 +16,7 @@ import { registerCustomerBilling } from "./billingRoutes";
 import { registerRoutes } from "./routes";
 import { ServiceTitanAPI } from "./servicetitan";
 import { pushQueue } from "./pushQueue";
+import { heldOperations } from "./pushHistorySafeguards";
 import { confirmQuote } from "./stripeBillingService";
 import { checkoutReturnQuery, isForOtherWorkspace, readCheckoutReturn } from "../client/src/lib/checkoutReturn";
 
@@ -152,13 +153,16 @@ test("clients cannot write or rewrite push history", async () => {
 
     // Queued work is still cancelled, and finished bulk pushes still retried, through their own routes.
     assert.equal((await s.send("POST", `/api/push-history/${rows[1].id}/cancel-queued`, s.a.id, {})).status, 200);
+    // Retry is held by the application (1A.8A.1); released below so the route's own protections stay covered.
+    assert.equal((await s.send("POST", `/api/push-history/${rows[1].id}/retry`, s.a.id, {})).status, 409);
+    heldOperations.retry = false;
     const retry = await s.send("POST", `/api/push-history/${rows[1].id}/retry`, s.a.id, {});
     assert.equal(retry.status, 200, JSON.stringify(retry.body));
     // A single new task has nothing to run again, and must not produce a record saying it was created twice.
     const before = await s.history();
     assert.equal((await s.send("POST", `/api/push-history/${record.id}/retry`, s.a.id, {})).status, 400);
     assert.deepEqual(await s.history(), before);
-  } finally { await s.close(); }
+  } finally { heldOperations.retry = true; await s.close(); }
 });
 
 test("the server records each created task once, with its own fields", async () => {
