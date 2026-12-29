@@ -461,6 +461,58 @@ it("a note added while scoping is being edited is not silently overwritten", asy
   });
 });
 
+const LOADING_HELD = "Loading repeat submissions…";
+
+// The slow-load path that the test below met only when the machine was busy, forced on every run.
+it("slow held submissions say they are loading, keep drafts and never appear on another record", async () => {
+  const alpha = await seed("Alpha Co", { notes: "Alpha saved" });
+  const bravo = await seed("Bravo Co", { notes: "Bravo saved notes" });
+  await held(alpha, "Alpha held contents");
+  await held(bravo, "Bravo held contents");
+  const foreign = await seed("Foreign Co");
+  await held(foreign, "Foreign held contents");
+  await pool.query("UPDATE inquiry_test_record_submissions SET environment = 'production' WHERE inquiry_id = $1", [foreign]);
+  await pool.query("UPDATE sales_inquiries SET environment = 'production' WHERE id = $1", [foreign]);
+  await withPanel(async (c) => {
+    const refused = await c.call(`/api/platform-admin/inquiries/${foreign}/held-submissions`);
+    assert.ok(refused.status === 404 && !refused.text.includes("Foreign held contents"), "another environment stays closed");
+
+    const alphaHeld = (method: string, url: string) => url.includes(`/inquiries/${alpha}/held-submissions`);
+    const slow = c.hold(alphaHeld);
+    await openRow(c, alpha, "Alpha Co");
+    await c.waitFor(() => assert.equal(slow.arrived(), 1));
+    assert.ok(panel(c).textContent!.includes(LOADING_HELD), "loading is stated");
+    assert.ok(!c.screen.queryByText("Alpha held contents"));
+    type(c, scoping(c.screen), "DRAFT WHILE LOADING");
+
+    c.answer.discard = false;
+    c.fire.click(c.screen.getByTestId(`inquiry-row-${bravo}`));
+    assert.equal(heading(c), "Alpha Co");
+    assert.equal(scoping(c.screen).value, "DRAFT WHILE LOADING");
+    c.answer.discard = true;
+    c.fire.click(c.screen.getByTestId(`inquiry-row-${bravo}`));
+    await shows(c, "Bravo Co");
+    await c.waitFor(() => c.screen.getByText("Bravo held contents"));
+    slow.release(); // Alpha's answer arrives while Bravo is open.
+    await settle();
+    assert.ok(!c.screen.queryByText("Alpha held contents"));
+    assert.equal(heading(c), "Bravo Co");
+    assert.equal(scoping(c.screen).value, "Bravo saved notes");
+
+    // On its own record, late contents appear without disturbing what was typed meanwhile.
+    const again = c.hold(alphaHeld);
+    c.fire.click(c.screen.getByTestId(`inquiry-row-${alpha}`));
+    await shows(c, "Alpha Co");
+    await c.waitFor(() => assert.equal(again.arrived(), 1));
+    type(c, scoping(c.screen), "SECOND DRAFT");
+    again.release();
+    await c.waitFor(() => c.screen.getByText("Alpha held contents"));
+    assert.equal(scoping(c.screen).value, "SECOND DRAFT");
+    assert.ok(!c.screen.queryByText("Bravo held contents"));
+    assert.deepEqual(writes(c), [], "opening and reading records changes nothing");
+  });
+});
+
 it("a held submission opens by ID past 200 same-email matches, after classification removal, and can be reviewed", async () => {
   const email = "shared-address@example.invalid";
   const old = await seed("Old Target Co", { email, notes: "Old target notes", daysAgo: 400, test: true });
@@ -476,7 +528,11 @@ it("a held submission opens by ID past 200 same-email matches, after classificat
     await openHeld(c, old);
     await shows(c, "Old Target Co");
     assert.equal(scoping(c.screen).value, "Old target notes");
-    await c.screen.findByText("Old target repeat contents");
+    // The contents are a second request, made after the record opens. Wait for the screen to say it has finished
+    // loading them, not for a fixed second.
+    await c.waitFor(() => assert.ok(c.log.slice(before).some((s) => s.url.includes(`/inquiries/${old}/held-submissions`) && s.status === 200)
+      && !panel(c).textContent!.includes(LOADING_HELD), "held submissions are still loading"));
+    c.screen.getByText("Old target repeat contents");
     const opening = c.log.slice(before).map((s) => s.url);
     assert.ok(opening.includes(`/api/platform-admin/inquiries/${old}`));
     assert.ok(opening.every((u) => !/q=|%40|@/.test(u) || u.includes("?q=shared")), "opening adds no address to any URL");

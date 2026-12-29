@@ -79,6 +79,15 @@ export async function lockInquiryActions(client: Db, environment: string, id: nu
 const NOT_RECORDED = "The withdrawal was NOT recorded.";
 
 /**
+ * Sent, before anything changes, to a screen loaded before withdrawals carried a request identifier. Without one a
+ * retry cannot be told from a new request, so it would add audit events and move the reconsent cut-off.
+ */
+export const WITHDRAWAL_REFRESH_REQUIRED = {
+  code: "refresh_required",
+  message: `${NOT_RECORDED} This page is out of date. Reload the page, then submit the withdrawal again.`,
+} as const;
+
+/**
  * Locks for a withdrawal, which only ever applies to the inquiry's current address. A verified correction never
  * cancels it. If the requester was looking at an earlier address of this inquiry, that address is returned so the
  * caller can put it under review; it is not suppressed. An address with no history on this inquiry is refused.

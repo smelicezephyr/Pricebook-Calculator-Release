@@ -1,3 +1,4 @@
+import { currentClient } from "./consentTestSupport";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -342,7 +343,7 @@ for (const kind of CHANNELS) {
       assert.equal((await api.send(review, { expectedEnvironment: "development", reason: "Reviewed it" })).status, 200);
 
       // Privacy handling stays available and effective.
-      const withdrawal = await api.send(`/api/platform-admin/inquiries/${original.id}/withdraw-marketing-consent`, { reason: "Verified withdrawal" });
+      const withdrawal = await api.send(`/api/platform-admin/inquiries/${original.id}/withdraw-marketing-consent`, currentClient({ reason: "Verified withdrawal" }));
       assert.equal(withdrawal.status, 200);
       const request = await api.send(`/api/platform-admin/inquiries/${original.id}/privacy-requests`, { requestType: "access", reason: "Synthetic access request" });
       assert.equal(request.status, 201);

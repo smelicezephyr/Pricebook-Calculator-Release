@@ -12,6 +12,7 @@ import {
   getConsentLifecycleReady,
   isInquiryCurrentlyWithdrawn,
   lockForWithdrawal,
+  WITHDRAWAL_REFRESH_REQUIRED,
   lockInquiryActions,
   lockSuppressionKeys,
   checkMarketingExport,
@@ -3738,6 +3739,7 @@ export function registerSalesInquiries(app: Express) {
         if (!parsed.success) {
           return res.status(400).json({ message: parsed.error.errors[0]?.message ?? "Invalid withdrawal request." });
         }
+        if (!parsed.data.requestId) return res.status(409).json(WITHDRAWAL_REFRESH_REQUIRED);
 
         const lifecycleReady = await getConsentLifecycleReady();
         const client = await pool.connect();
@@ -3885,6 +3887,7 @@ export function registerSalesInquiries(app: Express) {
         if (!parsed.success) {
           return res.status(400).json({ message: parsed.error.errors[0]?.message ?? "Invalid inquiry withdrawal." });
         }
+        if (!parsed.data.requestId) return res.status(409).json(WITHDRAWAL_REFRESH_REQUIRED);
         if (parsed.data.effectiveAt && Date.parse(parsed.data.effectiveAt) > Date.now()) {
           return res.status(400).json({ message: "Effective date cannot be in the future." });
         }

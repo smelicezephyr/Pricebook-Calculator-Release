@@ -1,3 +1,4 @@
+import { currentClient } from "./consentTestSupport";
 import test from "node:test";
 import { INQUIRY_DISCLOSURE_VERSION } from "@shared/inquiryConsent";
 import assert from "node:assert/strict";
@@ -165,7 +166,7 @@ test("Phase 6G.12F.5A — Cross-inquiry, cross-company, case/whitespace-normaliz
           "x-platform-csrf": "csrf-6g12f5",
           origin: srv.base,
         },
-        body: JSON.stringify({ reason: "Unauthorized attempt" }),
+        body: JSON.stringify(currentClient({ reason: "Unauthorized attempt" })),
       },
     );
     assert.equal(secRes.status, 403);
@@ -181,7 +182,7 @@ test("Phase 6G.12F.5A — Cross-inquiry, cross-company, case/whitespace-normaliz
           "x-platform-csrf": "csrf-6g12f5",
           origin: srv.base,
         },
-        body: JSON.stringify({ reason: "Stale sign-in attempt" }),
+        body: JSON.stringify(currentClient({ reason: "Stale sign-in attempt" })),
       },
     );
     assert.ok(staleRes.status === 401 || staleRes.status === 403);
@@ -198,7 +199,7 @@ test("Phase 6G.12F.5A — Cross-inquiry, cross-company, case/whitespace-normaliz
           "x-platform-csrf": "csrf-6g12f5",
           origin: srv.base,
         },
-        body: JSON.stringify({ reason: "Prospect requested marketing opt-out across all outreach" }),
+        body: JSON.stringify(currentClient({ reason: "Prospect requested marketing opt-out across all outreach" })),
       },
     );
     assert.equal(wRes.status, 200);
@@ -255,7 +256,7 @@ test("Phase 6G.12F.5A — Cross-inquiry, cross-company, case/whitespace-normaliz
           "x-platform-csrf": "csrf-6g12f5",
           origin: srv.base,
         },
-        body: JSON.stringify({ reason: "Second withdrawal click" }),
+        body: JSON.stringify(currentClient({ reason: "Second withdrawal click" })),
       },
     );
     assert.equal(repeatRes.status, 200);
@@ -378,7 +379,7 @@ test("Phase 6G.12F.5A — Concurrent public submission and admin marketing withd
           "x-platform-csrf": "csrf-6g12f5",
           origin: srv.base,
         },
-        body: JSON.stringify({ reason: "Concurrent marketing opt-out request" }),
+        body: JSON.stringify(currentClient({ reason: "Concurrent marketing opt-out request" })),
       }),
     ]);
 
@@ -457,7 +458,7 @@ test("Phase 6G.12F.5A — Privacy fulfillment integrity blocks unfulfilled compl
     const doWithdraw = await fetch(`${srv.base}/api/platform-admin/inquiries/${inq.id}/withdraw-marketing-consent`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-test-role": "owner", "x-platform-csrf": "csrf-6g12f5", origin: srv.base },
-      body: JSON.stringify({ reason: "Executing verified marketing withdrawal" }),
+      body: JSON.stringify(currentClient({ reason: "Executing verified marketing withdrawal" })),
     });
     assert.equal(doWithdraw.status, 200);
 
@@ -489,7 +490,7 @@ test("Phase 6G.12F.5A — Privacy fulfillment integrity blocks unfulfilled compl
     const recorded = await fetch(`${srv.base}/api/platform-admin/inquiries/${inq.id}/record-inquiry-withdrawal`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-test-role": "owner", "x-platform-csrf": "csrf-6g12f5", origin: srv.base },
-      body: JSON.stringify({ reason: "Verified withdrawal request", verificationMethod: "email_reply_verified" }),
+      body: JSON.stringify(currentClient({ reason: "Verified withdrawal request", verificationMethod: "email_reply_verified" })),
     });
     assert.equal(recorded.status, 200);
     const okInqW = await fetch(`${srv.base}/api/platform-admin/inquiries/${inq.id}/privacy-requests/${inqWReq.id}`, {
@@ -668,7 +669,7 @@ test("Phase 6G.12F.5A — Migration 0013 pre-migration upgrade, idempotent reapp
     const wRes = await fetch(`${srv.base}/api/platform-admin/inquiries/${hist1.id}/withdraw-marketing-consent`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-test-role": "owner", "x-platform-csrf": "csrf-6g12f5", origin: srv.base },
-      body: JSON.stringify({ reason: "Downgrade safety verification withdrawal" }),
+      body: JSON.stringify(currentClient({ reason: "Downgrade safety verification withdrawal" })),
     });
     assert.equal(wRes.status, 200);
     const { rows: legacyQueryRows } = await pool.query(
@@ -744,7 +745,7 @@ test("Phase 6G.12F.5B/H — lost is not withdrawal; explicit evidence is owner-o
     const body = { reason: "Verified withdrawal", verificationMethod: "owner_direct_verification" };
     const record = (target: number, role = "owner", extra = {}, payload: object = body) =>
       fetch(api(`${target}/record-inquiry-withdrawal`), {
-        method: "POST", headers: adminHeaders(srv.base, role, extra), body: JSON.stringify(payload),
+        method: "POST", headers: adminHeaders(srv.base, role, extra), body: JSON.stringify(currentClient(payload)),
       });
     assert.equal((await record(id, "super_admin")).status, 403);
     assert.ok([401, 403].includes((await record(id, "owner", { "x-test-stale-auth": "true" })).status));
@@ -798,7 +799,7 @@ test("Phase 6G.12F.5B — database enforces suppression for pre-0013 style write
   await withPrivacyApp(async (srv) => {
     const id = await seedInquiry("rollback@example.invalid", "dedup-5b-rb");
     const res = await fetch(`${srv.base}/api/platform-admin/inquiries/${id}/withdraw-marketing-consent`, {
-      method: "POST", headers: adminHeaders(srv.base), body: JSON.stringify({ reason: "Opt out" }),
+      method: "POST", headers: adminHeaders(srv.base), body: JSON.stringify(currentClient({ reason: "Opt out" })),
     });
     assert.equal(res.status, 200);
     // Legacy writers know nothing about suppression columns or tables
@@ -836,7 +837,7 @@ test("Phase 6G.12F.5B — duplicate submission racing withdrawal of the same row
       const [dup, withdraw] = await Promise.all([
         submit(),
         fetch(`${srv.base}/api/platform-admin/inquiries/${row.id}/withdraw-marketing-consent`, {
-          method: "POST", headers: adminHeaders(srv.base), body: JSON.stringify({ reason: "Opt out" }),
+          method: "POST", headers: adminHeaders(srv.base), body: JSON.stringify(currentClient({ reason: "Opt out" })),
         }),
       ]);
       assert.equal(dup.status, 202);
@@ -849,7 +850,7 @@ test("Phase 6G.12F.5B — tables without triggers (publish-style copy) report pa
   await withPrivacyApp(async (srv) => {
     const id = await seedInquiry("notrigger@example.invalid", "dedup-5b-nt");
     const withdraw = () => fetch(`${srv.base}/api/platform-admin/inquiries/${id}/withdraw-marketing-consent`, {
-      method: "POST", headers: adminHeaders(srv.base), body: JSON.stringify({ reason: "Opt out" }),
+      method: "POST", headers: adminHeaders(srv.base), body: JSON.stringify(currentClient({ reason: "Opt out" })),
     });
     assert.equal((await withdraw()).status, 200);
     await pool.query(`ALTER TABLE sales_inquiries DISABLE TRIGGER trg_sales_inquiries_marketing_suppression`);
@@ -903,7 +904,7 @@ test("Phase 6G.12F.5B — withdrawal takes the suppression lock before the row l
         `marketing_suppression:development:${marketingSuppressionEmailHash(email)}`,
       ]);
       const withdrawal = fetch(`${srv.base}/api/platform-admin/inquiries/${id}/withdraw-marketing-consent`, {
-        method: "POST", headers: adminHeaders(srv.base), body: JSON.stringify({ reason: "Opt out" }),
+        method: "POST", headers: adminHeaders(srv.base), body: JSON.stringify(currentClient({ reason: "Opt out" })),
       });
       let waiting = false;
       for (let i = 0; i < 100 && !waiting; i++) {

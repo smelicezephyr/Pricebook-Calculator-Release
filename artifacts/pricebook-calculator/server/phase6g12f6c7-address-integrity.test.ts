@@ -19,7 +19,7 @@ import {
 import { compareManifest } from "./consentLifecycle";
 import { sendWithdrawal } from "../client/src/lib/withdrawalRequestId";
 import { randomUUID } from "node:crypto";
-import { marketingExportBody } from "./consentTestSupport";
+import { currentClient, marketingExportBody } from "./consentTestSupport";
 import { transform } from "esbuild";
 
 async function withApp(run: (api: Api) => Promise<void>) {
@@ -57,7 +57,8 @@ async function withApp(run: (api: Api) => Promise<void>) {
     "Content-Type": "application/json", "x-test-role": "owner", "x-platform-csrf": "csrf-h", origin: base, ...extra,
   });
   const send = (url: string, body: unknown, extra: Record<string, string> = {}, method = "POST") =>
-    fetch(`${base}${url}`, { method, headers: headers(extra), body: JSON.stringify(body) });
+    fetch(`${base}${url}`, { method, headers: headers(extra), body: JSON.stringify(
+      /\/(withdraw-marketing-consent|record-inquiry-withdrawal)$/.test(url) ? currentClient(body as object) : body) });
   try {
     await run({
       base,
@@ -303,16 +304,39 @@ for (const kind of KINDS) {
   });
 }
 
-test("OBSERVED: a resent request is indistinguishable from a new one and also moves the reconsent cut-off", async () => {
-  await withApp(async ({ admin }) => {
-    const email = "resent@example.invalid";
-    const a = await seed(email, { company: "resent" });
+// 6G.12F.6C.1A.7C replaces the observation that a resent request without an identifier moved the reconsent cut-off.
+test("APPROVED: a request without an identifier is refused before anything changes", async () => {
+  await withApp(async ({ admin, base, headers }) => {
+    const email = "old-tab@example.invalid";
+    const a = await seed(email, { company: "old tab" });
+    const made = await admin(`inquiries/${a}/privacy-requests`, { requestType: "marketing_withdrawal", reason: "Prospect asked" });
+    assert.equal(made.status, 201);
+    const snapshot = async () => [await get(a), await suppression(email) ?? null, await evidence(a),
+      (await pool.query("SELECT * FROM prospect_privacy_requests WHERE inquiry_id = $1", [a])).rows];
+    // What earlier screens send: a reason, and in the newest of them the address on screen.
+    const legacy = (kind: Kind, extra: object = {}) => fetch(`${base}/api/platform-admin/inquiries/${a}/${kind}`,
+      { method: "POST", headers: headers(), body: JSON.stringify({ ...bodyFor(kind), ...extra }) });
+    const refusedEverywhere = async () => {
+      const before = await snapshot();
+      for (const kind of KINDS) for (const extra of [{}, { expectedEmail: email }]) {
+        const res = await legacy(kind, extra);
+        const body = await res.json();
+        assert.deepEqual([res.status, body.code], [409, "refresh_required"]);
+        assert.match(body.message, /NOT recorded.*Reload the page, then submit the withdrawal again/);
+      }
+      assert.deepEqual(await snapshot(), before);
+    };
+    await refusedEverywhere();
+    assert.equal((await get(a)).marketing_consent, true);
+
+    // After reloading, the same withdrawal is recorded.
     assert.equal((await admin(`inquiries/${a}/withdraw-marketing-consent`, marketingBody)).status, 200);
+    assert.equal(await active(email), true);
+    // An old tab left open cannot move the cut-off or add events afterwards, so a pending reconsent stays valid.
     await new Promise((done) => setTimeout(done, 20));
     const asked = new Date().toISOString();
-    await new Promise((done) => setTimeout(done, 20));
-    assert.equal((await admin(`inquiries/${a}/withdraw-marketing-consent`, marketingBody)).status, 200);
-    assert.equal((await admin(`inquiries/${a}/marketing-reconsent`, reconsentBody(email, { requestedAt: asked }))).status, 409);
+    await refusedEverywhere();
+    assert.equal((await admin(`inquiries/${a}/marketing-reconsent`, reconsentBody(email, { requestedAt: asked }))).status, 200);
   });
 });
 

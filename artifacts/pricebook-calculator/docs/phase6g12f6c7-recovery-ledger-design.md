@@ -1,6 +1,6 @@
 # Suppression recovery: the part that needs new storage (for approval)
 
-Status: **proposal only.** Extends `independent-suppression-recovery.md`. The marketing export lock must stay.
+Superseded by `phase6g12f6c7c-recovery-architecture.md`. Status: **proposal only.** Extends `independent-suppression-recovery.md`. The marketing export lock must stay.
 
 ## What is now enforced with the owner's file
 

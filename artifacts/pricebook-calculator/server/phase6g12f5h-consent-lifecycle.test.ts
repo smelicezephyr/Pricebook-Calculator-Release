@@ -17,7 +17,7 @@ import {
   setRateLimitEnvForTests,
 } from "./salesInquiries";
 import { getConsentLifecycleReady } from "./consentLifecycle";
-import { marketingExportBody } from "./consentTestSupport";
+import { currentClient, marketingExportBody } from "./consentTestSupport";
 import { transform } from "esbuild";
 
 async function withApp(run: (api: Api) => Promise<void>) {
@@ -55,7 +55,8 @@ async function withApp(run: (api: Api) => Promise<void>) {
     "Content-Type": "application/json", "x-test-role": "owner", "x-platform-csrf": "csrf-h", origin: base, ...extra,
   });
   const send = (url: string, body: unknown, extra: Record<string, string> = {}, method = "POST") =>
-    fetch(`${base}${url}`, { method, headers: headers(extra), body: JSON.stringify(body) });
+    fetch(`${base}${url}`, { method, headers: headers(extra), body: JSON.stringify(
+      /\/(withdraw-marketing-consent|record-inquiry-withdrawal)$/.test(url) ? currentClient(body as object) : body) });
   try {
     await run({
       base,
