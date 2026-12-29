@@ -12,6 +12,7 @@ import {
   getConsentLifecycleReady,
   isInquiryCurrentlyWithdrawn,
   lockForWithdrawal,
+  requestedContentDetails,
   WITHDRAWAL_REFRESH_REQUIRED,
   lockInquiryActions,
   lockSuppressionKeys,
@@ -3165,7 +3166,7 @@ export function registerSalesInquiries(app: Express) {
                     COUNT(*) FILTER (WHERE reviewed_at IS NOT NULL)::int AS reviewed
                FROM inquiry_test_record_submissions WHERE environment = $1 AND inquiry_id = $2`, [environment, id])).rows[0]
         : { pending: 0, reviewed: 0 };
-      return res.json({ environment, inquiry, audit, privacyRequests, testHistory, heldSubmissions });
+      return res.json({ environment, inquiry, audit, privacyRequests, testHistory, heldSubmissions, viewerId: req.user?.id ?? null });
     } catch {
       return res.status(500).json({ message: "Unable to load this inquiry." });
     }
@@ -3746,9 +3747,10 @@ export function registerSalesInquiries(app: Express) {
         try {
           await client.query("BEGIN");
           // Lock order: inquiry, then addresses (as public submission does), then the row.
+          const content = { actorId: req.user?.id ?? null, reason: parsed.data.reason, expectedEmail: parsed.data.expectedEmail };
           const locked = await lockForWithdrawal(client, {
             environment, id, expectedEmail: parsed.data.expectedEmail, lifecycleReady,
-            requestId: parsed.data.requestId, action: "marketing_withdrawal",
+            requestId: parsed.data.requestId, action: "marketing_withdrawal", content,
           });
           if ("status" in locked) {
             await client.query("ROLLBACK");
@@ -3774,6 +3776,7 @@ export function registerSalesInquiries(app: Express) {
               lifecycleReady,
               requestedAction: "marketing_withdrawal",
               requestId: parsed.data.requestId,
+              requested: requestedContentDetails(content),
             });
             if (locked.earlierEmail) {
               review = {
@@ -3898,9 +3901,13 @@ export function registerSalesInquiries(app: Express) {
           const columns = `id, inquiry_type, business_email, status, qualification_status, inquiry_withdrawn_at,
                            inquiry_withdrawal_effective_at, inquiry_withdrawn_by_name,
                            inquiry_withdrawal_verification_method, inquiry_withdrawal_reason, inquiry_reopened_at`;
+          const content = {
+            actorId: req.user?.id ?? null, reason: parsed.data.reason, expectedEmail: parsed.data.expectedEmail,
+            verificationMethod: parsed.data.verificationMethod, effectiveAt: parsed.data.effectiveAt,
+          };
           const locked = await lockForWithdrawal(client, {
             environment, id, expectedEmail: parsed.data.expectedEmail, lifecycleReady: true,
-            requestId: parsed.data.requestId, action: "inquiry_withdrawal",
+            requestId: parsed.data.requestId, action: "inquiry_withdrawal", content,
           });
           if ("status" in locked) {
             await client.query("ROLLBACK");
@@ -3915,6 +3922,7 @@ export function registerSalesInquiries(app: Express) {
             const { business_email: _omitted, ...view } = existing;
             return res.status(200).json({
               alreadyWithdrawn: true, replayed: true, suppressionActive: current.suppressionActive,
+              inquiryWithdrawn: isInquiryCurrentlyWithdrawn(existing),
               previousAddressUnresolved: (await listReviews(client, environment, id)).some((r) => !r.resolved),
               inquiry: view,
             });
@@ -3931,6 +3939,7 @@ export function registerSalesInquiries(app: Express) {
             requestedAction: "inquiry_withdrawal",
             requestId: parsed.data.requestId,
             verificationMethod: parsed.data.verificationMethod,
+            requested: requestedContentDetails(content),
           });
           const reviewIds = locked.earlierEmail
             ? await openPreviousAddressReviews(client, { environment, inquiryId: id, actor })

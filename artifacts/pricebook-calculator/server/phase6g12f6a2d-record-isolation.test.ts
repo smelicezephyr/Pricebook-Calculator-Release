@@ -19,6 +19,7 @@ import {
   resetInquiryRateLimitsForTests,
   setInquiryEnvironmentForTests,
   setRateLimitEnvForTests,
+  PUBLIC_WAITLIST_DISCLOSURE_VERSION,
 } from "./salesInquiries";
 
 // ---------------------------------------------------------------------------------------------- DOM
@@ -818,4 +819,142 @@ test.after(async () => {
   await pool.end();
   // Libraries loaded against the simulated DOM leave timers behind; do not wait for them.
   setTimeout(() => process.exit(), 2000).unref();
+});
+
+// ── Withdrawal screens: lost responses, storage failures, duplicate clicks and truthful replays (6C.1A.7D) ──
+
+/** The next matching write reaches the server and is processed, but its answer never arrives. */
+function loseNextResponse(match: RegExp, meanwhile: () => Promise<unknown> = async () => {}) {
+  const harnessFetch = g.fetch;
+  g.fetch = async (url: string, init: any = {}) => {
+    const response = await harnessFetch(url, init);
+    if (init.method !== "POST" || !match.test(url)) return response;
+    g.fetch = harnessFetch;
+    await meanwhile();
+    throw new TypeError("Failed to fetch");
+  };
+}
+const message = (c: Ctx, testId: string, pattern: RegExp) =>
+  c.waitFor(() => assert.match(c.screen.queryByTestId(testId)?.textContent ?? "", pattern));
+const withdrawals = async (id: number) => (await pool.query(
+  "SELECT count(*)::int AS n FROM consent_lifecycle_events WHERE inquiry_id = $1 AND event_type = 'marketing_withdrawn'", [id])).rows[0].n as number;
+const sentTo = (c: Ctx, part: string) => c.log.filter((s) => s.method === "POST" && s.url.includes(part));
+const reconsent = async (c: Ctx, id: number) => assert.equal((await c.call(`/api/platform-admin/inquiries/${id}/marketing-reconsent`, {
+  method: "POST",
+  body: {
+    email: (await record(id)).business_email, requestedAt: new Date().toISOString(), requestChannel: "email_from_address",
+    requestReference: "REQ-0001", verificationMethod: "email_reply_verified", disclosureVersion: PUBLIC_WAITLIST_DISCLOSURE_VERSION,
+    scope: "email_marketing", reason: "Prospect asked again", confirmProspectRequested: true,
+  },
+})).status, 200);
+const clickWithdraw = (c: Ctx) => c.fire.click(field(c, "button-withdraw-marketing-consent"));
+
+it("main screen: a lost response is recoverable, and a replay after reconsent is not shown as active", async () => {
+  const id = await seed("Lost Co");
+  await withPanel(async (c) => {
+    await openRow(c, id, "Lost Co");
+    type(c, field(c, "input-withdraw-marketing-reason"), "Synthetic private detail");
+    loseNextResponse(/withdraw-marketing-consent/, () => reconsent(c, id));
+    clickWithdraw(c);
+    await message(c, "privacy-action-message", /may or may not have been recorded/);
+    assert.doesNotMatch(JSON.stringify({ ...win.sessionStorage }), /private detail|example\.invalid/);
+    clickWithdraw(c);
+    await message(c, "privacy-action-message", /NOT currently withdrawn/);
+    const [first, second] = sentTo(c, "withdraw-marketing-consent");
+    assert.equal(first.body.requestId, second.body.requestId);
+    assert.equal(await withdrawals(id), 1);
+    assert.equal((await record(id)).marketing_consent, true);
+    // Submitting again is a new, deliberate withdrawal.
+    type(c, field(c, "input-withdraw-marketing-reason"), "Synthetic private detail");
+    await c.waitFor(() => assert.equal(field(c, "button-withdraw-marketing-consent").disabled, false));
+    clickWithdraw(c);
+    await message(c, "privacy-action-message", /withdrawn and audited/);
+    assert.equal(await withdrawals(id), 2);
+  });
+});
+
+it("main screen: after a lost response the reloaded record keeps the retry available", async () => {
+  const id = await seed("Retry Co");
+  await withPanel(async (c) => {
+    await openRow(c, id, "Retry Co");
+    type(c, field(c, "input-withdraw-marketing-reason"), "Prospect asked");
+    loseNextResponse(/withdraw-marketing-consent/);
+    clickWithdraw(c);
+    await message(c, "privacy-action-message", /may or may not have been recorded/);
+    await c.waitFor(() => assert.ok(c.screen.queryByTestId("badge-marketing-withdrawn")));
+    clickWithdraw(c);
+    await message(c, "privacy-action-message", /already been recorded; nothing was added/);
+    assert.equal(await withdrawals(id), 1);
+    await c.waitFor(() => missing(c, "button-withdraw-marketing-consent"));
+  });
+});
+
+it("main screen: broken or full browser storage does not stop a withdrawal, and double clicks record once", async () => {
+  const id = await seed("Storage Co");
+  const proto = win.Storage.prototype;
+  const original = { getItem: proto.getItem, setItem: proto.setItem, removeItem: proto.removeItem };
+  try {
+    proto.getItem = () => { throw new win.DOMException("blocked", "SecurityError"); };
+    proto.setItem = () => { throw new win.DOMException("full", "QuotaExceededError"); };
+    proto.removeItem = () => { throw new win.DOMException("blocked", "SecurityError"); };
+    await withPanel(async (c) => {
+      await openRow(c, id, "Storage Co");
+      type(c, field(c, "input-withdraw-marketing-reason"), "Prospect asked");
+      const held = c.hold((method, url) => method === "POST" && url.includes("withdraw-marketing-consent"));
+      clickWithdraw(c);
+      clickWithdraw(c);
+      await c.waitFor(() => assert.ok(held.arrived() >= 1));
+      clickWithdraw(c);
+      held.release();
+      await message(c, "privacy-action-message", /withdrawn and audited|already been recorded/);
+      assert.equal(new Set(sentTo(c, "withdraw-marketing-consent").map((s) => s.body.requestId)).size, 1);
+      assert.equal(await withdrawals(id), 1);
+    });
+  } finally {
+    Object.assign(proto, original);
+  }
+});
+
+it("fulfillment dialog: replays after a reopen or reconsent say the withdrawal is not active", async () => {
+  const id = await seed("Dialog Co"), other = await seed("Dialog Marketing Co");
+  await withPanel(async (c) => {
+    for (const [inquiry, requestType] of [[id, "inquiry_withdrawal"], [other, "marketing_withdrawal"]] as const) {
+      assert.equal((await c.call(`/api/platform-admin/inquiries/${inquiry}/privacy-requests`, {
+        method: "POST", body: { requestType, status: "received", reason: "Synthetic request" },
+      })).status, 201);
+    }
+    const openDialog = async () => {
+      await c.waitFor(() => assert.ok(panel(c).querySelector('[data-testid^="button-edit-privacy-request-"]')));
+      c.fire.click(panel(c).querySelector('[data-testid^="button-edit-privacy-request-"]'));
+    };
+
+    await openRow(c, id, "Dialog Co");
+    await openDialog();
+    type(c, field(c, "select-verification-method"), "email_reply_verified");
+    type(c, field(c, "input-fulfillment-reason"), "Prospect asked");
+    loseNextResponse(/record-inquiry-withdrawal/, async () => assert.equal((await c.call(
+      `/api/platform-admin/inquiries/${id}/reopen`, { method: "POST", body: { reason: "Asked to resume", confirmReopen: true } })).status, 200));
+    c.fire.click(field(c, "button-record-inquiry-withdrawal"));
+    await message(c, "fulfillment-error", /may or may not have been recorded/);
+    await c.waitFor(() => assert.equal(field(c, "button-record-inquiry-withdrawal").disabled, false));
+    c.fire.click(field(c, "button-record-inquiry-withdrawal"));
+    await message(c, "withdrawal-outcome", /reopened since, so it is NOT currently withdrawn\. Marketing remains withdrawn/);
+    assert.equal((await record(id)).inquiry_reopened_at !== null, true);
+    assert.equal(await withdrawals(id), 1);
+    c.fire.click(field(c, "button-record-inquiry-withdrawal"));
+    await message(c, "withdrawal-outcome", /Inquiry withdrawal recorded and audited/);
+  });
+  await withPanel(async (c) => {
+    await openRow(c, other, "Dialog Marketing Co");
+    c.fire.click(panel(c).querySelector('[data-testid^="button-edit-privacy-request-"]'));
+    await c.waitFor(() => assert.ok(c.screen.queryByTestId("button-apply-suppression")));
+    type(c, field(c, "input-fulfillment-reason"), "Prospect asked");
+    loseNextResponse(/withdraw-marketing-consent/, () => reconsent(c, other));
+    c.fire.click(field(c, "button-apply-suppression"));
+    await message(c, "fulfillment-error", /may or may not have been recorded/);
+    await c.waitFor(() => assert.equal(field(c, "button-apply-suppression").disabled, false));
+    c.fire.click(field(c, "button-apply-suppression"));
+    await message(c, "withdrawal-outcome", /consent has been given again since, so marketing is NOT currently withdrawn/);
+    assert.equal(await withdrawals(other), 1);
+  });
 });

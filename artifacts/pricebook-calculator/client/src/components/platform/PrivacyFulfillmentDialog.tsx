@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/dialog";
 import { paGet, paSend, fmtDate, errorText } from "@/lib/platformAdmin";
 import { sendWithdrawal } from "@/lib/withdrawalRequestId";
+import { withdrawalErrorMessage, withdrawalOutcomeMessage, type WithdrawalResponse } from "@/lib/withdrawalMessages";
 
 type RequestType = "access" | "correction" | "marketing_withdrawal" | "inquiry_withdrawal" | "personal_data_deletion";
 type RequestStatus = "received" | "verification_pending" | "verified" | "in_progress" | "completed" | "declined";
@@ -29,6 +30,8 @@ interface Props {
     inquiry_withdrawn_by_name?: string | null;
     inquiry_withdrawal_reason?: string | null;
   };
+  environment: string;
+  actorId: number | null;
   onClose: () => void;
   onSaved: (message: string) => void;
   onEvidenceRecorded: () => void;
@@ -97,7 +100,7 @@ function Confirm({ checked, onChange, children }: { checked: boolean; onChange: 
 }
 
 export default function PrivacyFulfillmentDialog({
-  request, typeLabel, statusLabels, inquiry, onClose, onSaved, onEvidenceRecorded,
+  request, typeLabel, statusLabels, inquiry, environment, actorId, onClose, onSaved, onEvidenceRecorded,
 }: Props) {
   const type = request.request_type;
   const [status, setStatus] = useState<RequestStatus>(request.status);
@@ -110,6 +113,7 @@ export default function PrivacyFulfillmentDialog({
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const completing = status === "completed";
   // Evidence from before a reopen is history, not current fulfillment evidence.
   const hasWithdrawalEvidence = inquiry.inquiry_is_withdrawn ?? Boolean(inquiry.inquiry_withdrawn_at);
@@ -144,30 +148,39 @@ export default function PrivacyFulfillmentDialog({
     }
   };
 
-  const applySuppression = () => {
-    if (reasonMissing()) return;
+  const withdraw = (
+    action: "marketing" | "inquiry", path: string,
+    details: { verificationMethod?: string; effectiveAt?: string },
+  ) => {
+    const body = { reason: reason.trim(), expectedEmail: inquiry.business_email, ...details };
+    setNotice(null);
     void run(async () => {
-      await sendWithdrawal({ action: "marketing", inquiryId: request.inquiry_id, reason: reason.trim() }, (requestId) =>
-        paSend("POST", `/inquiries/${request.inquiry_id}/withdraw-marketing-consent`, { reason: reason.trim(), expectedEmail: inquiry.business_email, requestId }));
-      await suppression.refetch();
+      try {
+        const res = await sendWithdrawal(
+          { action, environment, actorId, inquiryId: request.inquiry_id, ...body },
+          (requestId) => paSend<WithdrawalResponse>("POST", `/inquiries/${request.inquiry_id}/${path}`, { ...body, requestId }));
+        setNotice(withdrawalOutcomeMessage(action, res));
+      } catch (e) {
+        setError(withdrawalErrorMessage(e));
+      }
+      // Show the record as it is now, whatever happened.
+      if (action === "marketing") await suppression.refetch();
       onEvidenceRecorded();
     });
+  };
+
+  const applySuppression = () => {
+    if (reasonMissing()) return;
+    withdraw("marketing", "withdraw-marketing-consent", {});
   };
 
   const recordWithdrawal = () => {
     if (!method) return setError("Choose how the withdrawal request was verified.");
     if (reasonMissing()) return;
-    void run(async () => {
-      await sendWithdrawal({ action: "inquiry", inquiryId: request.inquiry_id, reason: reason.trim() }, (requestId) =>
-        paSend("POST", `/inquiries/${request.inquiry_id}/record-inquiry-withdrawal`, {
-          reason: reason.trim(),
-          verificationMethod: method,
-          expectedEmail: inquiry.business_email,
-          requestId,
-          // Date-only input: midnight UTC of the chosen day (never in the future).
-          ...(effectiveDate ? { effectiveAt: `${effectiveDate}T00:00:00.000Z` } : {}),
-        }));
-      onEvidenceRecorded();
+    withdraw("inquiry", "record-inquiry-withdrawal", {
+      verificationMethod: method,
+      // Date-only input: midnight UTC of the chosen day (never in the future).
+      ...(effectiveDate ? { effectiveAt: `${effectiveDate}T00:00:00.000Z` } : {}),
     });
   };
 
@@ -333,6 +346,7 @@ export default function PrivacyFulfillmentDialog({
             <span className="block font-normal text-muted-foreground">Kept permanently in audit history. Do not include names, emails, or request contents.</span>
           </label>
 
+          {notice && <p className="font-medium text-foreground" role="status" data-testid="withdrawal-outcome">{notice}</p>}
           {error && <p className="font-medium text-red-700" role="alert" data-testid="fulfillment-error">{error}</p>}
         </div>
         <DialogFooter>

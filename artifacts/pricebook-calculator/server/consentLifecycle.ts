@@ -97,7 +97,7 @@ export const WITHDRAWAL_REFRESH_REQUIRED = {
 export async function lockForWithdrawal(
   client: Db, p: {
     environment: string; id: number; expectedEmail?: string; lifecycleReady: boolean;
-    requestId?: string; action: WithdrawalAction;
+    requestId?: string; action: WithdrawalAction; content: WithdrawalContent;
   },
 ): Promise<
   | { email: string; earlierEmail: string | null }
@@ -117,13 +117,16 @@ export async function lockForWithdrawal(
   if (p.requestId) {
     // Read under the inquiry lock, so simultaneous copies of one request are processed once.
     const { rows: [seen] } = await client.query(
-      `SELECT details FROM platform_audit_logs
+      `SELECT details, reason, actor_user_id FROM platform_audit_logs
         WHERE action IN ('prospect.marketing_consent_withdrawn', 'prospect.marketing_withdrawal_repeated')
           AND details->>'requestId' = $1 AND details->>'environment' = $2 LIMIT 1`,
       [p.requestId, p.environment]);
     if (seen) {
       if (seen.details.inquiryId !== p.id || seen.details.requestedAction !== p.action) {
         return { status: 409, code: "request_id_reused", message: `${NOT_RECORDED} This request identifier belongs to a different withdrawal. Refresh and retry.` };
+      }
+      if (!isSameRequest(seen, p.content)) {
+        return { status: 409, code: "request_id_reused", message: `${NOT_RECORDED} A different withdrawal had already been processed under this request identifier. Check the record, then submit again.` };
       }
       return { replay: seen.details };
     }
@@ -150,6 +153,28 @@ export async function lockForWithdrawal(
 }
 
 export type WithdrawalAction = "marketing_withdrawal" | "inquiry_withdrawal" | "previous_address_review";
+
+/** What makes one withdrawal request materially the same as another, besides inquiry, environment and action. */
+export interface WithdrawalContent {
+  actorId: number | null;
+  reason: string;
+  expectedEmail?: string;
+  verificationMethod?: string;
+  effectiveAt?: string;
+}
+
+/** Kept in the audit details so that a reused identifier can be checked. No new storage. */
+export const requestedContentDetails = (c: WithdrawalContent) => ({
+  requestedEmailHashPrefix: c.expectedEmail ? marketingSuppressionEmailHash(c.expectedEmail).slice(0, 12) : null,
+  requestedEffectiveAt: c.effectiveAt ?? null,
+});
+
+function isSameRequest(seen: { details: any; reason: string; actor_user_id: number | null }, c: WithdrawalContent) {
+  // Records written before these details existed are compared on what they do hold.
+  return seen.actor_user_id === c.actorId && seen.reason === c.reason &&
+    (seen.details.verificationMethod ?? null) === (c.verificationMethod ?? null) &&
+    Object.entries(requestedContentDetails(c)).every(([key, value]) => !(key in seen.details) || seen.details[key] === value);
+}
 
 export async function recordLifecycleEvent(
   client: Db, environment: string, inquiryId: number | null, type: string,
@@ -187,6 +212,7 @@ export async function applyMarketingSuppression(
   p: {
     environment: string; email: string; inquiryId: number; inquiryType: string; actor: Actor; reason: string; lifecycleReady: boolean;
     requestedAction: WithdrawalAction; requestId?: string; verificationMethod?: string;
+    requested?: ReturnType<typeof requestedContentDetails>;
   },
 ) {
   const emailNorm = p.email.trim().toLowerCase();
@@ -272,6 +298,7 @@ export async function applyMarketingSuppression(
     originalSuppressedAt: row.suppressed_at,
     reconsentCutoff: row.updated_at ?? row.suppressed_at,
     ...(p.requestId ? { requestId: p.requestId } : {}),
+    ...p.requested,
     ...(p.verificationMethod ? { verificationMethod: p.verificationMethod } : {}),
   };
   await client.query(

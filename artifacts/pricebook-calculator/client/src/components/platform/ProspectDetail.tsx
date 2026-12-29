@@ -11,6 +11,7 @@ import OutsideListNotice, { type ListingState } from "./OutsideListNotice";
 import PrivacyFulfillmentDialog from "./PrivacyFulfillmentDialog";
 import PreviousAddressReviewDialog from "./PreviousAddressReviewDialog";
 import { sendWithdrawal } from "@/lib/withdrawalRequestId";
+import { withdrawalErrorMessage, withdrawalOutcomeMessage, type WithdrawalResponse } from "@/lib/withdrawalMessages";
 import TestRecordSection, { type TestHistoryEntry } from "./TestRecordSection";
 import ConsentActionDialog, { type ConsentAction } from "./ConsentActionDialog";
 import { buildProspectTimelineNewestFirst, getInternalNotesNewestFirst } from "@shared/prospectTimeline";
@@ -50,6 +51,8 @@ interface RecordResponse {
   privacyRequests: PrivacyRequestRow[];
   testHistory: TestHistoryEntry[];
   heldSubmissions: { pending: number; reviewed: number };
+  /** The signed-in administrator's internal reference. */
+  viewerId: number | null;
 }
 
 /**
@@ -235,26 +238,21 @@ function ProspectRecord({
     setWithdrawingMarketing(true);
     setPrivacyActionMessage(null);
     try {
-      const res = await sendWithdrawal({ action: "marketing", inquiryId: selected.id, reason: trimmed }, (requestId) =>
-        paSend<{ alreadyWithdrawn?: boolean; replayed?: boolean; suppressionActive?: boolean; previousAddressUnresolved?: boolean; previousAddressInquiryCount?: number | null }>(
+      const res = await sendWithdrawal({
+        action: "marketing", environment, actorId: data.viewerId, inquiryId: selected.id,
+        reason: trimmed, expectedEmail: selected.business_email,
+      }, (requestId) =>
+        paSend<WithdrawalResponse>(
           "POST",
           `/inquiries/${selected.id}/withdraw-marketing-consent`,
           { reason: trimmed, expectedEmail: selected.business_email, requestId },
         ));
       setWithdrawReason("");
-      const base = res.replayed
-        ? res.suppressionActive
-          ? "This request had already been recorded; nothing was added."
-          : "This request had already been recorded, but consent has been given again since. Submit again to record a new withdrawal."
-        : res.alreadyWithdrawn
-          ? "Repeat withdrawal recorded and audited (the original withdrawal is preserved)."
-          : "Marketing consent withdrawn and audited. Contact is now excluded from Marketing-Safe exports.";
-      setPrivacyActionMessage(res.previousAddressUnresolved
-        ? `${base} The email was corrected, so this applies to the current address only. The earlier address is NOT suppressed (${res.previousAddressInquiryCount ?? 0} inquiry record(s) use it). Resolve it under Privacy Requests.`
-        : base);
+      setPrivacyActionMessage(withdrawalOutcomeMessage("marketing", res));
       await qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
     } catch (e) {
-      setPrivacyActionMessage(errorText(e));
+      setPrivacyActionMessage(withdrawalErrorMessage(e));
+      void qc.invalidateQueries({ queryKey: ["platform-admin", "inquiries"] });
     } finally {
       setWithdrawingMarketing(false);
     }
@@ -438,7 +436,8 @@ function ProspectRecord({
         </div>
 
         {/* Owner-Only Marketing Consent Withdrawal Action */}
-        {canManagePrivacyFulfillment && (selected.marketing_consent || consentRequired) && !marketingWithdrawn && (
+        {/* A typed reason keeps the control in view, so an unconfirmed attempt can be retried after the record reloads. */}
+        {canManagePrivacyFulfillment && (((selected.marketing_consent || consentRequired) && !marketingWithdrawn) || withdrawReason !== "") && (
           <div className="border-t border-border/60 pt-2 space-y-1.5">
             <div className="flex flex-col sm:flex-row gap-1.5">
               <Input
@@ -624,6 +623,8 @@ function ProspectRecord({
             typeLabel={PRIVACY_REQUEST_TYPE_LABELS[fulfillmentRequest.request_type]}
             statusLabels={PRIVACY_REQUEST_STATUS_LABELS}
             inquiry={selected}
+            environment={environment}
+            actorId={data.viewerId}
             onClose={() => setFulfillmentRequest(null)}
             onSaved={(message) => {
               setFulfillmentRequest(null);

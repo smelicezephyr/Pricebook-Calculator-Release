@@ -524,7 +524,7 @@ test("APPROVED: the screen reuses a request id until it gets a definite answer, 
   const store = { getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => void saved.set(k, v), removeItem: (k: string) => void saved.delete(k) };
   const ids: string[] = [];
   const attempt = (status?: number, reason = "Prospect asked", now = 1_000) =>
-    sendWithdrawal({ action: "marketing", inquiryId: 7, reason }, async (id) => {
+    sendWithdrawal({ action: "marketing", environment: "development", actorId: 1, inquiryId: 7, reason }, async (id) => {
       ids.push(id);
       if (status !== 200) throw Object.assign(new Error("failed"), status ? { status } : {});
     }, store, now).catch(() => {});
