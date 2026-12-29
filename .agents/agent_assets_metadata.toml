@@ -308,3 +308,17 @@ mtime_ms = 1798468949162
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/1ee2e999-711b-43c0-b87f-8bdb2e6bf862/727d9b18-400a-4d69-87d4-3ddfc26f24c0"
 storage_version_token = "1798469242154050"
 content_type = "text/markdown"
+
+[[outputs]]
+id = "yCB5AOtG7IwQwxkGG8dh6"
+uri = "file://artifacts/pricebook-calculator/docs/phase6g12f6c7-address-integrity-design.md"
+type = "text"
+title = "Historical address and repeat withdrawal design (for review)"
+description = "Findings, existing evidence, proposed policy and audit behaviour. Not implemented."
+logical_id = "d7722682-3e84-42d4-a87f-154f9be9c0df"
+content_hash = "sha256:1b1ec00fa247a1d25495770d421a4827094262956784121cf26df9665d772722"
+size = 7355
+mtime_ms = 1798559945336
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/d7722682-3e84-42d4-a87f-154f9be9c0df/88fac9e5-ea56-4d3b-87f0-4af6c86feed4"
+storage_version_token = "1798559951439414"
+content_type = "text/markdown"
