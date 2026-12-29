@@ -434,3 +434,17 @@ mtime_ms = 1798578540691
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/65b210c2-9b58-44e9-ba25-a537f831475b/d8215d8e-f8f1-4b8b-b584-4ba3a6dc1f86"
 storage_version_token = "1798578549484016"
 content_type = "text/markdown"
+
+[[outputs]]
+id = "oRFhrluegUFAeaxdhm7j8"
+uri = "file://artifacts/pricebook-calculator/docs/phase6g12f6c1a8a1-final-immediate-safeguards-report.md"
+type = "text"
+title = "Phase 8A.1 final safeguards report"
+description = "Reproduced findings, corrections, held operations, test evidence and open decision."
+logical_id = "37842883-94f3-409a-bcd5-888c30cadf73"
+content_hash = "sha256:fdd9d4cad3c649820e80f792bdcc10bd038e1a1c1d5b9369271acc57db3bfd0e"
+size = 4516
+mtime_ms = 1798581083416
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/37842883-94f3-409a-bcd5-888c30cadf73/cbdec576-678d-46e7-b95c-2c2798a9c52b"
+storage_version_token = "1798581086704774"
+content_type = "text/markdown"
