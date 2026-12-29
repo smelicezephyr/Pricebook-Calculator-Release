@@ -9,3 +9,4 @@
 - [Custom domain operations](custom-domain-operations.md) — Replit-purchased domain; diagnose TLS and deployment routing separately, with approval before domain changes.
 - [Identity recovery boundary](identity-recovery-boundary.md) — Copied Clerk bindings may be stale; verify the correct tenant and require explicit, identity-verified recovery.
 - [Database change governance](database-change-governance.md) — numbered SQL migrations only; schema push is disabled because ORM schemas are incomplete
+- [Disposable test database permission](disposable-test-database-permission.md) — authorized tests may use throwaway DBs/roles on the dev server; app data and production stay off limits
