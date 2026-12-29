@@ -420,3 +420,17 @@ mtime_ms = 1798575249661
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/3648249a-18eb-4537-8a79-811855c68d92/751591fd-d3c5-40c4-986c-570d3d5e6106"
 storage_version_token = "1798575255654123"
 content_type = "text/markdown"
+
+[[outputs]]
+id = "xXiqXoKqKquaARd3MrEJZ"
+uri = "file://artifacts/pricebook-calculator/docs/phase6g12f6c1a8a-mutation-safeguards-report.md"
+type = "text"
+title = "Phase 8A safeguards report"
+description = "Findings fixed and remaining, test evidence, compatibility and GitHub findings, for independent review."
+logical_id = "65b210c2-9b58-44e9-ba25-a537f831475b"
+content_hash = "sha256:c7df6482e7e66acf68f919589d85e12faba1dcf5f06cc22b1698e0c7aa652934"
+size = 7945
+mtime_ms = 1798578540691
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/65b210c2-9b58-44e9-ba25-a537f831475b/d8215d8e-f8f1-4b8b-b584-4ba3a6dc1f86"
+storage_version_token = "1798578549484016"
+content_type = "text/markdown"
