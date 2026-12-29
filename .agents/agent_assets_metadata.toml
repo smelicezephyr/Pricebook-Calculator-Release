@@ -336,3 +336,31 @@ mtime_ms = 1798560990743
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/298ab1eb-8687-4618-ac3e-bc0bb44027de/6c9c1d13-57cd-4b19-8a2a-7a50985539f5"
 storage_version_token = "1798562732838620"
 content_type = "text/markdown"
+
+[[outputs]]
+id = "XM2hX9bok3s9z-4T4QRPj"
+uri = "file://artifacts/pricebook-calculator/docs/phase6g12f6c7c-application-corrections.md"
+type = "text"
+title = "Report 1: application corrections"
+description = "Screen test cause and fix, and handling of withdrawals from out-of-date screens."
+logical_id = "ba59c0cc-a926-484e-97da-cd569bbe7706"
+content_hash = "sha256:60a021d801dc0e39e1d6f7c3ddffe1ffb65d26304f440c2cb5745b3a1b741679"
+size = 2344
+mtime_ms = 1798567158090
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/ba59c0cc-a926-484e-97da-cd569bbe7706/b40647c4-0aa4-4d7c-8a76-a3216d0af0db"
+storage_version_token = "1798567606081019"
+content_type = "text/markdown"
+
+[[outputs]]
+id = "zbqfXUl8qdWDWbPdghM9Q"
+uri = "file://artifacts/pricebook-calculator/docs/phase6g12f6c7c-recovery-architecture.md"
+type = "text"
+title = "Report 2: proposed recovery architecture (design only)"
+description = "Independent consent recovery design for your review. Nothing is implemented."
+logical_id = "55aefb88-10c3-420d-94be-54a64caf9f09"
+content_hash = "sha256:b4a2b0fc53d49d19aa3c47ee635e42a0facdea8f74e1ca60430dce87a6748ff2"
+size = 8653
+mtime_ms = 1798566801228
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/55aefb88-10c3-420d-94be-54a64caf9f09/02422fa8-7f4a-4fb6-a69b-e2a278b6c81d"
+storage_version_token = "1798567606495620"
+content_type = "text/markdown"
