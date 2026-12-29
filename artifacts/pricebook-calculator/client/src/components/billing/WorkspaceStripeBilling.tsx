@@ -1,3 +1,4 @@
+import { readCheckoutReturn } from "@/lib/checkoutReturn";
 import { markWorkspaceChanged } from "@/lib/workspaceContext";
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -71,7 +72,8 @@ export default function WorkspaceStripeBilling({ workspaceId, workspaceName, own
   const [note, setNote] = useState<string | null>(null);
   const [polls, setPolls] = useState(0);
   const [cancelOpen, setCancelOpen] = useState(false);
-  const returned = useRef(typeof window !== "undefined" && /[?&](checkout|session_id|success)=/.test(window.location.search));
+  // SubscriptionAccess only shows this panel when the return is for this workspace.
+  const returned = useRef(typeof window !== "undefined" ? readCheckoutReturn(window.location.search)?.outcome ?? null : null);
 
   const invalidate = async () => {
     await Promise.all([
@@ -81,7 +83,7 @@ export default function WorkspaceStripeBilling({ workspaceId, workspaceName, own
   };
 
   // Returning from Checkout never proves payment; start finite verification polling.
-  useEffect(() => { if (owner && returned.current) setPolls(POLL_LIMIT); }, [owner]);
+  useEffect(() => { if (owner && returned.current === "returned") setPolls(POLL_LIMIT); }, [owner]);
   useEffect(()=>{
     // A URL return flag starts verification, never grants access. Stop only
     // after both server surfaces confirm this workspace's real paid coverage.
@@ -183,7 +185,9 @@ export default function WorkspaceStripeBilling({ workspaceId, workspaceName, own
 
       {returned.current && (
         <Notice tone="info" testId="notice-checkout-return">
-          <p>You returned from Stripe Checkout. Access changes only after payment is verified by the billing provider, not by this page address.</p>
+          {returned.current === "canceled"
+            ? <p>Checkout for <strong>{workspaceName}</strong> was canceled before it finished.</p>
+            : <p>You returned from Stripe Checkout for <strong>{workspaceName}</strong>. Access changes only after payment is verified by the billing provider, not by this page address.</p>}
         </Notice>
       )}
       {polls > 0 && (

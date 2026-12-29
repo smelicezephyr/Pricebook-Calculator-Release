@@ -163,7 +163,8 @@ export async function confirmQuote(workspaceId:number,actorId:number,operationId
     const session=await stripe.checkout.sessions.create({mode:"subscription",customer:customerId,line_items:intent.selection.lines,
       client_reference_id:String(workspaceId),metadata:{project_id:projectId,workspace_id:String(workspaceId),intent_id:intent.intent_id,...await fixtureMetadata(workspaceId)},
       subscription_data:{description:`SANDBOX ONLY — Pricebook Calc workspace ${workspaceId}`,metadata:{project_id:projectId,workspace_id:String(workspaceId),...await fixtureMetadata(workspaceId)}},
-      success_url:`${billingOrigin()}/subscription?checkout=returned`,cancel_url:`${billingOrigin()}/subscription?checkout=canceled`,
+      // The workspace in the return address only tells the page what the checkout was for; it grants nothing.
+      success_url:`${billingOrigin()}/subscription?checkout=returned&workspace=${workspaceId}`,cancel_url:`${billingOrigin()}/subscription?checkout=canceled&workspace=${workspaceId}`,
       expires_at:Math.floor(new Date(intent.created_at).getTime()/1000)+3600,
     },{idempotencyKey:`${projectId}:checkout:${intent.intent_id}`});
     if(session.livemode||!session.url)throw new BillingActionError("A valid test Checkout URL was not returned.",502);

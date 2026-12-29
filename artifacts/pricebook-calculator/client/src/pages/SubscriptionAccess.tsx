@@ -11,6 +11,8 @@ import { useAuth } from "@/contexts/AuthContext";
 import { errorText } from "@/lib/platformAdmin";
 import WorkspaceStripeBilling from "@/components/billing/WorkspaceStripeBilling";
 import CommercialPricingCatalog from "@/components/billing/CommercialPricingCatalog";
+import CheckoutReturnMismatch from "@/components/billing/CheckoutReturnMismatch";
+import { checkoutReturnQuery, isForOtherWorkspace, readCheckoutReturn } from "@/lib/checkoutReturn";
 import { getCustomerBilling, switchBillingWorkspace, createBillingWorkspace, type CustomerBilling } from "@/lib/billing";
 
 const ROOT = import.meta.env.BASE_URL.replace(/\/$/, "") + "/";
@@ -24,10 +26,21 @@ export default function SubscriptionAccess() {
   const [name, setName] = useState("");
   const [creating, setCreating] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [checkoutReturn, setCheckoutReturn] = useState(() => readCheckoutReturn(window.location.search));
 
   const doSwitch = async (id: number) => {
     setBusyId(id); setErr(null);
     try { await switchBillingWorkspace(id); reloadRoot(); } catch (e) { setErr(errorText(e)); setBusyId(null); }
+  };
+  const switchToCheckoutWorkspace = async (id: number) => {
+    setBusyId(id); setErr(null);
+    // Keep the return in the address so payment verification continues in the right workspace.
+    try { await switchBillingWorkspace(id); window.location.assign(`${ROOT}subscription${checkoutReturnQuery(checkoutReturn!)}`); }
+    catch (e) { setErr(errorText(e)); setBusyId(null); }
+  };
+  const dismissCheckoutReturn = () => {
+    window.history.replaceState(window.history.state, "", window.location.pathname);
+    setCheckoutReturn(null);
   };
   const doCreate = async () => {
     setCreating(true); setErr(null);
@@ -92,7 +105,11 @@ export default function SubscriptionAccess() {
                 )}
               </section>
 
-              {isAuthorizedAgreement ? (
+              {isForOtherWorkspace(checkoutReturn, d.workspace.id) ? (
+                <CheckoutReturnMismatch result={checkoutReturn!} selectedName={d.workspace.name} busy={busyId !== null}
+                  origin={d.workspaces.find((w) => w.id === checkoutReturn!.workspaceId) ?? null}
+                  onSwitch={switchToCheckoutWorkspace} onStay={dismissCheckoutReturn} />
+              ) : isAuthorizedAgreement ? (
                 <section className="rounded-2xl border border-border bg-card shadow-sm p-5 space-y-2" data-testid="card-complimentary-agreement">
                   <h2 className="text-sm font-semibold">Authorized workspace agreement</h2>
                   <p className="text-sm text-muted-foreground">{d.message}</p>
