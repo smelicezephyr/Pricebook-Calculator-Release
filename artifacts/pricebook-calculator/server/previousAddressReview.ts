@@ -7,6 +7,7 @@
  *
  * Whether a review is open is read from immutable platform audit entries, not from the editable request row.
  */
+import { EARLIER_ADDRESS_UNCHANGED } from "../shared/previousAddressWording";
 type Db = { query: (text: string, params?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> };
 type Actor = { id: number | null; name: string };
 
@@ -56,7 +57,7 @@ export async function openPreviousAddressReviews(
 
   for (const { id: correctionEventId } of corrections) {
     if (reviews.some((r) => r.correctionEventId === correctionEventId && (p.since !== undefined || !r.resolved))) continue;
-    const reason = `Earlier email address needs review (email correction #${correctionEventId}). It is NOT suppressed: verify separately whether it belongs to the requester.`;
+    const reason = `Earlier email address needs review (email correction #${correctionEventId}). ${EARLIER_ADDRESS_UNCHANGED}. Review separately whether it belongs to the requester.`;
     const { rows: [created] } = await db.query(
       `INSERT INTO prospect_privacy_requests
          (inquiry_id, environment, request_type, status, actor_user_id, actor_name, reason)

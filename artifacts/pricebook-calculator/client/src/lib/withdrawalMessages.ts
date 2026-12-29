@@ -1,5 +1,6 @@
 /** What an administrator is told after a withdrawal attempt. Used by every withdrawal screen. */
 import { errorText } from "./platformAdmin";
+import { EARLIER_ADDRESS_UNCHANGED } from "../../../shared/previousAddressWording";
 
 export interface WithdrawalResponse {
   alreadyWithdrawn?: boolean;
@@ -41,7 +42,7 @@ export function withdrawalOutcomeMessage(kind: "marketing" | "inquiry", res: Wit
   if (!res.previousAddressUnresolved) return base(kind, res);
   const count = typeof res.previousAddressInquiryCount === "number"
     ? ` (${res.previousAddressInquiryCount} inquiry record(s) use it)` : "";
-  return `${base(kind, res)} The email was corrected, so this applies to the current address only. The earlier address is NOT suppressed${count}. Resolve it under Privacy Requests.`;
+  return `${base(kind, res)} The email was corrected, so this applies to the current address only. ${EARLIER_ADDRESS_UNCHANGED}${count}. It needs a separate review under Privacy Requests.`;
 }
 
 export function withdrawalErrorMessage(error: unknown): string {

@@ -29,6 +29,8 @@ const SETTLED = new Set([404, 409]);
 
 // Per page: for each slot, the unanswered requests by their exact content.
 const memory = new WeakMap<Store, Map<string, Map<string, Pending>>>();
+// Per page: identifiers that are finished with but could not yet be retired in storage.
+const retired = new WeakMap<Store, Set<string>>();
 const noStore: Store = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 
 function defaultStore(): Store {
@@ -54,14 +56,30 @@ function read(store: Store, key: string, now: number): Pending | null {
     ? { id: value.id, at: value.at } : null;
 }
 
-/** Removes entries from earlier versions (which held typed text) and expired ones. Touches nothing else. */
+const attempt = (work: () => void) => quietly(() => (work(), true)) === true;
+
+/** Makes a stored identifier unusable: remove it or, if removal fails, overwrite it. False if neither worked. */
+function retire(store: Store, key: string): boolean {
+  if (attempt(() => store.removeItem(key)) && quietly(() => store.getItem(key)) == null) return true;
+  return attempt(() => store.setItem(key, "")) && quietly(() => store.getItem(key)) === "";
+}
+
+/**
+ * Removes entries from earlier versions and expired ones. Touches nothing else.
+ *
+ * Earlier versions put the typed reason in the entry's name, so only removal gets rid of it; overwriting the value
+ * would not. If the browser refuses removal the text is still there: this is reported, and tried again next time.
+ */
 export function purgeObsoleteWithdrawalEntries(store: Store = defaultStore(), now = Date.now()) {
   const keys = quietly(() => Array.from({ length: store.length ?? 0 }, (_, i) => store.key!(i))) ?? [];
   for (const key of keys) {
-    if (!key?.startsWith(PREFIX) || (key.startsWith(CURRENT) && read(store, key, now))) continue;
-    quietly(() => store.removeItem(key));
-    // If it cannot be removed, try to overwrite it so no old text stays behind.
-    if (quietly(() => store.getItem(key)) != null) quietly(() => store.setItem(key, ""));
+    if (!key?.startsWith(PREFIX)) continue;
+    if (key.startsWith(CURRENT)) {
+      const entry = read(store, key, now);
+      if (!entry || retired.get(store)?.has(entry.id)) retire(store, key);
+    } else if (!attempt(() => store.removeItem(key)) || quietly(() => store.getItem(key)) != null) {
+      console.warn("An earlier withdrawal entry could not be removed from this tab's storage. It may contain text typed by an administrator.");
+    }
   }
 }
 
@@ -77,7 +95,11 @@ export async function sendWithdrawal<T>(
   const slots = memory.get(store) ?? new Map<string, Map<string, Pending>>();
   memory.set(store, slots);
   // A slot not yet seen by this page may hold the identifier of a request made before a refresh.
-  const restored = slots.has(slot) ? null : read(store, slot, now);
+  // It is taken over only if storage still allows it to be retired later (rewritten, or else removed now):
+  // otherwise it may belong to a finished request, and reusing it would swallow a new one.
+  let restored = slots.has(slot) ? null : read(store, slot, now);
+  if (restored && !attempt(() => store.setItem(slot, JSON.stringify(restored))) &&
+    !(attempt(() => store.removeItem(slot)) && quietly(() => store.getItem(slot)) == null)) restored = null;
   const pendingHere = slots.get(slot) ?? new Map<string, Pending>();
   slots.set(slot, pendingHere);
   let pending = pendingHere.get(content);
@@ -88,9 +110,11 @@ export async function sendWithdrawal<T>(
 
   const settle = () => {
     if (pendingHere.get(content)?.id === id) pendingHere.delete(content);
+    const finished = retired.get(store) ?? new Set<string>();
+    retired.set(store, finished.add(id));
     if (read(store, slot, now)?.id !== id) return;
     const other = [...pendingHere.values()].pop();
-    quietly(() => (other ? store.setItem(slot, JSON.stringify(other)) : store.removeItem(slot)));
+    if (!other || !attempt(() => store.setItem(slot, JSON.stringify(other)))) retire(store, slot);
   };
   try {
     const result = await send(id);

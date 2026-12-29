@@ -386,7 +386,7 @@ test("APPROVED: a review stays open through corrections, withdrawals, reopening 
     const body = await res.json();
     assert.deepEqual([body.previousAddressUnresolved, body.previousAddressInquiryCount, body.suppressionActive], [true, 0, true]);
     const [review] = await reviewRows(a);
-    assert.match(review.reason, /NOT suppressed/);
+    assert.match(review.reason, /did not change the suppression status of the earlier address\. Review separately/);
     const listed = await (await adminGet(`inquiries/${a}`)).json();
     assert.equal(listed.privacyRequests.find((r: any) => r.id === review.id).previous_address_review, "open");
 

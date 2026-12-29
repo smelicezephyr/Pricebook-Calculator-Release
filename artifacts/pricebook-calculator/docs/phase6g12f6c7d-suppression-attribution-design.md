@@ -17,13 +17,15 @@ withdrawal date and consent-off state on insert (0013), or when B withdraws (all
 2. Carrying to Y stays the default, including for older application versions and any direct update.
 3. Not carrying needs a positive, evidenced statement: "the old address was never this person's".
 4. Consent at Y stays off until a fresh, verified, newer request from the person (existing reconsent flow).
-5. When attribution is uncertain, carry.
+5. When ownership is uncertain, carry.
+6. No exception without confirmation received from the corrected address itself.
+7. Attribution evidence is append-only; it is never edited or deleted, and a later decision is a new row.
 
 ## The cases
 
 | # | Case | Proposed outcome |
 |---|---|---|
-| 1 | Mistyped address belonging to someone who withdrew | With evidence: X stays suppressed, Y is not suppressed by the correction, consent off until verified |
+| 1 | Mistyped address belonging to someone who withdrew | With confirmation from Y and the other conditions: X stays suppressed, Y is not suppressed by the correction, consent off until verified |
 | 2 | Customer moves to a new address | Carry (default, unchanged) |
 | 3 | Two prospects share a mailbox | An opt-out from a shared mailbox cannot be reliably assigned to one person: carry. Not carrying is allowed only if the record qualifies below and the owner holds evidence that the other person withdrew |
 | 4 | Y already suppressed before the correction | Y stays suppressed whatever is chosen |
@@ -36,13 +38,22 @@ withdrawal date and consent-off state on insert (0013), or when B withdraws (all
 **The correction asks one question** when the old address is suppressed:
 
 - "Same person, new address" (default): carry, as today.
-- "The old address was entered by mistake and is not theirs": requires a verification method, a request reference
-  showing the person's correct address, a reason and a confirmation. It shows how many other records use X.
+- "The old address was entered by mistake and is not theirs": requires **confirmation received from Y** (a message
+  sent from that address saying it is theirs and the old one is not), its reference, a reason and the owner's
+  confirmation. It shows how many other records use X. Owner knowledge alone, a phone call or a message from another
+  address is not enough. The confirmation must be newer than the record and name no other address as theirs.
+
+Confirmation from Y is a condition for the exception only. It is **not** marketing consent: consent still needs the
+separate reconsent request.
+
+Until that confirmation arrives, the correction is made the default way (carried). Y is then suppressed, and only the
+existing verified reconsent at Y can lift it.
 
 **The second choice is refused** (and only carrying is offered) if any of these is true:
 
 - a withdrawal of X was recorded from this inquiry (suppression source, lifecycle event or privacy request);
 - this inquiry is currently withdrawn;
+- there is no confirmation from Y, or anything leaves open whether X was theirs;
 - an earlier-address review is open on it, or a recovery hold is open.
 
 A withdrawal the owner recorded on this record only because it held the wrong address therefore stays carried. The
@@ -58,10 +69,13 @@ excluding A, because consent is off.
 One new additive migration (next free number; 0016 is already proposed for the recovery outbox). 0014 is not edited.
 
 - Append-only table `email_correction_attributions`: environment, inquiry id, old and new address hash, decision,
-  verification method, request reference, actor, reason, database transaction id, created time. No plaintext email.
+  request channel (only "email from the corrected address"), request reference,
+  confirmation received time, actor, reason, database transaction id, created time. No plaintext email.
 - `CREATE OR REPLACE FUNCTION protect_marketing_on_email_change`: skip the carry only when a matching row
-  (same inquiry, hashes and current transaction, decision "not theirs") exists and the refusal conditions above are
-  false. Everything else behaves as today, including forcing consent off and setting `email_corrected_at`.
+  (same inquiry, hashes and current transaction, decision "not theirs", confirmation channel and time present) exists and the refusal conditions above are
+  false. An independent suppression of Y is still honoured. Everything else behaves as today, including forcing consent
+  off and setting `email_corrected_at`.
+- The same append-only protection trigger as the other consent evidence tables (update and delete refused).
 - A completion marker, so the application offers the choice only when the migration is fully applied; otherwise it
   carries.
 - Apply explicitly to each database (publishing does not copy functions or triggers). Re-running 0014 restores the
@@ -101,8 +115,14 @@ the correction, from a screen still showing X, continues to apply to Y and open 
 9. Attribution rows cannot be updated or deleted; a row from another transaction or inquiry has no effect.
 10. Migration partly applied or 0014 re-run: the choice is not offered and corrections carry.
 
+11. No exception without confirmation from Y: owner attestation alone, a phone call or a message from X is refused
+    and the correction carries.
+12. Confirmation from Y alone never makes the record marketable.
+
+## Decided
+
+Confirmation from the corrected address is required (review of 0c8a5ee).
+
 ## Decisions needed
 
-- Is owner attestation with a reference enough, or should a second confirmation from the corrected address be
-  required before not carrying (recommended: require it)?
 - How should the previous-address history be worded in access requests? Needs privacy review.

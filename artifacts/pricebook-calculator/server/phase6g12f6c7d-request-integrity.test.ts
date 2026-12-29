@@ -125,9 +125,80 @@ test("messages never present an unconfirmed or lapsed withdrawal as active", () 
   assert.equal(withdrawalErrorMessage(new PlatformApiError("The withdrawal was NOT recorded. Reload.", 409, "refresh_required")), "The withdrawal was NOT recorded. Reload.");
   const replay = withdrawalOutcomeMessage("inquiry", { replayed: true, suppressionActive: false, inquiryWithdrawn: false, previousAddressUnresolved: true, previousAddressInquiryCount: null });
   assert.match(replay, /NOT currently withdrawn/);
-  assert.match(replay, /earlier address is NOT suppressed\. Resolve it/);
+  assert.match(replay, /did not change the suppression status of the earlier address\. It needs a separate review/);
+  assert.doesNotMatch(replay, /NOT suppressed/);
   assert.doesNotMatch(replay, /0 inquiry/);
   assert.match(withdrawalOutcomeMessage("marketing", { replayed: true }), /NOT currently withdrawn/);
+});
+
+// ── 6C.1A.7E: removal failures ────────────────────────────────────────────
+const legacyKey = "pbc-withdrawal:marketing:7:Jane Example asked";
+
+test("a settled identifier is not reused after a refresh when removal fails", async () => {
+  const data = new Map<string, string>();
+  const noRemove = () => ({ ...storage({}, data), removeItem: fail("SecurityError") });
+  const completed = await attempt(noRemove(), {}, () => ({}));
+  assert.doesNotMatch([...data.values()].join(), new RegExp(completed), "retired by overwriting");
+  assert.notEqual(await attempt(noRemove()), completed);
+});
+
+test("the same holds when a definite refusal settles it, and when another request is still unanswered", async () => {
+  const data = new Map<string, string>();
+  const page = { ...storage({}, data), removeItem: fail("SecurityError") };
+  const refused = await attempt(page, {}, () => { throw new PlatformApiError("stale", 409); });
+  assert.notEqual(await attempt({ ...page }), refused);
+
+  // Writing the other pending request back fails: the settled one must still not survive.
+  const second = storage();
+  const open = await attempt(second, { reason: "Still unanswered" });
+  let writes = 0;
+  const flaky = { ...second, setItem: (k: string, v: string) => (++writes === 2 ? fail("QuotaExceededError")() : second.setItem(k, v)) };
+  const done = await attempt(flaky, {}, () => ({}));
+  const next = await attempt(reloaded(second));
+  assert.notEqual(next, done);
+  assert.notEqual(next, open, "after a failed write the other request is forgotten rather than guessed");
+});
+
+test("storage that allows neither removal nor writing: the leftover identifier is not taken over after a refresh", async () => {
+  const data = new Map<string, string>();
+  let broken = false;
+  const page = () => {
+    const s = storage({}, data);
+    const { setItem, removeItem } = s;
+    // Assigned, not spread, so that the entry count stays live.
+    return Object.assign(s, {
+      setItem: (k: string, v: string) => (broken ? fail("SecurityError")() : setItem(k, v)),
+      removeItem: (k: string) => (broken ? fail("SecurityError")() : removeItem(k)),
+    });
+  };
+  const first = page();
+  const completed = await attempt(first, {}, () => { broken = true; return {}; });
+  assert.match([...data.values()].join(), new RegExp(completed), "it really is still stored");
+  assert.notEqual(await attempt(page()), completed);
+
+  // Storage recovers before a refresh: the page that settled it retires it on its next use.
+  broken = false;
+  await attempt(first, { inquiryId: 99 }, () => ({}));
+  assert.ok(![...data.values()].join().includes(completed));
+});
+
+test("an uncertain request is still recognised after a refresh when only one of write or removal fails", async () => {
+  for (const broken of [{ removeItem: fail("SecurityError") }, { setItem: fail("QuotaExceededError") }]) {
+    const store = storage();
+    const uncertain = await attempt(store);
+    assert.equal(await attempt({ ...reloaded(store), ...broken }), uncertain);
+  }
+});
+
+test("legacy entries that cannot be removed are reported, never claimed as cleared, and retried", (t) => {
+  const warnings = t.mock.method(console, "warn", () => {});
+  const store = storage({ [legacyKey]: '{"id":"old","at":1}', theme: "keep" });
+  purgeObsoleteWithdrawalEntries({ ...store, removeItem: fail("SecurityError") }, 1_000);
+  assert.deepEqual([...store.data], [[legacyKey, '{"id":"old","at":1}'], ["theme", "keep"]], "left as it was, not blanked");
+  assert.equal(warnings.mock.callCount(), 1);
+  assert.doesNotMatch(String(warnings.mock.calls[0].arguments[0]), /Jane/);
+  purgeObsoleteWithdrawalEntries(store, 1_000);
+  assert.deepEqual([...store.data.keys()], ["theme"]);
 });
 
 // ── Server checks ─────────────────────────────────────────────────────────
