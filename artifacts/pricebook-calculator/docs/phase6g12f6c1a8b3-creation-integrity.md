@@ -96,7 +96,9 @@ it. An unknown outcome leaves it counted as ambiguous.
 
 ## 7. Test results
 
-RESULTS_PLACEHOLDER
+Focused suite 344 of 344. Full regression on the final code, twice: 57 of 57 suites and 843 of 843 tests each time, with
+no intermittent failures. Type check, production build, audit compatibility and schema safety passed. An earlier
+launch of the two runs did not start because its temporary script had been cleared.
 
 ## 8. Browser acceptance
 
