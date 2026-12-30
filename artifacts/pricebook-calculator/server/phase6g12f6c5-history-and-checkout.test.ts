@@ -204,7 +204,8 @@ test("the server records each created task once, with its own fields", async () 
 
     // ServiceTitan refusing the task records nothing.
     s.as(s.owner);
-    s.failServiceTitan(new Error("Code already exists"));
+    // notApplied is how the real client marks a rejection; without it the outcome is reported as unconfirmed.
+    s.failServiceTitan(Object.assign(new Error("Code already exists"), { notApplied: true }));
     assert.equal((await s.send("POST", url, s.a.id, task())).status, 500);
     assert.equal((await s.history()).length, 2);
   } finally { await s.close(); }
