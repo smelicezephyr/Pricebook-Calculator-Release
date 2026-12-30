@@ -535,6 +535,7 @@ export class ServiceTitanAPI {
     let attempts = 0;
     let sends = 0;
     let outcomeUnknown = false;
+    let unrejected = 0; // Sends the provider has not definitely rejected.
     // The only place a request leaves this method, so no resend path can skip the check on writes.
     const send = async (token: string, signal: AbortSignal | undefined) => {
       if (method !== "GET" && this.beforeWriteRetry && (sends > 0 || attempts > 1)) {
@@ -546,8 +547,9 @@ export class ServiceTitanAPI {
         }
       }
       sends++;
+      unrejected++;
       this.metrics?.recordRequest(operation);
-      return transportFetch(requestUrl, {
+      const response = await transportFetch(requestUrl, {
         ...options,
         signal,
         headers: {
@@ -557,6 +559,8 @@ export class ServiceTitanAPI {
           ...options.headers,
         },
       });
+      if (response.status >= 400 && response.status < 500 && response.status !== 408) unrejected--;
+      return response;
     };
     return withRetry(
       async () => {
@@ -644,7 +648,11 @@ export class ServiceTitanAPI {
       },
     ).catch((error: any) => {
       // Once an attempt may have been applied, a later refusal or failure doesn't make it certain.
-      if (method !== "GET" && outcomeUnknown && error && typeof error === "object") error.ambiguous = true;
+      if (method !== "GET" && error && typeof error === "object") {
+        if (outcomeUnknown) error.ambiguous = true;
+        // Nothing was sent, or everything sent was rejected: the change certainly did not happen.
+        error.notApplied = unrejected === 0;
+      }
       throw error;
     });
   }

@@ -3,7 +3,8 @@
  *
  * Jobs are submitted through the real routes, held in the queue, then run by the real worker after something
  * changes. ServiceTitan is an in-process fake installed over fetch. Synthetic data, disposable database.
- * The "8B.1" tests at the end cover every resend of a write, and worker ownership.
+ * The "8B.1" tests cover every resend of a write, and worker ownership. The "8B.2" tests at the end cover
+ * reservation identity, leases judged by the database clock, and single-task creation.
  */
 process.env.SESSION_SECRET = "synthetic-execution-authorization-secret-0123456789";
 
@@ -20,12 +21,14 @@ const { registerRoutes } = await import("./routes");
 const { encryptCredential } = await import("./credentialEncryption");
 const { pushQueue } = await import("./pushQueue");
 const { processClaimedPushJob } = await import("./pushProcessor");
+const lock = await import("./externalTenantLock");
 
 // ── Fake ServiceTitan ─────────────────────────────────────────────────────
 interface Call_ { method: string; tenant: string; host: string; path: string }
 const fake = {
   requests: [] as Call_[],
   prices: new Map<number, number>(),
+  auth: undefined as undefined | (() => Response | void),
   intercept: undefined as undefined | ((method: string, path: string) => Promise<Response | void> | Response | void),
 };
 const writes = () => fake.requests.filter((r) => r.method !== "GET");
@@ -39,7 +42,7 @@ globalThis.fetch = (async (input: any, init: any = {}) => {
   const url = new URL(String(input));
   if (url.hostname === "127.0.0.1") return realFetch(input, init);
   assert.ok(url.hostname.endsWith("servicetitan.io"), `unexpected external host ${url.hostname}`);
-  if (url.hostname.startsWith("auth")) return json({ access_token: "synthetic-access-token", expires_in: 900 });
+  if (url.hostname.startsWith("auth")) return fake.auth?.() ?? json({ access_token: "synthetic-access-token", expires_in: 900 });
   const method = init.method ?? "GET";
   const tenant = url.pathname.match(/tenant\/([^/]+)/)?.[1] ?? "";
   const path = url.pathname.replace(/^.*tenant\/[^/]+/, "");
@@ -89,6 +92,7 @@ async function world(): Promise<World> {
   await pool.query("UPDATE settings SET gross_margin_min_percent = 0 WHERE workspace_id = $1", [workspaceId]);
   fake.requests = [];
   fake.intercept = undefined;
+  fake.auth = undefined;
   fake.prices = new Map([[101, 10], [102, 10], [103, 10]]);
   return (current = { workspaceId, ownerId, memberId, tenantId, external });
 }
@@ -753,3 +757,350 @@ for (const k of KINDS) {
     await clearReservations();
   });
 }
+
+// ── 8B.2: one reservation identity per execution ──────────────────────────
+const holdFor = async (tenantExternal: string) =>
+  (await pool.query("SELECT * FROM external_tenant_reservations WHERE external_tenant_key = $1", [`production:${tenantExternal}`])).rows[0];
+function pauseAt(match: (method: string, path: string) => boolean) {
+  let arrive!: () => void, release!: () => void;
+  const reached = new Promise<void>((r) => (arrive = r)), released = new Promise<void>((r) => (release = r));
+  let held = false;
+  fake.intercept = async (method, path) => {
+    if (held || !match(method, path)) return;
+    held = true;
+    arrive();
+    await released;
+  };
+  return { reached, release };
+}
+const lapse = async (id: number) => {
+  await pool.query("UPDATE push_history SET lease_expires_at = now() - interval '1 minute' WHERE id = $1", [id]);
+  await pool.query("UPDATE external_tenant_reservations SET lease_expires_at = now() - interval '1 minute' WHERE operation_id = $1", [`push-${id}`]);
+};
+const claimOnly = async (id: number) => {
+  const job = await pushQueue.claimNextJob();
+  assert.equal(job?.id, id);
+  return job!;
+};
+
+for (const k of KINDS) {
+  for (const written of [false, true]) {
+    test(`8B.2 ${k.kind}: an older job ${written ? "that had written" : "still loading"} can't touch the next job's hold on the same tenant`, async () => {
+      const w = await world();
+      const first = await queue(k, { concurrency: 1, adaptiveConcurrency: false });
+      const firstJob = await claimOnly(first);
+      const pause = pauseAt((method, path) => (written ? method === "PATCH" && path === "/services/102" : path === "/materials"));
+      const firstRun = processClaimedPushJob(firstJob);
+      await pause.reached;
+      const firstHold = await holdFor(w.external);
+      await lapse(first);
+      await pushQueue.recoverExpiredLeases();
+      await pool.query("UPDATE push_history SET status = 'cancelled' WHERE id = $1 AND status = 'pending'", [first]);
+
+      const second = await queue(k);
+      const secondJob = await claimOnly(second);
+      assert.deepEqual([secondJob.workerId, secondJob.attemptCount], [firstJob.workerId, firstJob.attemptCount], "same worker, same attempt number");
+      const secondPause = pauseAt((_m, path) => path === "/materials");
+      const secondRun = processClaimedPushJob(secondJob);
+      await secondPause.reached;
+      const secondHold = await holdFor(w.external);
+      assert.equal(secondHold.operation_id, `push-${second}`);
+      assert.notEqual(secondHold.owner_token, firstHold.owner_token);
+
+      const { external_tenant_key: key, owner_token: stale } = firstHold;
+      assert.equal(await lock.verifyExternalTenantReservation(key, stale), false);
+      assert.equal(await lock.renewExternalTenantReservation(key, stale), false);
+      assert.equal(await lock.markExternalTenantReservationAmbiguous(key, stale, "stale"), false);
+      assert.equal(await lock.releaseExternalTenantReservation(key, stale), false);
+
+      pause.release();
+      await firstRun;
+      const kept = await holdFor(w.external);
+      assert.deepEqual([kept?.owner_token, kept?.status], [secondHold.owner_token, "active"]);
+      secondPause.release();
+      await secondRun;
+      assert.equal((await history(second)).status, "completed");
+      assert.equal(await holdFor(w.external), undefined);
+    });
+  }
+}
+
+test("8B.2: a finished execution doesn't drop the worker's record of a newer one for the same tenant", async () => {
+  const w = await world();
+  const gates: Array<() => void> = [], started: number[] = [];
+  pushQueue.setJobRunner((job) => new Promise<void>((r) => { started.push(job.id); gates.push(r); }));
+  try {
+    const first = await queue(KINDS[0]);
+    await pushQueue.triggerDrain();
+    await lapse(first);
+    await pushQueue.recoverExpiredLeases();
+    await pool.query("UPDATE push_history SET status = 'cancelled' WHERE id = $1", [first]);
+    const second = await queue(KINDS[0]);
+    await pushQueue.triggerDrain();
+    assert.deepEqual(started, [first, second]);
+    gates[0]();
+    await sleep(20);
+    assert.equal(pushQueue.getActiveHistoryId(w.tenantId), second);
+    await pool.query("UPDATE push_history SET status = 'cancelled' WHERE id = $1", [second]);
+    gates[1]();
+    await sleep(20);
+    assert.equal(pushQueue.isActive(w.tenantId), false);
+  } finally {
+    pushQueue.setJobRunner(processClaimedPushJob);
+  }
+});
+
+// ── 8B.2: leases are judged by the database clock, after any wait ─────────
+/**
+ * Runs `operation` while another transaction holds what it needs, and lets go only after the operation is
+ * seen waiting and the database clock has passed the lease. Returns the operation's answer.
+ */
+async function afterWaiting<T>(lockSql: string, values: unknown[], expiresAt: string | null, operation: () => Promise<T>): Promise<T> {
+  const blocker = await pool.connect();
+  try {
+    await blocker.query("BEGIN");
+    const pid = (await blocker.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+    await blocker.query(lockSql, values);
+    let settled = false;
+    const result = operation().finally(() => { settled = true; });
+    await until(async () => settled || (await pool.query(
+      "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))", [pid])).rowCount! > 0, "the operation to wait");
+    if (expiresAt) {
+      await until(async () => (await pool.query("SELECT clock_timestamp() AT TIME ZONE 'UTC' > $1::timestamp AS past", [expiresAt])).rows[0].past, "expiry");
+    } else {
+      await sleep(1_500);
+    }
+    await blocker.query("COMMIT");
+    return await result;
+  } finally {
+    await blocker.query("ROLLBACK").catch(() => {});
+    blocker.release();
+  }
+}
+/** Sets a lease that ends shortly, returning its end as the database stores it. */
+const endingSoon = async (table: string, column: string, value: unknown) => (await pool.query(
+  `UPDATE ${table} SET lease_expires_at = (clock_timestamp() AT TIME ZONE 'UTC') + interval '700 milliseconds' WHERE ${column} = $1 RETURNING lease_expires_at::text AS ends`,
+  [value])).rows[0].ends as string;
+const LOCK_JOB = "SELECT id FROM push_history WHERE id = $1 FOR UPDATE";
+
+async function running() {
+  await world();
+  const id = await queue(KINDS[0]);
+  return { id, job: await claimOnly(id) };
+}
+const discard = async (id: number) => { await pool.query("UPDATE push_history SET status = 'cancelled' WHERE id = $1", [id]); };
+
+const JOB_OPERATIONS: Array<[string, (job: any) => Promise<boolean>]> = [
+  ["lease renewal", (job) => pushQueue.renewLease(job.id, job.workerId, 60_000, job.attemptCount)],
+  ["ownership check", (job) => pushQueue.verifyLeaseOwnership(job.id, job.workerId, job.attemptCount)],
+  ["start of writing", (job) => pushQueue.markExternalWritesStarted(job)],
+  ["progress update", (job) => pushQueue.updateClaimed(job, { updatedCount: 7 })],
+  ["completion", (job) => pushQueue.updateClaimed(job, { status: "completed", workerId: null, leaseExpiresAt: null })],
+  ["failure", (job) => pushQueue.updateClaimed(job, { status: "failed", workerId: null, leaseExpiresAt: null })],
+  ["requeue", (job) => pushQueue.updateClaimed(job, { status: "pending", workerId: null, leaseExpiresAt: null })],
+];
+for (const [name, operation] of JOB_OPERATIONS) {
+  test(`8B.2: a ${name} that waits past the job lease is refused and changes nothing`, async () => {
+    const { id, job } = await running();
+    const ends = await endingSoon("push_history", "id", id);
+    const before = await history(id);
+    assert.equal(await afterWaiting(LOCK_JOB, [id], ends, () => operation(job)), false);
+    assert.deepEqual(await history(id), before);
+    await discard(id);
+  });
+  test(`8B.2: a ${name} before the job lease ends is accepted`, async () => {
+    const { id, job } = await running();
+    assert.equal(await operation(job), true);
+    await discard(id);
+  });
+}
+
+test("8B.2: a claim that waits for another claim still receives a full lease", async () => {
+  await world();
+  const id = await queue(KINDS[0]);
+  const job = await afterWaiting("SELECT pg_advisory_xact_lock(948271)", [], null,
+    () => pushQueue.claimNextJob(undefined, { leaseDurationMs: 1_000 }));
+  assert.equal(job?.id, id);
+  assert.equal(await pushQueue.verifyLeaseOwnership(id, job!.workerId, job!.attemptCount), true);
+  await discard(id);
+});
+
+async function held() {
+  await world();
+  const external = `${current.external}${++sequence}`;
+  const taken = await lock.acquireExternalTenantReservation({ externalTenantId: external, operationType: "create_service", operationId: "one" });
+  assert.ok(taken.acquired);
+  return { external, ...taken.reservation };
+}
+const LOCK_HOLD = "SELECT 1 FROM external_tenant_reservations WHERE external_tenant_key = $1 FOR UPDATE";
+for (const [name, operation] of [["renewal", lock.renewExternalTenantReservation], ["ownership check", lock.verifyExternalTenantReservation]] as const) {
+  test(`8B.2: a tenant hold ${name} that waits past its lease is refused`, async () => {
+    const h = await held();
+    const ends = await endingSoon("external_tenant_reservations", "external_tenant_key", h.externalTenantKey);
+    assert.equal(await afterWaiting(LOCK_HOLD, [h.externalTenantKey], ends, () => operation(h.externalTenantKey, h.ownerToken)), false);
+    await clearReservations();
+  });
+  test(`8B.2: a tenant hold ${name} before its lease ends is accepted`, async () => {
+    const h = await held();
+    assert.equal(await operation(h.externalTenantKey, h.ownerToken), true);
+    await clearReservations();
+  });
+}
+
+test("8B.2: a takeover that waits past the old lease succeeds, and the old owner can't act afterwards", async () => {
+  const h = await held();
+  const ends = await endingSoon("external_tenant_reservations", "external_tenant_key", h.externalTenantKey);
+  const next = await afterWaiting(LOCK_HOLD, [h.externalTenantKey], ends,
+    () => lock.acquireExternalTenantReservation({ externalTenantId: h.external, operationType: "create_service", operationId: "two" }));
+  assert.ok(next.acquired);
+  assert.equal(await lock.verifyExternalTenantReservation(h.externalTenantKey, next.reservation.ownerToken), true);
+  for (const stale of [lock.verifyExternalTenantReservation, lock.renewExternalTenantReservation, lock.releaseExternalTenantReservation]) {
+    assert.equal(await stale(h.externalTenantKey, h.ownerToken), false);
+  }
+  assert.equal(await lock.markExternalTenantReservationAmbiguous(h.externalTenantKey, h.ownerToken, "stale"), false);
+  await clearReservations();
+});
+
+// ── 8B.2: single-task creation ────────────────────────────────────────────
+const TASKS = [["installation", "new_system"], ["repair", "new_repair"]] as const;
+const taskBody = (pushType: string, code = `NT-${++sequence}`) => ({
+  code, displayName: "Synthetic task", description: "Synthetic description", price: 150, hours: 2,
+  history: { pushType, targetMePercent: "22", salesTaxPercent: "0", laborMode: "percent", laborHourlyRate: "125", laborPercent: "7",
+    laborBurdenPercent: "20", commissionPercent: "10", commissionBurdenPercent: "20", financingFeePercent: "6", roundUp: true },
+});
+type Answer = () => Response | Promise<Response>;
+const created: Answer = () => json({ id: 900, code: "created" });
+/** Each creation request takes the next answer; `then` runs after the first request arrives. */
+function answers(list: Answer[], then: () => unknown = () => {}) {
+  let count = 0;
+  fake.intercept = async (method, path) => {
+    if (method !== "POST" || path !== "/services") return;
+    if (count === 0) await then();
+    return (list[count++] ?? created)();
+  };
+}
+const status = (code: number) => () => answer(code);
+const create = (pushType: string, body = taskBody(pushType)) => call("POST", `servicetitan/${current.tenantId}/services`, body);
+const state = async () => ({
+  history: (await pool.query("SELECT push_type, status FROM push_history WHERE workspace_id = $1", [current.workspaceId])).rows.map((r) => `${r.push_type} ${r.status}`),
+  items: (await pool.query("SELECT status FROM managed_pricebook_items WHERE workspace_id = $1", [current.workspaceId])).rows.map((r) => r.status),
+  holds: (await pool.query("SELECT status FROM external_tenant_reservations WHERE workspace_id = $1", [current.workspaceId])).rows.map((r) => r.status),
+  audits: (await pool.query("SELECT details FROM platform_audit_logs WHERE action = 'push.execution_refused' AND workspace_id = $1", [current.workspaceId])).rows.map((r) => r.details),
+});
+const sentTo = (w: World, count: number) =>
+  assert.deepEqual(writes().map((r) => `${r.host} ${r.tenant} ${r.path}`), Array(count).fill(`api.servicetitan.io ${w.external} /services`));
+
+const CREATION_CHANGES: Array<[string, string, () => Promise<unknown>]> = [
+  ["add-new permission is revoked", "permission_removed", () => member("push_permission = 'reprice_only'")()],
+  ["workspace membership is removed", "workspace_access_removed",
+    () => sql("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", [current.workspaceId, current.memberId])()],
+  ["the account is suspended", "account_unavailable", () => sql("UPDATE users SET app_status = 'suspended' WHERE id = $1", [current.memberId])()],
+  ["the workspace is suspended", "workspace_unavailable", () => sql("UPDATE workspaces SET status = 'suspended' WHERE id = $1", [current.workspaceId])()],
+  ["tenant access is lost", "tenant_access_removed", () => sql("DELETE FROM user_tenant_access WHERE user_id = $1", [current.memberId])()],
+  ["the connection is deactivated", "tenant_unavailable", () => sql("UPDATE tenants SET is_active = false WHERE id = $1", [current.tenantId])()],
+  ["the destination changes", "destination_changed", () => sql("UPDATE tenants SET tenant_id = '88880009' WHERE id = $1", [current.tenantId])()],
+  ["subscription coverage lapses", "subscription_ineligible", () => subscription("paid_through = now() - interval '1 minute'")()],
+  ["the managed-item reservation is gone", "capacity_unavailable",
+    () => sql("DELETE FROM managed_pricebook_items WHERE workspace_id = $1", [current.workspaceId])()],
+  ["the tenant hold is lost", "reservation_lost", dropReservation],
+  ["the tenant hold belongs to another operation", "reservation_lost",
+    () => sql("UPDATE external_tenant_reservations SET owner_token = 'another' WHERE workspace_id = $1", [current.workspaceId])()],
+];
+
+const UNKNOWN: Array<[string, Answer]> = [
+  ["HTTP 500", status(500)], ["HTTP 503", status(503)], ["HTTP 504", status(504)], ["HTTP 408", status(408)],
+  ["a network failure", () => { throw new TypeError("fetch failed"); }],
+  ["a timeout", () => { throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }); }],
+  ["an unreadable success answer", () => new Response("<html>", { status: 200 })],
+];
+
+for (const [kind, pushType] of TASKS) {
+  test(`8B.2 ${kind} task: a 401 with unchanged authority is resent once and creates one task`, async () => {
+    const w = await world();
+    answers([status(401), created]);
+    const res = await create(pushType);
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    sentTo(w, 2);
+    assert.deepEqual(await state(), { history: [`${pushType} completed`], items: ["active"], holds: [], audits: [] });
+  });
+
+  for (const [name, code, change] of CREATION_CHANGES) {
+    test(`8B.2 ${kind} task: not resent after 401 once ${name}`, async () => {
+      const w = await world();
+      answers([status(401)], change);
+      const res = await create(pushType);
+      assert.ok([403, 409].includes(res.status), `${res.status} ${JSON.stringify(res.body)}`);
+      assert.equal(res.body.code, code);
+      assert.match(res.body.message, /was not created/);
+      sentTo(w, 1);
+      const after = await state();
+      assert.deepEqual([after.history, after.items], [[], []]);
+      assert.deepEqual(after.holds, name.includes("another operation") ? ["active"] : [], "only its own hold is released");
+      assert.deepEqual([after.audits.length, after.audits[0].code, after.audits[0].stage, after.audits[0].operation],
+        [1, code, "before_write_retry", "create_service"]);
+      await clearReservations();
+    });
+  }
+
+  for (const [name, failure] of UNKNOWN) {
+    test(`8B.2 ${kind} task: ${name} is reported as unconfirmed, and can't be submitted again blindly`, async () => {
+      const w = await world();
+      answers([failure]);
+      const body = taskBody(pushType);
+      const res = await create(pushType, body);
+      assert.deepEqual([res.status, res.body.code], [502, "creation_outcome_unknown"], JSON.stringify(res.body));
+      assert.match(res.body.message, /did not confirm.*Check ServiceTitan/);
+      assert.doesNotMatch(res.body.message, /was not created|failed/i);
+      const again = await create(pushType, body);
+      assert.equal(again.status, 409);
+      sentTo(w, 1);
+      assert.deepEqual(await state(), { history: [], items: ["ambiguous"], holds: ["ambiguous_reconciliation_required"], audits: [] });
+      await clearReservations();
+    });
+  }
+
+  for (const [name, list, auth, posts] of [
+    ["HTTP 429", [status(429)], false, 1], ["HTTP 400", [status(400)], false, 1], ["a second HTTP 401", [status(401), status(401)], false, 2],
+    ["a failed token refresh after 401", [status(401)], true, 1],
+  ] as const) {
+    test(`8B.2 ${kind} task: ${name} means no task was created, and nothing is held`, async () => {
+      const w = await world();
+      answers([...list], () => { if (auth) fake.auth = () => answer(500); });
+      const res = await create(pushType);
+      assert.notEqual(res.status, 201);
+      assert.notEqual(res.body.code, "creation_outcome_unknown");
+      assert.match(res.body.message, /was not created/);
+      sentTo(w, posts);
+      assert.deepEqual(await state(), { history: [], items: [], holds: [], audits: [] });
+    });
+  }
+
+  test(`8B.2 ${kind} task: a confirmed creation is preserved when history can't be saved`, async () => {
+    const w = await world();
+    answers([created]);
+    const broken = mock.method(storage, "createPushHistory", async () => { throw new Error("synthetic database error"); });
+    try {
+      const res = await create(pushType);
+      assert.deepEqual([res.status, res.body.historyRecorded, res.body.id], [201, false, 900]);
+      sentTo(w, 1);
+      assert.deepEqual((await state()).items, ["active"]);
+    } finally {
+      broken.mock.restore();
+    }
+  });
+}
+
+test("8B.2: the screen never calls an unanswered creation a failure", async () => {
+  const { requestTaskCreation } = await import("../client/src/lib/createTask");
+  const through = (response: () => Promise<Response>) => requestTaskCreation("/synthetic", {}, response as any);
+  const unconfirmed = async (response: () => Promise<Response>) => {
+    const res = await through(response);
+    assert.deepEqual([res.ok, res.ok || res.unconfirmed], [false, true]);
+  };
+  await unconfirmed(async () => { throw new TypeError("Failed to fetch"); });
+  await unconfirmed(async () => new Response("<html>gateway</html>", { status: 504 }));
+  await unconfirmed(async () => new Response("<html>", { status: 201 }));
+  await unconfirmed(async () => json({ code: "creation_outcome_unknown", message: "Check ServiceTitan" }, 502));
+  assert.deepEqual(await through(async () => json({ message: "No permission" }, 403)), { ok: false, unconfirmed: false, message: "No permission" });
+  assert.deepEqual(await through(async () => json({ id: 1 }, 201)), { ok: true, task: { id: 1 } });
+});

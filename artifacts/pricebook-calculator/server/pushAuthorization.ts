@@ -19,6 +19,7 @@ import { workspaceEntitlements } from "./billingState";
 import { audit } from "./platformSecurity";
 import { resolveServiceTitanDestination, type ServiceTitanDestination } from "./servicetitan";
 import { effectiveWorkspaceAccess } from "./workspaceAuth";
+import { renewExternalTenantReservation } from "./externalTenantLock";
 
 export const SNAPSHOT_VERSION = 1;
 
@@ -42,7 +43,9 @@ export type RefusalCode =
   | "tenant_unavailable" | "tenant_access_removed" | "permission_removed" | "destination_changed"
   | "subscription_ineligible" | "financial_policy_changed" | "authorization_unavailable"
   // Found by the worker about its own hold on the job and the external tenant.
-  | "cancelled" | "ownership_lost" | "reservation_lost" | "reconciliation_required";
+  | "cancelled" | "ownership_lost" | "reservation_lost" | "reconciliation_required"
+  // Single-task creation.
+  | "capacity_unavailable";
 
 export type ValidationStage =
   | "submission" | "claim" | "reclaim" | "before_requests" | "before_write_batch" | "before_write_retry";
@@ -65,6 +68,7 @@ const MESSAGES: Record<RefusalCode, string> = {
   ownership_lost: "The worker running this push no longer holds the job.",
   reservation_lost: "The exclusive hold on this ServiceTitan tenant was lost.",
   reconciliation_required: "This ServiceTitan tenant has an uncertain earlier write that needs reconciliation.",
+  capacity_unavailable: "The managed-item capacity held for this task is no longer available.",
 };
 export const refuse = (code: RefusalCode, message = MESSAGES[code]): ExecutionRefusal => ({ code, message });
 
@@ -127,14 +131,18 @@ function destinationOf(tenant: Pick<Tenant, "tenantId" | "clientId">): ServiceTi
 }
 
 /** Local test endpoints get a new port on every start, so only their environment is compared. */
-export function sameDestination(snapshot: ExecutionSnapshot, tenant: Pick<Tenant, "tenantId" | "clientId">): boolean {
+export function sameDestination(snapshot: Pick<ExecutionSnapshot, "externalTenantId" | "environment" | "apiBaseUrl" | "authUrl">, tenant: Pick<Tenant, "tenantId" | "clientId">): boolean {
   const now = destinationOf(tenant);
   return now !== null && tenant.tenantId === snapshot.externalTenantId && now.environment === snapshot.environment
     && (now.environment === "synthetic" || (now.apiBaseUrl === snapshot.apiBaseUrl && now.authUrl === snapshot.authUrl));
 }
 
-/** Current authority for one approved operation. The first failing condition is reported. */
-async function checkAuthority(snapshot: ExecutionSnapshot, params: Record<string, any>): Promise<ExecutionRefusal | null> {
+export type ApprovedTarget = ServiceTitanDestination
+  & Pick<ExecutionSnapshot, "workspaceId" | "tenantRecordId" | "externalTenantId" | "initiatingUserId" | "subscriptionExemption">;
+
+/** Current account, workspace, membership, connection, destination, permission and coverage for one operation. */
+async function checkAccess(snapshot: ApprovedTarget, operation: "reprice" | "add_new") {
+  const denied = (code: RefusalCode) => ({ refusal: refuse(code), access: null, entitlements: null });
   const { rows: [now] } = await pool.query(
     `SELECT w.status AS workspace_status, w.owner_user_id, u.app_status, u.platform_role,
             m.user_id AS member_id, m.role AS workspace_role, m.app_role, m.push_permission,
@@ -146,23 +154,32 @@ async function checkAuthority(snapshot: ExecutionSnapshot, params: Record<string
        LEFT JOIN workspace_memberships m ON m.workspace_id = $1 AND m.user_id = $2
        LEFT JOIN tenants t ON t.id = $3`,
     [snapshot.workspaceId, snapshot.initiatingUserId, snapshot.tenantRecordId]);
-  if (now.workspace_status !== "active") return refuse("workspace_unavailable");
-  if (now.app_status !== "active") return refuse("account_unavailable");
+  if (now.workspace_status !== "active") return denied("workspace_unavailable");
+  if (now.app_status !== "active") return denied("account_unavailable");
 
   const access = effectiveWorkspaceAccess(now.owner_user_id === snapshot.initiatingUserId,
     now.member_id === null ? undefined : { role: now.workspace_role, app_role: now.app_role, push_permission: now.push_permission });
-  if (!access) return refuse("workspace_access_removed");
+  if (!access) return denied("workspace_access_removed");
 
-  if (now.tenant_row === null || now.tenant_workspace_id !== snapshot.workspaceId || !now.is_active) return refuse("tenant_unavailable");
-  if (access.role !== "admin" && !now.assigned) return refuse("tenant_access_removed");
-  if (!isPushPermissionAllowed(access.role, access.pushPermission, "reprice")) return refuse("permission_removed");
-  if (!sameDestination(snapshot, { tenantId: now.external_tenant_id, clientId: now.client_id })) return refuse("destination_changed");
+  if (now.tenant_row === null || now.tenant_workspace_id !== snapshot.workspaceId || !now.is_active) return denied("tenant_unavailable");
+  if (access.role !== "admin" && !now.assigned) return denied("tenant_access_removed");
+  if (!isPushPermissionAllowed(access.role, access.pushPermission, operation)) return denied("permission_removed");
+  if (!sameDestination(snapshot, { tenantId: now.external_tenant_id, clientId: now.client_id })) return denied("destination_changed");
 
   const exempt = snapshot.subscriptionExemption && now.platform_role === "super_admin";
   const entitlements = await workspaceEntitlements(snapshot.workspaceId, exempt);
-  if (!entitlements.hasAccess || (!entitlements.administratorExempt && entitlements.features?.bulkRepricing === false)) {
-    return refuse("subscription_ineligible");
+  if (!entitlements.hasAccess
+    || (operation === "reprice" && !entitlements.administratorExempt && entitlements.features?.bulkRepricing === false)) {
+    return denied("subscription_ineligible");
   }
+
+  return { refusal: null, access, entitlements };
+}
+
+/** Current authority for one approved bulk operation. The first failing condition is reported. */
+async function checkAuthority(snapshot: ExecutionSnapshot, params: Record<string, any>): Promise<ExecutionRefusal | null> {
+  const { refusal, access } = await checkAccess(snapshot, "reprice");
+  if (refusal) return refusal;
 
   // The same restrictions the submission routes enforce, against today's settings.
   // Reading creates the workspace's defaults if absent; a simultaneous first read can lose that race, so read again.
@@ -194,6 +211,44 @@ export async function authorizeExecution(record: PushHistory, connection?: Tenan
   } catch (error) {
     console.error(`[PushAuthorization] Could not check history ${record.id}:`, error instanceof Error ? error.message : "unknown error");
     return refuse("authorization_unavailable");
+  }
+}
+
+// ── Single-task creation ──────────────────────────────────────────────────
+
+const CREATION_MESSAGES: Partial<Record<RefusalCode, string>> = {
+  account_unavailable: "Your account is not active.",
+  workspace_access_removed: "Your workspace access was removed.",
+  tenant_access_removed: "Your access to this tenant was removed.",
+  permission_removed: "Your permission to add new tasks was removed.",
+  destination_changed: "The ServiceTitan destination changed while the task was being created.",
+  subscription_ineligible: "The workspace subscription no longer permits creating tasks.",
+};
+
+export interface CreationRequest {
+  target: ApprovedTarget;
+  /** The managed-item capacity held for the task that doesn't exist yet. */
+  provisionalItemId: string;
+  hold: { externalTenantKey: string; ownerToken: string };
+}
+
+/** Asked before a creation request is sent again. Anything that can't be established refuses it. */
+export async function authorizeCreation({ target, provisionalItemId, hold }: CreationRequest): Promise<ExecutionRefusal | null> {
+  const no = (code: RefusalCode) => refuse(code, CREATION_MESSAGES[code] ?? MESSAGES[code]);
+  try {
+    const { refusal, entitlements } = await checkAccess(target, "add_new");
+    if (refusal) return no(refusal.code);
+    const limit = entitlements.administratorExempt ? null : entitlements.features?.pricebookItemLimit ?? null;
+    const { rows: [item] } = await pool.query(
+      `SELECT (SELECT status FROM managed_pricebook_items WHERE workspace_id = $1 AND tenant_id = $2 AND external_service_id = $3) AS held,
+              (SELECT count(*)::int FROM managed_pricebook_items WHERE workspace_id = $1 AND status IN ('reserved', 'active', 'ambiguous')) AS used`,
+      [target.workspaceId, target.tenantRecordId, provisionalItemId]);
+    if (item.held !== "reserved" || (limit !== null && item.used > limit)) return no("capacity_unavailable");
+    if (!(await renewExternalTenantReservation(hold.externalTenantKey, hold.ownerToken))) return no("reservation_lost");
+    return null;
+  } catch (error) {
+    console.error("[PushAuthorization] Could not check a task creation:", error instanceof Error ? error.message : "unknown error");
+    return no("authorization_unavailable");
   }
 }
 

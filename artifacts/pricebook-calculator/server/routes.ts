@@ -7,7 +7,7 @@ import { storage } from "./storage";
 import { pool } from "./db";
 import { api } from "@shared/routes";
 import { z } from "zod";
-import { ServiceTitanAPI } from "./servicetitan";
+import { resolveServiceTitanDestination, ServiceTitanAPI } from "./servicetitan";
 import { pushProgressEmitter } from "./pushProgress";
 import { pushQueue, MAX_CONCURRENT_PUSHES } from "./pushQueue";
 import { resolveUpdateConcurrency, type PersistedJobParams } from "./pushProcessor";
@@ -16,7 +16,8 @@ import { cancelQueued, cancelRunning, claimReversal, createRetry, deleteRecord, 
 import type { NewPushHistory } from "./storage";
 import { tenants, type PushHistory, type Tenant } from "@shared/schema";
 import { eq } from "drizzle-orm";
-import { ACTIVE_PUSH_MESSAGE, changeConnection, prepareSubmission, queueAuthorizedPush, withoutSnapshot } from "./pushAuthorization";
+import { ACTIVE_PUSH_MESSAGE, auditRefusal, authorizeCreation, changeConnection, prepareSubmission, queueAuthorizedPush, withoutSnapshot, type ExecutionRefusal } from "./pushAuthorization";
+import { randomUUID } from "node:crypto";
 import {
   PRICING_FORMULA_VERSION,
   validateSystemPricingConfig,
@@ -2209,7 +2210,7 @@ export async function registerRoutes(
     }
 
     const itemLimit = req.entitlements?.administratorExempt ? null : (req.entitlements?.features?.pricebookItemLimit ?? null);
-    const provisionalKey = `pending-create:${Date.now()}:${validatedBody.code}`;
+    const provisionalKey = `pending-create:${randomUUID()}:${validatedBody.code}`;
     const capacity = await reserveManagedItemCapacity({
       workspaceId: req.workspace!.id,
       tenantId,
@@ -2247,28 +2248,52 @@ export async function registerRoutes(
     }
     const { externalTenantKey, ownerToken } = reservationAttempt.reservation;
     let service: unknown;
+    let api: ServiceTitanAPI | undefined;
+    let refusal: ExecutionRefusal | null = null;
     try {
       if (!(await verifyExternalTenantReservation(externalTenantKey, ownerToken))) {
         await releaseManagedItemReservations({ workspaceId: req.workspace!.id, tenantId, externalServiceIds: [provisionalKey] });
         return res.status(409).json({ message: "External tenant reservation ownership was lost before dispatch." });
       }
-      const api = new ServiceTitanAPI(tenant);
+      // What was authorized when the request arrived. Checked again before the request is ever sent a second time.
+      const approved = {
+        target: {
+          ...submissionContext(req, tenant), ...resolveServiceTitanDestination(tenant),
+          initiatingUserId: req.user!.id, tenantRecordId: tenant.id, externalTenantId: tenant.tenantId,
+        },
+        provisionalItemId: provisionalKey,
+        hold: { externalTenantKey, ownerToken },
+      };
+      api = new ServiceTitanAPI(tenant, { beforeWriteRetry: async () => (refusal ??= await authorizeCreation(approved)) });
       service = await api.createService(validatedBody);
     } catch (err: any) {
-      const classified = classifyError(err);
-      if (classified.isAmbiguous) {
-        await markManagedItemAmbiguous({ workspaceId: req.workspace!.id, tenantId, externalServiceId: provisionalKey });
-        await markExternalTenantReservationAmbiguous(
-          externalTenantKey,
-          ownerToken,
-          `Ambiguous createService outcome: ${err.message}`,
-        );
-      } else {
-        await releaseManagedItemReservations({ workspaceId: req.workspace!.id, tenantId, externalServiceIds: [provisionalKey] });
-        await releaseExternalTenantReservation(externalTenantKey, ownerToken);
-      }
+      // Unknown unless the client can show that nothing sent could have been applied.
+      const unknown = api !== undefined && !err.notApplied;
       console.error(`[CreateService] Error creating service:`, err.message);
-      return res.status(500).json({ message: err.message });
+      // Each step on its own: a failure here must not hide what happened in ServiceTitan.
+      const settle = async (work: () => Promise<unknown>) => {
+        try { await work(); } catch (failure: any) { console.error(`[CreateService] Cleanup failed for tenant ${tenantId}:`, failure.message); }
+      };
+      if (unknown) {
+        await settle(() => markManagedItemAmbiguous({ workspaceId: req.workspace!.id, tenantId, externalServiceId: provisionalKey }));
+        await settle(() => markExternalTenantReservationAmbiguous(externalTenantKey, ownerToken, `Ambiguous createService outcome: ${err.message}`));
+        return res.status(502).json({
+          code: "creation_outcome_unknown",
+          message: `ServiceTitan did not confirm whether task "${validatedBody.code}" was created. Check ServiceTitan for this code before doing anything else, and do not submit it again until you have.`,
+        });
+      }
+      await settle(() => releaseManagedItemReservations({ workspaceId: req.workspace!.id, tenantId, externalServiceIds: [provisionalKey] }));
+      await settle(() => releaseExternalTenantReservation(externalTenantKey, ownerToken));
+      const stopped = refusal as ExecutionRefusal | null;
+      if (stopped) {
+        await auditRefusal("push.execution_refused", stopped, {
+          stage: "before_write_retry", historyId: null, workspaceId: req.workspace!.id, tenantRecordId: tenantId,
+          userId: req.user!.id, operation: "create_service",
+        });
+        return res.status(["destination_changed", "reservation_lost", "capacity_unavailable"].includes(stopped.code) ? 409 : 403)
+          .json({ code: stopped.code, message: `The task was not created in ServiceTitan. ${stopped.message}` });
+      }
+      return res.status(500).json({ message: `The task was not created in ServiceTitan. ${err.message}` });
     }
 
     // The task now exists in ServiceTitan. A local failure from here on must never be reported as a failed

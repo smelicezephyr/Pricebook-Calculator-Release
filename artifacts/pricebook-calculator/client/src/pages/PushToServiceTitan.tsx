@@ -28,6 +28,7 @@ import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, Command
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { BulkPushConfirm } from "@/components/BulkPushConfirm";
+import { requestTaskCreation } from "@/lib/createTask";
 import { useLocation } from "wouter";
 import { useToast } from "@/hooks/use-toast";
 import { cn } from "@/lib/utils";
@@ -711,16 +712,14 @@ export default function PushToServiceTitan() {
         roundUp,
       };
 
-      const response = await fetch(`/api/servicetitan/${selectedTenantId}/services`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(serviceData),
-      });
+      const creation = await requestTaskCreation(`/api/servicetitan/${selectedTenantId}/services`, serviceData);
+      if (!creation.ok) {
+        if (creation.unconfirmed) {
+          toast({ title: "Creation not confirmed", description: creation.message, variant: "destructive", duration: 60000 });
+          return;
+        }
+        const errorMessage = creation.message;
 
-      if (!response.ok) {
-        const error = await response.json();
-        const errorMessage = error.message || 'Failed to create task';
-        
         // Check for duplicate code error
         if (errorMessage.toLowerCase().includes('code') && 
             (errorMessage.toLowerCase().includes('repeat') || 
@@ -730,11 +729,11 @@ export default function PushToServiceTitan() {
           setNewTaskCodeError("This code already exists. Please use a unique code.");
           throw new Error("Code already exists - please use a unique code");
         }
-        
+
         throw new Error(errorMessage);
       }
 
-      const createdService = await response.json();
+      const createdService = creation.task;
 
       if (newTaskImage) {
         try {
@@ -910,16 +909,14 @@ export default function PushToServiceTitan() {
         roundUp,
       };
 
-      const response = await fetch(`/api/servicetitan/${selectedTenantId}/services`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(serviceData),
-      });
+      const creation = await requestTaskCreation(`/api/servicetitan/${selectedTenantId}/services`, serviceData);
+      if (!creation.ok) {
+        if (creation.unconfirmed) {
+          toast({ title: "Creation not confirmed", description: creation.message, variant: "destructive", duration: 60000 });
+          return;
+        }
+        const errorMessage = creation.message;
 
-      if (!response.ok) {
-        const error = await response.json();
-        const errorMessage = error.message || 'Failed to create repair task';
-        
         // Check for duplicate code error
         if (errorMessage.toLowerCase().includes('code') && 
             (errorMessage.toLowerCase().includes('repeat') || 
@@ -929,11 +926,11 @@ export default function PushToServiceTitan() {
           setRepairCodeError("This code already exists. Please use a unique code.");
           throw new Error("Code already exists - please use a unique code");
         }
-        
+
         throw new Error(errorMessage);
       }
 
-      const createdService = await response.json();
+      const createdService = creation.task;
 
       if (repairImage) {
         try {
