@@ -490,3 +490,17 @@ mtime_ms = 1798646914370
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/e718e8ac-35dc-43c7-a7a2-6227f29ef94b/9a93031f-299e-44ea-bfea-7ba12a9411c7"
 storage_version_token = "1798646918576108"
 content_type = "text/markdown"
+
+[[outputs]]
+id = "nRVuocY_iOrPiL5iCgeBh"
+uri = "file://artifacts/pricebook-calculator/docs/phase6g12f6c1a8b3-creation-integrity.md"
+type = "text"
+title = "Phase 6G.12F.6C.1A.8B.3 report"
+description = "Creation proof, send authorization, image binding, browser evidence and 8C decisions, for independent review"
+logical_id = "a9c1f182-1f1b-4a61-a2de-6011cbdaaf47"
+content_hash = "sha256:fb95e3fa509389008652e8c206ba96803ed66a1201467266d5f4d1dc256d2643"
+size = 8716
+mtime_ms = 1798649625704
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/a9c1f182-1f1b-4a61-a2de-6011cbdaaf47/4d1d56bf-d8f7-459f-ade0-a532c1908b25"
+storage_version_token = "1798649626218814"
+content_type = "text/markdown"
