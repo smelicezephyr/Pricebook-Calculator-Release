@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { storage } from "./storage";
 import {
   authorizeExecution,
@@ -1292,7 +1293,7 @@ async function failWithoutChanges(job: ClaimedPushJob, record: PushHistory, refu
     stage, historyId: job.id, workspaceId: record.workspaceId, tenantRecordId: record.tenantId,
     userId: record.pushedByUserId, operation: record.pushType,
   });
-  await pushQueue.updateClaimed(job, {
+  const recorded = await pushQueue.updateClaimed(job, {
     status: "failed",
     completedAt: new Date(),
     workerId: null,
@@ -1300,7 +1301,8 @@ async function failWithoutChanges(job: ClaimedPushJob, record: PushHistory, refu
     errorCount: 1,
     errorMessages: JSON.stringify([message]),
   });
-  emitProgress(record.tenantId, "error", message, 0, 0);
+  // A superseded execution must not overwrite what the screen shows for a newer one.
+  if (recorded) emitProgress(record.tenantId, "error", message, 0, 0);
 }
 
 export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> {
@@ -1479,7 +1481,8 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
       tenantDbId: historyItem.tenantId,
       initiatedByUserId: historyItem.pushedByUserId ?? null,
       leaseDurationMs: DEFAULT_LEASE_DURATION_MS,
-      ownerToken: `${job.workerId}#${job.attemptCount}`,
+      // Attempt numbers are per job, so the job is part of it; the random part keeps every execution distinct.
+      ownerToken: `${job.workerId}#${historyId}#${job.attemptCount}#${randomUUID()}`,
     });
     if (!reservationAttempt.acquired) {
       // Another operation holds the external tenant reservation; re-queue if active or fail if ambiguous

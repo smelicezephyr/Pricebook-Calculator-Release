@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { pool } from "./db";
+import { DB_NOW, pool, withRowsLocked } from "./db";
 
 export type ExternalOperationType =
   | "bulk_system_push"
@@ -84,16 +84,17 @@ export async function acquireExternalTenantReservation(params: {
   const key = buildExternalTenantKey(params.externalTenantId, params.environment);
   const ownerToken = params.ownerToken ?? `res-${randomUUID()}`;
   const leaseMs = Math.max(1000, params.leaseDurationMs ?? DEFAULT_RESERVATION_LEASE_MS);
-  const now = new Date();
-  const leaseExpiresAt = new Date(now.getTime() + leaseMs);
+  const newLease = `${DB_NOW} + make_interval(secs => $8)`;
 
+  // ON CONFLICT locks the existing row before evaluating the condition and assignments, so expiry and the
+  // new lease are both judged after any wait.
   const { rows } = await pool.query(
     `INSERT INTO external_tenant_reservations (
        external_tenant_key, operation_type, operation_id, owner_token,
        workspace_id, tenant_db_id, initiated_by_user_id,
        status, lease_expires_at, heartbeat_at, ambiguity_reason, created_at, updated_at
      )
-     VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8, $9, NULL, $9, $9)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', ${newLease}, ${DB_NOW}, NULL, ${DB_NOW}, ${DB_NOW})
      ON CONFLICT (external_tenant_key) DO UPDATE SET
        operation_type = EXCLUDED.operation_type,
        operation_id = EXCLUDED.operation_id,
@@ -102,12 +103,12 @@ export async function acquireExternalTenantReservation(params: {
        tenant_db_id = EXCLUDED.tenant_db_id,
        initiated_by_user_id = EXCLUDED.initiated_by_user_id,
        status = 'active',
-       lease_expires_at = EXCLUDED.lease_expires_at,
-       heartbeat_at = EXCLUDED.heartbeat_at,
+       lease_expires_at = ${newLease},
+       heartbeat_at = ${DB_NOW},
        ambiguity_reason = NULL,
-       updated_at = EXCLUDED.updated_at
+       updated_at = ${DB_NOW}
      WHERE external_tenant_reservations.status = 'active'
-       AND external_tenant_reservations.lease_expires_at <= $9
+       AND external_tenant_reservations.lease_expires_at <= ${DB_NOW}
      RETURNING *`,
     [
       key,
@@ -117,8 +118,7 @@ export async function acquireExternalTenantReservation(params: {
       params.workspaceId ?? null,
       params.tenantDbId ?? null,
       params.initiatedByUserId ?? null,
-      leaseExpiresAt,
-      now,
+      leaseMs / 1000,
     ],
   );
 
@@ -149,7 +149,7 @@ export async function acquireExternalTenantReservation(params: {
           operationType: "unknown",
           operationId: "unknown",
           status: "active",
-          leaseExpiresAt: new Date(now.getTime() + leaseMs),
+          leaseExpiresAt: new Date(Date.now() + leaseMs),
           ambiguityReason: null,
         },
   };
@@ -162,15 +162,17 @@ export async function verifyExternalTenantReservation(
   externalTenantKey: string,
   ownerToken: string,
 ): Promise<boolean> {
-  const { rows } = await pool.query(
-    `SELECT 1 FROM external_tenant_reservations
-     WHERE external_tenant_key = $1
-       AND owner_token = $2
-       AND status = 'active'
-       AND lease_expires_at > NOW()`,
-    [externalTenantKey, ownerToken],
-  );
-  return rows.length > 0;
+  return withRowsLocked(LOCK_FOR_CHECK, [externalTenantKey], async (client) => {
+    const { rows } = await client.query(
+      `SELECT 1 FROM external_tenant_reservations
+       WHERE external_tenant_key = $1
+         AND owner_token = $2
+         AND status = 'active'
+         AND lease_expires_at > ${DB_NOW}`,
+      [externalTenantKey, ownerToken],
+    );
+    return rows.length > 0;
+  });
 }
 
 export async function renewExternalTenantReservation(
@@ -178,19 +180,22 @@ export async function renewExternalTenantReservation(
   ownerToken: string,
   leaseDurationMs: number = DEFAULT_RESERVATION_LEASE_MS,
 ): Promise<boolean> {
-  const now = new Date();
-  const nextExpiry = new Date(now.getTime() + Math.max(1000, leaseDurationMs));
-  const { rowCount } = await pool.query(
-    `UPDATE external_tenant_reservations
-     SET lease_expires_at = $3, heartbeat_at = $4, updated_at = $4
-     WHERE external_tenant_key = $1
-       AND owner_token = $2
-       AND status = 'active'
-       AND lease_expires_at > $4`,
-    [externalTenantKey, ownerToken, nextExpiry, now],
-  );
-  return (rowCount ?? 0) > 0;
+  return withRowsLocked(LOCK_FOR_CHANGE, [externalTenantKey], async (client) => {
+    const { rowCount } = await client.query(
+      `UPDATE external_tenant_reservations
+       SET lease_expires_at = ${DB_NOW} + make_interval(secs => $3), heartbeat_at = ${DB_NOW}, updated_at = ${DB_NOW}
+       WHERE external_tenant_key = $1
+         AND owner_token = $2
+         AND status = 'active'
+         AND lease_expires_at > ${DB_NOW}`,
+      [externalTenantKey, ownerToken, Math.max(1000, leaseDurationMs) / 1000],
+    );
+    return (rowCount ?? 0) > 0;
+  });
 }
+
+const LOCK_FOR_CHECK = "SELECT 1 FROM external_tenant_reservations WHERE external_tenant_key = $1 FOR SHARE";
+const LOCK_FOR_CHANGE = "SELECT 1 FROM external_tenant_reservations WHERE external_tenant_key = $1 FOR UPDATE";
 
 export async function isExternalTenantAwaitingReconciliation(externalTenantKey: string): Promise<boolean> {
   const { rows } = await pool.query(

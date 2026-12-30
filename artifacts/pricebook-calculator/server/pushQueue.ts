@@ -2,7 +2,8 @@ import { EventEmitter } from "events";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import { and, eq, sql } from "drizzle-orm";
-import { db, pool } from "./db";
+import { DB_NOW, pool, withRowsLocked } from "./db";
+import { drizzle } from "drizzle-orm/node-postgres";
 import { pushHistory, type PushHistory } from "@shared/schema";
 
 const DEFAULT_MAX_CONCURRENT_PUSHES = 3;
@@ -36,6 +37,11 @@ export const DEFAULT_PRIORITY_STARVATION_GUARD_MS = 5 * 60 * 1000;
 
 // Stable advisory lock key for atomic push job claiming across autoscale instances
 const PUSH_CLAIM_LOCK_KEY = 948271;
+
+// A time passed in (tests simulating the future) wins; otherwise the database clock decides.
+const AT_1 = `COALESCE($1::timestamp, ${DB_NOW})`;
+const LOCK_JOB = "SELECT id FROM push_history WHERE id = $1 FOR UPDATE";
+const LOCK_JOB_FOR_CHECK = "SELECT id FROM push_history WHERE id = $1 FOR SHARE";
 
 export interface RetryOptions {
   maxRetries?: number;
@@ -328,6 +334,8 @@ class PushQueue extends EventEmitter {
   private activePushes: Map<number, number> = new Map(); // local tenantId -> historyId
   private tenantQueues: Map<number, QueuedPush[]> = new Map();
   private globalQueue: QueuedPush[] = [];
+  // Which execution the local record for a tenant belongs to, so an older one can't remove a newer one's.
+  private executions: Map<number, ClaimedPushJob> = new Map();
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private draining = false;
   private jobRunner: ((job: ClaimedPushJob) => Promise<void>) | null = null;
@@ -369,12 +377,16 @@ class PushQueue extends EventEmitter {
         if (!claimed) break;
         const runner = this.jobRunner;
         this.activePushes.set(claimed.tenantId, claimed.id);
+        this.executions.set(claimed.tenantId, claimed);
         void runner(claimed)
           .catch((err) => {
             console.error(`[PushQueue] Worker ${this.workerId} unhandled error on job ${claimed.id}:`, err);
           })
           .finally(() => {
-            this.activePushes.delete(claimed.tenantId);
+            if (this.executions.get(claimed.tenantId) === claimed) {
+              this.executions.delete(claimed.tenantId);
+              this.activePushes.delete(claimed.tenantId);
+            }
             void this.triggerDrain(maxConcurrent);
           });
       }
@@ -389,7 +401,7 @@ class PushQueue extends EventEmitter {
    * Recover in_progress jobs whose worker lease has expired.
    * Safety rule: never auto-replay jobs that already started external writes.
    */
-  async recoverExpiredLeases(now: Date = new Date()): Promise<LeaseRecoverySummary> {
+  async recoverExpiredLeases(now?: Date): Promise<LeaseRecoverySummary> {
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -407,18 +419,18 @@ class PushQueue extends EventEmitter {
 
   private async recoverExpiredLeasesInTx(
     client: { query: (sql: string, params?: any[]) => Promise<any> },
-    now: Date,
+    now?: Date,
   ): Promise<LeaseRecoverySummary> {
     const { rows: expired } = await client.query(
       `SELECT id, attempt_count, external_writes_started, error_messages, error_count, ambiguous_count
        FROM push_history
        WHERE status = 'in_progress'
          AND (
-           (lease_expires_at IS NOT NULL AND lease_expires_at < $1)
-           OR (lease_expires_at IS NULL AND started_at IS NOT NULL AND started_at < $1 - interval '10 minutes')
+           (lease_expires_at IS NOT NULL AND lease_expires_at < ${AT_1})
+           OR (lease_expires_at IS NULL AND started_at IS NOT NULL AND started_at < ${AT_1} - interval '10 minutes')
          )
        FOR UPDATE`,
-      [now],
+      [now ?? null],
     );
 
     const requeuedIds: number[] = [];
@@ -440,14 +452,14 @@ class PushQueue extends EventEmitter {
         await client.query(
           `UPDATE push_history
            SET status = 'failed',
-               completed_at = $2,
+               completed_at = COALESCE($2::timestamp, ${DB_NOW}),
                worker_id = NULL,
                lease_expires_at = NULL,
                error_count = GREATEST(COALESCE(error_count, 0), $3),
                ambiguous_count = GREATEST(COALESCE(ambiguous_count, 0), 1),
                error_messages = $4
            WHERE id = $1`,
-          [row.id, now, nextErrors.length, JSON.stringify(nextErrors)],
+          [row.id, now ?? null, nextErrors.length, JSON.stringify(nextErrors)],
         );
         failedAmbiguousIds.push(row.id);
       } else if ((row.attempt_count ?? 0) < MAX_JOB_ATTEMPTS) {
@@ -467,13 +479,13 @@ class PushQueue extends EventEmitter {
         await client.query(
           `UPDATE push_history
            SET status = 'failed',
-               completed_at = $2,
+               completed_at = COALESCE($2::timestamp, ${DB_NOW}),
                worker_id = NULL,
                lease_expires_at = NULL,
                error_count = GREATEST(COALESCE(error_count, 0), $3),
                error_messages = $4
            WHERE id = $1`,
-          [row.id, now, nextErrors.length, JSON.stringify(nextErrors)],
+          [row.id, now ?? null, nextErrors.length, JSON.stringify(nextErrors)],
         );
         failedAmbiguousIds.push(row.id);
       }
@@ -496,21 +508,20 @@ class PushQueue extends EventEmitter {
   ): Promise<ClaimedPushJob | null> {
     const maxConcurrent = options?.maxConcurrent ?? MAX_CONCURRENT_PUSHES;
     const leaseDurationMs = options?.leaseDurationMs ?? DEFAULT_LEASE_DURATION_MS;
-    const now = options?.now ?? new Date();
+    const now = options?.now ?? null;
     const starvationGuardMs = options?.starvationGuardMs ?? DEFAULT_PRIORITY_STARVATION_GUARD_MS;
-    const leaseExpiresAt = new Date(now.getTime() + leaseDurationMs);
 
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
       await client.query("SELECT pg_advisory_xact_lock($1)", [PUSH_CLAIM_LOCK_KEY]);
 
-      await this.recoverExpiredLeasesInTx(client, now);
+      await this.recoverExpiredLeasesInTx(client, now ?? undefined);
 
       // Cancel any pending jobs that already have a durable cancellation request
       await client.query(
         `UPDATE push_history
-         SET status = 'cancelled', completed_at = COALESCE(completed_at, $1)
+         SET status = 'cancelled', completed_at = COALESCE(completed_at, ${AT_1})
          WHERE status = 'pending' AND cancel_requested_at IS NOT NULL`,
         [now],
       );
@@ -519,7 +530,7 @@ class PushQueue extends EventEmitter {
         `SELECT COUNT(*)::int AS cnt
          FROM push_history
          WHERE status = 'in_progress'
-           AND (lease_expires_at IS NULL OR lease_expires_at > $1)`,
+           AND (lease_expires_at IS NULL OR lease_expires_at > ${AT_1})`,
         [now],
       );
 
@@ -534,14 +545,13 @@ class PushQueue extends EventEmitter {
       //    waited longer than starvationGuardMs (prevents lower-tier starvation)
       // 3. Prefer workspaces whose most recent started_at is oldest (or never started)
       // 4. FIFO within the same fairness tier
-      const starvationCutoff = new Date(now.getTime() - starvationGuardMs);
       const { rows: candidates } = await client.query(
         `WITH active_jobs AS (
            SELECT ph.tenant_id, ph.workspace_id, t.tenant_id AS external_tenant_id
            FROM push_history ph
            LEFT JOIN tenants t ON t.id = ph.tenant_id
            WHERE ph.status = 'in_progress'
-             AND (ph.lease_expires_at IS NULL OR ph.lease_expires_at > $1)
+             AND (ph.lease_expires_at IS NULL OR ph.lease_expires_at > ${AT_1})
          ),
          ws_active_counts AS (
            SELECT workspace_id, COUNT(*)::int AS active_cnt
@@ -570,7 +580,7 @@ class PushQueue extends EventEmitter {
            COALESCE(wac.active_cnt, 0) ASC,
            CASE
              WHEN COALESCE(ph.priority_tier, 0) > 0 THEN 1
-             WHEN ph.created_at <= $2 THEN 1
+             WHEN ph.created_at <= ${AT_1} - make_interval(secs => $2) THEN 1
              ELSE 0
            END DESC,
            wls.last_started_at ASC NULLS FIRST,
@@ -578,7 +588,7 @@ class PushQueue extends EventEmitter {
            ph.id ASC
          LIMIT 1
          FOR UPDATE OF ph SKIP LOCKED`,
-        [now, starvationCutoff],
+        [now, starvationGuardMs / 1000],
       );
 
       if (candidates.length === 0) {
@@ -587,17 +597,18 @@ class PushQueue extends EventEmitter {
       }
 
       const chosen = candidates[0];
+      // Timed after the claim lock and row lock are held, so the lease is full however long they took.
       const { rows: updated } = await client.query(
         `UPDATE push_history
          SET status = 'in_progress',
-             worker_id = $2,
-             started_at = COALESCE(started_at, $3),
-             heartbeat_at = $3,
-             lease_expires_at = $4,
+             worker_id = $3,
+             started_at = COALESCE(started_at, ${AT_1}),
+             heartbeat_at = ${AT_1},
+             lease_expires_at = ${AT_1} + make_interval(secs => $4),
              attempt_count = COALESCE(attempt_count, 0) + 1
-         WHERE id = $1
+         WHERE id = $2
          RETURNING id, workspace_id, tenant_id, attempt_count, worker_id, lease_expires_at`,
-        [chosen.id, workerId, now, leaseExpiresAt],
+        [now, chosen.id, workerId, leaseDurationMs / 1000],
       );
 
       await client.query("COMMIT");
@@ -626,52 +637,58 @@ class PushQueue extends EventEmitter {
     leaseDurationMs: number = DEFAULT_LEASE_DURATION_MS,
     attemptCount?: number,
   ): Promise<boolean> {
-    const now = new Date();
-    const leaseExpiresAt = new Date(now.getTime() + leaseDurationMs);
-    const { rowCount } = await pool.query(
-      `UPDATE push_history
-       SET heartbeat_at = $3, lease_expires_at = $4
-       WHERE id = $1 AND status = 'in_progress' AND worker_id = $2 AND lease_expires_at > $3
-         AND ($5::int IS NULL OR attempt_count = $5)`,
-      [historyId, workerId, now, leaseExpiresAt, attemptCount ?? null],
-    );
-    return (rowCount ?? 0) > 0;
+    return withRowsLocked(LOCK_JOB, [historyId], async (client) => {
+      const { rowCount } = await client.query(
+        `UPDATE push_history
+         SET heartbeat_at = ${DB_NOW}, lease_expires_at = ${DB_NOW} + make_interval(secs => $3)
+         WHERE id = $1 AND status = 'in_progress' AND worker_id = $2 AND lease_expires_at > ${DB_NOW}
+           AND ($4::int IS NULL OR attempt_count = $4)`,
+        [historyId, workerId, leaseDurationMs / 1000, attemptCount ?? null],
+      );
+      return (rowCount ?? 0) > 0;
+    });
   }
 
   async verifyLeaseOwnership(historyId: number, workerId: string, attemptCount?: number): Promise<boolean> {
-    const { rowCount } = await pool.query(
-      `SELECT 1 FROM push_history
-       WHERE id = $1 AND status = 'in_progress' AND worker_id = $2 AND lease_expires_at > $3
-         AND ($4::int IS NULL OR attempt_count = $4)`,
-      [historyId, workerId, new Date(), attemptCount ?? null],
-    );
-    return (rowCount ?? 0) > 0;
+    return withRowsLocked(LOCK_JOB_FOR_CHECK, [historyId], async (client) => {
+      const { rowCount } = await client.query(
+        `SELECT 1 FROM push_history
+         WHERE id = $1 AND status = 'in_progress' AND worker_id = $2 AND lease_expires_at > ${DB_NOW}
+           AND ($3::int IS NULL OR attempt_count = $3)`,
+        [historyId, workerId, attemptCount ?? null],
+      );
+      return (rowCount ?? 0) > 0;
+    });
   }
 
   /**
-   * The transition into external writing, in one statement: only the current claim, with a valid lease and
-   * no cancellation, may make it. Repeating it for later writes is harmless.
+   * The transition into external writing: only the current claim, with a valid lease and no cancellation,
+   * may make it, judged once the job row is locked. Repeating it for later writes is harmless.
    */
   async markExternalWritesStarted(claim: PushClaim): Promise<boolean> {
-    const { rowCount } = await pool.query(
-      `UPDATE push_history SET external_writes_started = true
-       WHERE id = $1 AND status = 'in_progress' AND worker_id = $2 AND attempt_count = $3
-         AND lease_expires_at > $4 AND cancel_requested_at IS NULL`,
-      [claim.id, claim.workerId, claim.attemptCount, new Date()],
-    );
-    return (rowCount ?? 0) > 0;
+    return withRowsLocked(LOCK_JOB, [claim.id], async (client) => {
+      const { rowCount } = await client.query(
+        `UPDATE push_history SET external_writes_started = true
+         WHERE id = $1 AND status = 'in_progress' AND worker_id = $2 AND attempt_count = $3
+           AND lease_expires_at > ${DB_NOW} AND cancel_requested_at IS NULL`,
+        [claim.id, claim.workerId, claim.attemptCount],
+      );
+      return (rowCount ?? 0) > 0;
+    });
   }
 
-  /** Writes the job record only while this claim still owns it. */
+  /** Writes the job record only while this claim still owns it: progress, completion, failure and requeue. */
   async updateClaimed(claim: PushClaim, updates: Partial<PushHistory>): Promise<boolean> {
-    const rows = await db.update(pushHistory).set(updates).where(and(
-      eq(pushHistory.id, claim.id),
-      eq(pushHistory.status, "in_progress"),
-      eq(pushHistory.workerId, claim.workerId),
-      eq(pushHistory.attemptCount, claim.attemptCount),
-      sql`${pushHistory.leaseExpiresAt} > ${new Date()}`,
-    )).returning({ id: pushHistory.id });
-    return rows.length > 0;
+    return withRowsLocked(LOCK_JOB, [claim.id], async (client) => {
+      const rows = await drizzle(client).update(pushHistory).set(updates).where(and(
+        eq(pushHistory.id, claim.id),
+        eq(pushHistory.status, "in_progress"),
+        eq(pushHistory.workerId, claim.workerId),
+        eq(pushHistory.attemptCount, claim.attemptCount),
+        sql`${pushHistory.leaseExpiresAt} > ${sql.raw(DB_NOW)}`,
+      )).returning({ id: pushHistory.id });
+      return rows.length > 0;
+    });
   }
 
   /**
@@ -755,14 +772,12 @@ class PushQueue extends EventEmitter {
   }
 
   async getDurableQueueStatus(workspaceId?: number): Promise<DurableQueueStatus> {
-    const now = new Date();
     const { rows: allActive } = await pool.query(
       `SELECT id, tenant_id, workspace_id, worker_id
        FROM push_history
        WHERE status = 'in_progress'
-         AND (lease_expires_at IS NULL OR lease_expires_at > $1)
+         AND (lease_expires_at IS NULL OR lease_expires_at > ${DB_NOW})
        ORDER BY started_at ASC, id ASC`,
-      [now],
     );
     const { rows: allQueued } = await pool.query(
       `SELECT id, tenant_id, workspace_id
@@ -807,16 +822,15 @@ class PushQueue extends EventEmitter {
    * Used to coordinate revert and new-task writes against concurrent bulk pushes.
    */
   async hasActivePushForExternalTenant(externalTenantId: string): Promise<boolean> {
-    const now = new Date();
     const { rows } = await pool.query(
       `SELECT 1
        FROM push_history ph
        JOIN tenants t ON t.id = ph.tenant_id
        WHERE t.tenant_id = $1
          AND ph.status = 'in_progress'
-         AND (ph.lease_expires_at IS NULL OR ph.lease_expires_at > $2)
+         AND (ph.lease_expires_at IS NULL OR ph.lease_expires_at > ${DB_NOW})
        LIMIT 1`,
-      [externalTenantId, now],
+      [externalTenantId],
     );
     return rows.length > 0;
   }
@@ -831,13 +845,12 @@ class PushQueue extends EventEmitter {
       return { position: -1, laneLength: -1, lane: "none" };
     }
 
-    const now = new Date();
     const { rows: activeForTenant } = await pool.query(
       `SELECT 1 FROM push_history
        WHERE tenant_id = $1 AND status = 'in_progress'
-         AND (lease_expires_at IS NULL OR lease_expires_at > $2)
+         AND (lease_expires_at IS NULL OR lease_expires_at > ${DB_NOW})
        LIMIT 1`,
-      [target.tenant_id, now],
+      [target.tenant_id],
     );
 
     if (activeForTenant.length > 0) {
