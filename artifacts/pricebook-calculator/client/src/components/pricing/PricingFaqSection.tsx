@@ -360,7 +360,7 @@ export function PricingFaqSection({
             No FAQ answers matched &ldquo;{searchQuery.trim()}&rdquo;
           </p>
           <p className="mt-1.5 text-xs text-slate-600">
-            Try searching for terms like ServiceTitan, capacity, rollback, onboarding, or Founding.
+            Try searching for terms like ServiceTitan, capacity, history, onboarding, or Founding.
           </p>
           <Button
             type="button"

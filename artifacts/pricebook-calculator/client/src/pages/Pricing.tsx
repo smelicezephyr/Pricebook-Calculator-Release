@@ -92,7 +92,7 @@ const CARD_CONTENT: Record<
     benefits: [
       "Up to 5 users & up to 5,000 active pricebook services",
       "Bulk installation & repair pricebook repricing",
-      "Price change history and controlled rollback",
+      "Price change history",
       "Automatic technician pay synchronization",
       "Custom financing, commission & burden policies",
     ],

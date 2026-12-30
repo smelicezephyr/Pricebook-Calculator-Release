@@ -27,6 +27,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
+import { BulkPushConfirm } from "@/components/BulkPushConfirm";
 import { useLocation } from "wouter";
 import { useToast } from "@/hooks/use-toast";
 import { cn } from "@/lib/utils";
@@ -242,6 +243,7 @@ export default function PushToServiceTitan() {
   const [expandedCategories, setExpandedCategories] = useState<Set<number>>(new Set());
   const [isLoadingCategories, setIsLoadingCategories] = useState(false);
   const [isPushing, setIsPushing] = useState(false);
+  const [confirmingPush, setConfirmingPush] = useState<"install" | "repair" | null>(null);
 
   // Local pricing settings (initialized from global settings)
   const [systemCalcMode, setSystemCalcMode] = useState<"me" | "gm">("me");
@@ -1445,6 +1447,21 @@ export default function PushToServiceTitan() {
             )}
           </Card>
 
+          <BulkPushConfirm
+            open={confirmingPush === "install"}
+            title="Push installation prices to ServiceTitan?"
+            summary={`${tenants.find(t => t.id === selectedTenantId)?.name ?? "Selected tenant"} · ${selectedCategories.size} ${selectedCategories.size === 1 ? "category" : "categories"}`}
+            onCancel={() => setConfirmingPush(null)}
+            onConfirm={() => { setConfirmingPush(null); void handlePush(); }}
+          />
+          <BulkPushConfirm
+            open={confirmingPush === "repair"}
+            title="Push repair prices to ServiceTitan?"
+            summary={`${tenants.find(t => t.id === selectedTenantId)?.name ?? "Selected tenant"} · ${selectedRepairCategories.size} ${selectedRepairCategories.size === 1 ? "category" : "categories"}`}
+            onCancel={() => setConfirmingPush(null)}
+            onConfirm={() => { setConfirmingPush(null); void handleRepairPush(); }}
+          />
+
           <Dialog open={taxRegionDialogOpen} onOpenChange={setTaxRegionDialogOpen}>
             <DialogContent className="max-w-sm">
               <DialogHeader>
@@ -2131,7 +2148,7 @@ export default function PushToServiceTitan() {
                       </p>
                     </div>
                     <Button 
-                      onClick={handlePush}
+                      onClick={() => setConfirmingPush("install")}
                       disabled={!selectedTenantId || selectedCategories.size === 0 || isPushing || !systemValidation.valid}
                       className="gap-2"
                       data-testid="button-push-to-servicetitan"
@@ -2633,7 +2650,7 @@ export default function PushToServiceTitan() {
                         </p>
                       </div>
                       <Button
-                        onClick={handleRepairPush}
+                        onClick={() => setConfirmingPush("repair")}
                         disabled={!selectedTenantId || selectedRepairCategories.size === 0 || isRepairPushing || !repairUpdateValidation.valid}
                         className="gap-2"
                         data-testid="button-push-repairs-to-servicetitan"
