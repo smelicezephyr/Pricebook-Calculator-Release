@@ -28,7 +28,8 @@ import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, Command
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { BulkPushConfirm } from "@/components/BulkPushConfirm";
-import { requestTaskCreation } from "@/lib/createTask";
+import { describeCreation, requestImageUpload, requestTaskCreation, type ImageResult } from "@/lib/createTask";
+import { CreationNotice, type Notice } from "@/components/CreationNotice";
 import { useLocation } from "wouter";
 import { useToast } from "@/hooks/use-toast";
 import { cn } from "@/lib/utils";
@@ -385,6 +386,8 @@ export default function PushToServiceTitan() {
   const [repairImage, setRepairImage] = useState<File | null>(null);
   const [repairImagePreview, setRepairImagePreview] = useState<string | null>(null);
   const [isCreatingRepair, setIsCreatingRepair] = useState(false);
+  const [taskNotice, setTaskNotice] = useState<Notice | null>(null);
+  const [repairNotice, setRepairNotice] = useState<Notice | null>(null);
   const [repairCategorySelectOpen, setRepairCategorySelectOpen] = useState(false);
 
   // Calculate price and metrics for new task using shared pricing engine (M&E and GM modes)
@@ -678,6 +681,7 @@ export default function PushToServiceTitan() {
       return;
     }
 
+    setTaskNotice(null);
     setIsCreatingTask(true);
     setNewTaskCodeError(null); // Clear previous error
     try {
@@ -715,6 +719,7 @@ export default function PushToServiceTitan() {
       const creation = await requestTaskCreation(`/api/servicetitan/${selectedTenantId}/services`, serviceData);
       if (!creation.ok) {
         if (creation.unconfirmed) {
+          setTaskNotice({ title: "Creation not confirmed", description: creation.message, blocks: true });
           toast({ title: "Creation not confirmed", description: creation.message, variant: "destructive", duration: 60000 });
           return;
         }
@@ -734,54 +739,33 @@ export default function PushToServiceTitan() {
       }
 
       const createdService = creation.task;
+      let image: ImageResult = { outcome: "none" };
 
       if (newTaskImage) {
         try {
-          const reader = new FileReader();
-          const imageData = await new Promise<string>((resolve, reject) => {
-            reader.onloadend = () => {
-              const base64 = (reader.result as string).split(',')[1];
-              resolve(base64);
-            };
-            reader.onerror = reject;
-            reader.readAsDataURL(newTaskImage);
+          const imageData = (await readFileAsDataUrl(newTaskImage)).split(',')[1];
+          image = await requestImageUpload(`/api/servicetitan/${selectedTenantId}/services/${createdService.id}/image`, {
+            imageData,
+            filename: newTaskImage.name,
+            mimeType: newTaskImage.type,
+            creationToken: createdService.imageUploadToken,
           });
-
-          const imageResponse = await fetch(`/api/servicetitan/${selectedTenantId}/services/${createdService.id}/image`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              imageData,
-              filename: newTaskImage.name,
-              mimeType: newTaskImage.type,
-            }),
-          });
-          if (!imageResponse.ok) {
-            const error = await imageResponse.json().catch(() => ({}));
-            throw new Error(error.message || "ServiceTitan rejected the image upload.");
-          }
-        } catch (imgErr) {
-          console.error("Failed to upload image:", imgErr);
-          toast({
-            title: "Task Created",
-            description: "Task was created but image upload failed. You can add the image in ServiceTitan.",
-          });
+        } catch {
+          // The file couldn't be read, so nothing was sent.
+          image = { outcome: "not_attached" };
         }
       }
 
-      if (createdService.historyRecorded === false) {
-        toast({
-          title: "Created in ServiceTitan, not saved to Push History",
-          description: `Task "${newTaskName}" now exists in ServiceTitan at $${newTaskCalculatedPrice.toFixed(2)}. Do not create it again. Only the local history entry is missing.`,
-          variant: "destructive",
-          duration: 60000,
-        });
-      } else {
-        toast({
-          title: "Success",
-          description: `Task "${newTaskName}" created successfully with price $${newTaskCalculatedPrice.toFixed(2)}`,
-        });
-      }
+      const summary = describeCreation({
+        label: "Task", name: newTaskName, price: newTaskCalculatedPrice,
+        historyRecorded: createdService.historyRecorded !== false, image,
+      });
+      setTaskNotice(summary.warning ? { title: summary.title, description: summary.description, blocks: false } : null);
+      toast({
+        title: summary.title,
+        description: summary.description,
+        ...(summary.warning ? { variant: "destructive" as const, duration: 60000 } : {}),
+      });
 
       resetNewTaskForm();
     } catch (err: any) {
@@ -875,6 +859,7 @@ export default function PushToServiceTitan() {
       return;
     }
 
+    setRepairNotice(null);
     setIsCreatingRepair(true);
     setRepairCodeError(null); // Clear previous error
     try {
@@ -912,6 +897,7 @@ export default function PushToServiceTitan() {
       const creation = await requestTaskCreation(`/api/servicetitan/${selectedTenantId}/services`, serviceData);
       if (!creation.ok) {
         if (creation.unconfirmed) {
+          setRepairNotice({ title: "Creation not confirmed", description: creation.message, blocks: true });
           toast({ title: "Creation not confirmed", description: creation.message, variant: "destructive", duration: 60000 });
           return;
         }
@@ -931,54 +917,33 @@ export default function PushToServiceTitan() {
       }
 
       const createdService = creation.task;
+      let image: ImageResult = { outcome: "none" };
 
       if (repairImage) {
         try {
-          const reader = new FileReader();
-          const imageData = await new Promise<string>((resolve, reject) => {
-            reader.onloadend = () => {
-              const base64 = (reader.result as string).split(',')[1];
-              resolve(base64);
-            };
-            reader.onerror = reject;
-            reader.readAsDataURL(repairImage);
+          const imageData = (await readFileAsDataUrl(repairImage)).split(',')[1];
+          image = await requestImageUpload(`/api/servicetitan/${selectedTenantId}/services/${createdService.id}/image`, {
+            imageData,
+            filename: repairImage.name,
+            mimeType: repairImage.type,
+            creationToken: createdService.imageUploadToken,
           });
-
-          const imageResponse = await fetch(`/api/servicetitan/${selectedTenantId}/services/${createdService.id}/image`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              imageData,
-              filename: repairImage.name,
-              mimeType: repairImage.type,
-            }),
-          });
-          if (!imageResponse.ok) {
-            const error = await imageResponse.json().catch(() => ({}));
-            throw new Error(error.message || "ServiceTitan rejected the image upload.");
-          }
-        } catch (imgErr) {
-          console.error("Failed to upload image:", imgErr);
-          toast({
-            title: "Repair Task Created",
-            description: "Task was created but image upload failed. You can add the image in ServiceTitan.",
-          });
+        } catch {
+          // The file couldn't be read, so nothing was sent.
+          image = { outcome: "not_attached" };
         }
       }
 
-      if (createdService.historyRecorded === false) {
-        toast({
-          title: "Created in ServiceTitan, not saved to Push History",
-          description: `Repair task "${repairName}" now exists in ServiceTitan at $${repairCalculatedPrice.toFixed(2)}. Do not create it again. Only the local history entry is missing.`,
-          variant: "destructive",
-          duration: 60000,
-        });
-      } else {
-        toast({
-          title: "Success",
-          description: `Repair task "${repairName}" created successfully with price $${repairCalculatedPrice.toFixed(2)}`,
-        });
-      }
+      const summary = describeCreation({
+        label: "Repair task", name: repairName, price: repairCalculatedPrice,
+        historyRecorded: createdService.historyRecorded !== false, image,
+      });
+      setRepairNotice(summary.warning ? { title: summary.title, description: summary.description, blocks: false } : null);
+      toast({
+        title: summary.title,
+        description: summary.description,
+        ...(summary.warning ? { variant: "destructive" as const, duration: 60000 } : {}),
+      });
 
       resetRepairForm();
     } catch (err: any) {
@@ -3236,11 +3201,13 @@ export default function PushToServiceTitan() {
                       </div>
                     </div>
 
+                    <CreationNotice notice={taskNotice} onDismiss={() => setTaskNotice(null)} />
+
                     {/* Submit Button */}
                     <div className="flex justify-end pt-4 border-t">
                       <Button
                         onClick={handleCreateTask}
-                        disabled={isCreatingTask || !newTaskCode || !newTaskName || !newTaskCategoryId}
+                        disabled={isCreatingTask || !!taskNotice?.blocks || !newTaskCode || !newTaskName || !newTaskCategoryId}
                         className="gap-2"
                         data-testid="button-create-task"
                       >
@@ -3782,11 +3749,13 @@ export default function PushToServiceTitan() {
                       </div>
                     </div>
 
+                    <CreationNotice notice={repairNotice} onDismiss={() => setRepairNotice(null)} />
+
                     {/* Submit Button */}
                     <div className="flex justify-end pt-4 border-t">
                       <Button
                         onClick={handleCreateRepair}
-                        disabled={isCreatingRepair || !repairCode || !repairName || !repairCategoryId}
+                        disabled={isCreatingRepair || !!repairNotice?.blocks || !repairCode || !repairName || !repairCategoryId}
                         className="gap-2"
                         data-testid="button-create-repair-task"
                       >
