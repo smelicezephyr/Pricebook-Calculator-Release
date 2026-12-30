@@ -1,5 +1,13 @@
 import { storage } from "./storage";
 import {
+  authorizeExecution,
+  auditRefusal,
+  readExecutionSnapshot,
+  type ExecutionRefusal,
+  type ExecutionSnapshot,
+  type ValidationStage,
+} from "./pushAuthorization";
+import {
   ServiceTitanAPI,
   ServiceTitanMetricsCollector,
   type ServiceTitanAPIOptions,
@@ -11,7 +19,7 @@ import {
   DEFAULT_LEASE_DURATION_MS,
   type ClaimedPushJob,
 } from "./pushQueue";
-import type { PushHistory, Tenant } from "@shared/schema";
+import type { PushHistory, ServiceTitanTenant, Tenant } from "@shared/schema";
 import {
   PRICING_FORMULA_VERSION,
   calculateSystemPrice,
@@ -122,6 +130,8 @@ export interface PushExecutionHooks {
   apiOptions?: Omit<ServiceTitanAPIOptions, "metrics" | "signal">;
   queueWaitDurationMs?: number;
   checkCancelled?: () => Promise<boolean>;
+  /** Asked before the first and every later write batch. False sends nothing further. */
+  authorizeWrites?: () => Promise<boolean>;
   onExternalWritesStart?: () => Promise<void>;
   onBatchPersist?: (snapshot: {
     processedCount: number;
@@ -433,10 +443,6 @@ async function executeUpdatesWithAdaptiveConcurrency(params: {
   let batchCount = 0;
   let wasCancelled = false;
 
-  if (pendingUpdates.length > 0 && hooks?.onExternalWritesStart) {
-    await hooks.onExternalWritesStart();
-  }
-
   pushProgressEmitter.startPhase(tenantId, "updating");
   emitProgress(
     tenantId,
@@ -447,12 +453,21 @@ async function executeUpdatesWithAdaptiveConcurrency(params: {
   );
 
   let cursor = 0;
+  let writesStarted = false;
   while (cursor < pendingUpdates.length) {
     if (await checkCancelled()) {
       wasCancelled = true;
       results.cancelledCount = pendingUpdates.length - cursor;
       break;
     }
+
+    if (hooks?.authorizeWrites && !(await hooks.authorizeWrites())) {
+      wasCancelled = true;
+      results.cancelledCount = pendingUpdates.length - cursor;
+      break;
+    }
+    if (!writesStarted && hooks?.onExternalWritesStart) await hooks.onExternalWritesStart();
+    writesStarted = true;
 
     const batchSize = currentConcurrency;
     const batch = pendingUpdates.slice(cursor, cursor + batchSize);
@@ -1273,23 +1288,22 @@ export async function processRepairPush(
 
 // ─── Durable Queue Execution ──────────────────────────────────────────────────
 
-/** Legacy in-memory fallback map; durable job_params column on push_history is authoritative. */
-export const pendingPushExtras = new Map<number, { skipZeroEquipment: boolean; zeroEquipmentSetZeroPrice: boolean }>();
-
-function parseJobParams(historyItem: PushHistory): PersistedJobParams {
-  if (historyItem.jobParams) {
-    try {
-      return JSON.parse(historyItem.jobParams) as PersistedJobParams;
-    } catch {
-      // fall through
-    }
-  }
-  const fallback = pendingPushExtras.get(historyItem.id);
-  return {
-    skipZeroEquipment: fallback?.skipZeroEquipment ?? historyItem.skipZeroEquipment ?? false,
-    zeroEquipmentSetZeroPrice: fallback?.zeroEquipmentSetZeroPrice ?? false,
-    skipNoMaterials: fallback?.skipZeroEquipment ?? historyItem.skipZeroEquipment ?? false,
-  };
+async function failWithoutChanges(job: ClaimedPushJob, record: PushHistory, refusal: ExecutionRefusal, stage: ValidationStage): Promise<void> {
+  if (!(await pushQueue.verifyLeaseOwnership(job.id, job.workerId))) return;
+  const message = `Operation stopped before any changes. ${refusal.message} No changes were made in ServiceTitan. Review it and submit the push again.`;
+  await auditRefusal("push.execution_refused", refusal, {
+    stage, historyId: job.id, workspaceId: record.workspaceId, tenantRecordId: record.tenantId,
+    userId: record.pushedByUserId, operation: record.pushType,
+  });
+  await storage.updatePushHistory(job.id, {
+    status: "failed",
+    completedAt: new Date(),
+    workerId: null,
+    leaseExpiresAt: null,
+    errorCount: 1,
+    errorMessages: JSON.stringify([message]),
+  });
+  emitProgress(record.tenantId, "error", message, 0, 0);
 }
 
 export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> {
@@ -1300,22 +1314,25 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
     return;
   }
 
-  const tenant = await storage.getTenantWithCredentials(
-    historyItem.tenantId,
-    historyItem.workspaceId ?? undefined,
-  );
-  if (!tenant) {
-    console.log(`[PushQueue] Tenant ${historyItem.tenantId} not found for history ${historyId}`);
-    await storage.updatePushHistory(historyId, {
-      status: "failed",
-      completedAt: new Date(),
-      workerId: null,
-      leaseExpiresAt: null,
-      errorMessages: JSON.stringify(["Tenant not found"]),
-      errorCount: 1,
-    });
-    return;
+  // Checked on claim (and so again whenever a job is reclaimed or requeued), before credentials are loaded.
+  const claimStage: ValidationStage = job.attemptCount > 1 ? "reclaim" : "claim";
+  const denied = await authorizeExecution(historyItem);
+  if (denied) return failWithoutChanges(job, historyItem, denied, claimStage);
+  const { snapshot, params: persistedParams } = readExecutionSnapshot(historyItem)! as { snapshot: ExecutionSnapshot; params: PersistedJobParams };
+
+  let tenant: ServiceTitanTenant | undefined;
+  try {
+    tenant = await storage.getTenantWithCredentials(historyItem.tenantId, snapshot.workspaceId);
+  } catch {
+    tenant = undefined;
   }
+  if (!tenant) {
+    return failWithoutChanges(job, historyItem,
+      { code: "tenant_unavailable", message: "The ServiceTitan connection or its credentials are not available." }, "before_requests");
+  }
+  // The loaded connection is the one every request uses, so it is checked itself.
+  const redirected = await authorizeExecution(historyItem, tenant);
+  if (redirected) return failWithoutChanges(job, historyItem, redirected, "before_requests");
 
   const createdMs = historyItem.createdAt ? new Date(historyItem.createdAt).getTime() : Date.now();
   const startedMs = historyItem.startedAt ? new Date(historyItem.startedAt).getTime() : Date.now();
@@ -1341,12 +1358,27 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
   }
 
   const categoryIds: number[] = JSON.parse(historyItem.categoryIds || "[]");
-  const persistedParams = parseJobParams(historyItem);
+
+  let stopped: (ExecutionRefusal & { stage: ValidationStage }) | null = null;
+  const stillAuthorized = async (stage: ValidationStage) => {
+    if (!stopped) {
+      const refusal = await authorizeExecution(historyItem, tenant);
+      if (refusal) stopped = { ...refusal, stage };
+    }
+    return stopped;
+  };
 
   const hooks: PushExecutionHooks = {
     queueWaitDurationMs,
     checkCancelled: async () => leaseLost || (await pushQueue.isCancellationRequestedInDb(historyId)),
     onExternalWritesStart: () => pushQueue.markExternalWritesStarted(historyId),
+    authorizeWrites: async () => !(await stillAuthorized("before_write_batch")),
+    apiOptions: {
+      // A local test endpoint may listen on a new port since submission; its environment was verified above.
+      baseUrl: snapshot.environment === "synthetic" ? undefined : snapshot.apiBaseUrl,
+      authUrl: snapshot.environment === "synthetic" ? undefined : snapshot.authUrl,
+      beforeWriteRetry: () => stillAuthorized("before_write_retry"),
+    },
     onBatchPersist: async (snapshot) => {
       const stillOwned = await pushQueue.renewLease(historyId, job.workerId, DEFAULT_LEASE_DURATION_MS);
       if (!stillOwned) {
@@ -1384,8 +1416,8 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
     const isRepairPush = historyItem.pushType === "update_repair";
 
     const reservationAttempt = await acquireExternalTenantReservation({
-      externalTenantId: tenant.tenantId,
-      environment: (tenant as any).isIntegration ? "integration" : "production",
+      externalTenantId: snapshot.externalTenantId,
+      environment: snapshot.environment === "integration" ? "integration" : "production",
       operationType: isRepairPush ? "bulk_repair_push" : "bulk_system_push",
       operationId: `push-${historyId}`,
       workspaceId: historyItem.workspaceId ?? tenant.workspaceId ?? null,
@@ -1426,6 +1458,15 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
       }
       externalWritesDispatched = true;
       if (origOnExternalWritesStart) await origOnExternalWritesStart();
+    };
+    const origAuthorizeWrites = hooks.authorizeWrites!;
+    hooks.authorizeWrites = async () => {
+      // Later batches also need the hold on the external tenant; another operation may otherwise be writing to it.
+      if (externalWritesDispatched && !(await renewExternalTenantReservation(externalTenantKey, ownerToken, DEFAULT_LEASE_DURATION_MS))) {
+        stopped ??= { code: "authorization_unavailable", message: "The exclusive hold on this ServiceTitan tenant was lost.", stage: "before_write_batch" };
+        return false;
+      }
+      return origAuthorizeWrites();
     };
     const origOnBatchPersist = hooks.onBatchPersist;
     hooks.onBatchPersist = async (snapshot) => {
@@ -1476,7 +1517,7 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
             concurrency: persistedParams.concurrency,
             adaptiveConcurrency: persistedParams.adaptiveConcurrency ?? true,
           },
-          tenant,
+          tenant!,
           hooks,
         )
       : await processPush(
@@ -1521,16 +1562,32 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
           hooks,
         );
 
-    pendingPushExtras.delete(historyId);
-
     // Lease ownership fence: if another worker reclaimed or recovery failed this job, do not overwrite DB state
     if (leaseLost || !(await pushQueue.verifyLeaseOwnership(historyId, job.workerId))) {
       console.warn(`[PushQueue] Skipping final status write for history ${historyId}; worker ${job.workerId} no longer owns lease.`);
       return;
     }
 
-    const finalStatus: "completed" | "cancelled" = results.cancelled ? "cancelled" : "completed";
+    // A refusal part-way is reported as stopped, never as a full success.
+    const halted = stopped as (ExecutionRefusal & { stage: ValidationStage }) | null;
+    const attempted = results.updated + results.failed + results.ambiguous;
+    let finalStatus: "completed" | "cancelled" | "failed" = results.cancelled || halted ? "cancelled" : "completed";
+    if (halted) {
+      const planned = attempted + results.cancelledCount;
+      if (attempted === 0) finalStatus = "failed";
+      results.errors.unshift(attempted === 0
+        ? `Operation stopped before any changes. ${halted.message} No changes were made in ServiceTitan. Review it and submit the push again.`
+        : `Operation stopped after partial completion. ${halted.message} Stopped after ${results.updated} of ${planned} price updates; the rest were not sent.${
+          results.ambiguous > 0 ? ` Reconciliation required: ${results.ambiguous} update(s) have an unknown outcome. Check them in ServiceTitan.` : ""}`);
+    }
 
+    if (halted) {
+      await auditRefusal(attempted === 0 ? "push.execution_refused" : "push.execution_stopped", halted, {
+        stage: halted.stage, historyId, workspaceId: historyItem.workspaceId, tenantRecordId: historyItem.tenantId,
+        userId: historyItem.pushedByUserId, operation: historyItem.pushType,
+        confirmed: results.updated, attempted, uncertain: results.ambiguous,
+      });
+    }
     await storage.updatePushHistory(historyId, {
       status: finalStatus,
       completedAt: new Date(),
@@ -1553,6 +1610,10 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
         `Push ${historyId} finished with ${results.ambiguous} ambiguous external update(s).`,
       );
     }
+    if (halted) {
+      emitProgress(historyItem.tenantId, "cancelled", results.errors[0], results.updated, attempted + results.cancelledCount);
+    }
+    if (finalStatus === "failed") return;
 
     // Completion email (fire-and-forget). Recipients are resolved for this workspace and tenant at dispatch.
     void sendPushCompleteNotification({

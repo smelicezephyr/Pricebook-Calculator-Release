@@ -1,0 +1,470 @@
+/**
+ * Destination binding and execution-time authorization for queued bulk repricing (6G.12F.6C.1A.8B): F6 and F10.
+ *
+ * Jobs are submitted through the real routes, held in the queue, then run by the real worker after something
+ * changes. ServiceTitan is an in-process fake installed over fetch. Synthetic data, disposable database.
+ */
+process.env.SESSION_SECRET = "synthetic-execution-authorization-secret-0123456789";
+
+import test, { mock } from "node:test";
+import assert from "node:assert/strict";
+import express from "express";
+import { createServer } from "node:http";
+import { pool } from "./db";
+
+const { storage } = await import("./storage");
+const { initializeBillingFoundation } = await import("./billingState");
+const { pricingMode } = await import("./billingEnvironment");
+const { registerRoutes } = await import("./routes");
+const { encryptCredential } = await import("./credentialEncryption");
+const { pushQueue } = await import("./pushQueue");
+
+// ── Fake ServiceTitan ─────────────────────────────────────────────────────
+interface Call_ { method: string; tenant: string; host: string; path: string }
+const fake = {
+  requests: [] as Call_[],
+  prices: new Map<number, number>(),
+  intercept: undefined as undefined | ((method: string, path: string) => Promise<Response | void> | Response | void),
+};
+const writes = () => fake.requests.filter((r) => r.method !== "GET");
+const realFetch = globalThis.fetch;
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const service = (id: number) => ({
+  id, code: `S-${id}`, displayName: `Service ${id}`, price: fake.prices.get(id), cost: 0, hours: 1,
+  categories: [{ id: 1 }], serviceMaterials: [{ skuId: 1, quantity: 1 }], serviceEquipment: [],
+});
+globalThis.fetch = (async (input: any, init: any = {}) => {
+  const url = new URL(String(input));
+  if (url.hostname === "127.0.0.1") return realFetch(input, init);
+  assert.ok(url.hostname.endsWith("servicetitan.io"), `unexpected external host ${url.hostname}`);
+  if (url.hostname.startsWith("auth")) return json({ access_token: "synthetic-access-token", expires_in: 900 });
+  const method = init.method ?? "GET";
+  const tenant = url.pathname.match(/tenant\/([^/]+)/)?.[1] ?? "";
+  const path = url.pathname.replace(/^.*tenant\/[^/]+/, "");
+  fake.requests.push({ method, tenant, host: url.hostname, path });
+  const override = await fake.intercept?.(method, path);
+  if (override) return override;
+  const one = path.match(/^\/services\/(\d+)$/);
+  if (method === "PATCH" && one) {
+    const body = JSON.parse(init.body);
+    fake.prices.set(Number(one[1]), body.price);
+    return json(service(Number(one[1])));
+  }
+  if (one) return json(service(Number(one[1])));
+  const data = path === "/services" ? [...fake.prices.keys()].map(service)
+    : path === "/materials" ? [{ id: 1, cost: 100 }]
+    : path === "/categories" ? [{ id: 1, name: "Synthetic", active: true }]
+    : [];
+  return json({ data, hasMore: false, page: 1 });
+}) as typeof fetch;
+
+// ── Data and application ──────────────────────────────────────────────────
+interface World { workspaceId: number; ownerId: number; memberId: number; tenantId: number; external: string }
+let sequence = 0;
+let current: World;
+
+async function world(): Promise<World> {
+  const tag = `exa-${++sequence}`;
+  const user = async (name: string) => (await pool.query("INSERT INTO users (name, email, role, push_permission) VALUES ($1, $2, 'user', 'none') RETURNING id",
+    [name, `${name}@example.invalid`])).rows[0].id as number;
+  const ownerId = await user(`${tag}-owner`), memberId = await user(`${tag}-member`);
+  const workspaceId = (await pool.query(
+    "INSERT INTO workspaces (owner_user_id, name, onboarding_status, service_titan_app_key_encrypted) VALUES ($1, $2, 'complete', $3) RETURNING id",
+    [ownerId, tag, encryptCredential("synthetic-app-key")])).rows[0].id;
+  await pool.query("INSERT INTO workspace_memberships (workspace_id, user_id, role, app_role, push_permission) VALUES ($1, $2, 'owner', 'admin', 'both'), ($1, $3, 'member', 'user', 'both')",
+    [workspaceId, ownerId, memberId]);
+  const external = `66${1000 + sequence}`;
+  const tenantId = (await pool.query(
+    `INSERT INTO tenants (workspace_id, name, tenant_id, client_id, client_secret_encrypted, client_secret, app_key)
+     VALUES ($1, $2, $3, $4, $5, '', '') RETURNING id`,
+    [workspaceId, tag, external, `client-${tag}`, encryptCredential("synthetic-client-secret")])).rows[0].id;
+  await pool.query("INSERT INTO user_tenant_access (user_id, tenant_id) VALUES ($1, $2)", [memberId, tenantId]);
+  await pool.query(
+    `INSERT INTO billing_workspace_subscriptions (workspace_id, plan_id, status, stripe_mode, stripe_verified_at, paid_through, contracted_pricing)
+     VALUES ($1, 'growth', 'active', $2, now(), now() + interval '1 day', $3)`,
+    [workspaceId, pricingMode(), JSON.stringify({ includedSeats: 50, includedTenants: 5 })]);
+  await storage.getSettings(workspaceId);
+  await pool.query("UPDATE settings SET gross_margin_min_percent = 0 WHERE workspace_id = $1", [workspaceId]);
+  fake.requests = [];
+  fake.intercept = undefined;
+  fake.prices = new Map([[101, 10], [102, 10], [103, 10]]);
+  return (current = { workspaceId, ownerId, memberId, tenantId, external });
+}
+
+type As = "member" | "owner";
+type Call = (method: string, path: string, body?: unknown, as?: As) => Promise<{ status: number; body: any }>;
+let call: Call;
+let server: ReturnType<typeof createServer>;
+
+test.before(async () => {
+  await initializeBillingFoundation();
+  const app = express();
+  app.use(express.json());
+  app.use((req: any, _res, next) => {
+    const owner = req.get("x-test-as") === "owner";
+    req.isAuthenticated = () => true;
+    req.user = { id: owner ? current.ownerId : current.memberId, name: "synthetic", role: owner ? "admin" : "user", pushPermission: "both", platformRole: "none" };
+    req.workspace = { id: current.workspaceId, ownerUserId: current.ownerId };
+    req.entitlements = { administratorExempt: false, hasAccess: true, features: { bulkRepricing: true, controlledRollback: true, pricebookItemLimit: null } };
+    next();
+  });
+  server = createServer(app);
+  await registerRoutes(server, app);
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(server.address() as any).port}`;
+  call = async (method, path, body, as = "member") => {
+    const res = await realFetch(`${base}/api/${path}`, {
+      method, body: body === undefined ? undefined : JSON.stringify(body),
+      headers: { "content-type": "application/json", "x-test-as": as },
+    });
+    const text = await res.text();
+    return { status: res.status, body: text.startsWith("{") || text.startsWith("[") ? JSON.parse(text) : text || null };
+  };
+});
+test.after(async () => {
+  server.closeAllConnections();
+  await new Promise<void>((r) => server.close(() => r()));
+  globalThis.fetch = realFetch;
+  await pool.end();
+});
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function until(check: () => Promise<boolean> | boolean, what: string, ms = 20_000) {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(25)) if (await check()) return;
+  assert.fail(`timed out waiting for ${what}`);
+}
+const history = async (id: number) => (await pool.query("SELECT * FROM push_history WHERE id = $1", [id])).rows[0];
+const audits = async (historyId: number) => (await pool.query(
+  "SELECT action, actor_user_id, workspace_id, details, outcome, created_at FROM platform_audit_logs WHERE action LIKE 'push.execution%' AND details->>'historyId' = $1 ORDER BY id",
+  [String(historyId)])).rows;
+async function finished(id: number) {
+  await until(async () => ["completed", "failed", "cancelled"].includes((await history(id)).status), `push ${id}`);
+  await until(async () => (await pool.query("SELECT 1 FROM external_tenant_reservations WHERE operation_id = $1 AND status = 'active'", [`push-${id}`])).rowCount === 0, "release");
+  return history(id);
+}
+
+const KINDS = [
+  { kind: "installation", route: "push", operation: "bulk_system_reprice" },
+  { kind: "repair", route: "push-repair", operation: "bulk_repair_reprice" },
+] as const;
+type Kind = (typeof KINDS)[number];
+const pushBody = (over: object = {}) => ({ categoryIds: [1], calculationMode: "gm", targetGmPercent: 40, laborMode: "percent", salesTaxPercent: 0, ...over });
+
+/** Submits through the real route but leaves the job in the queue. */
+async function queue(k: Kind, over: object = {}, as: As = "member"): Promise<number> {
+  const hold = mock.method(pushQueue, "triggerDrain", async () => {});
+  try {
+    const res = await call("POST", `servicetitan/${current.tenantId}/${k.route}`, pushBody(over), as);
+    assert.ok([200, 202].includes(res.status), JSON.stringify(res.body));
+    return res.body.historyId;
+  } finally {
+    hold.mock.restore();
+  }
+}
+async function run(id: number) {
+  await pushQueue.triggerDrain();
+  return finished(id);
+}
+const sql = (text: string, values: unknown[]) => async () => { await pool.query(text, values); };
+
+/** A refusal before execution: nothing sent to ServiceTitan at all, explained and audited. */
+async function assertRefused(id: number, code: string, message: RegExp) {
+  const end = await run(id);
+  assert.equal(end.status, "failed");
+  assert.equal(end.updated_count, 0);
+  assert.equal(end.external_writes_started, false);
+  assert.deepEqual(fake.requests, [], "no provider request of any kind");
+  assert.match(end.error_messages, message);
+  assert.match(end.error_messages, /No changes were made in ServiceTitan/);
+  const [entry, ...more] = await audits(id);
+  assert.equal(more.length, 0);
+  assert.equal(entry.action, "push.execution_refused");
+  assert.equal(entry.outcome, "denied");
+  assert.equal(entry.details.code, code);
+  assert.ok(entry.details.stage && entry.details.tenantId && entry.details.operation && entry.created_at);
+  assert.deepEqual([entry.details.confirmed, entry.details.attempted, entry.details.uncertain], [0, 0, 0]);
+}
+
+/** The connection form always sends the whole connection. */
+const edit = (w: World, changes: object) => ({ name: "Synthetic", tenantId: w.external, clientId: "", clientSecret: "", ...changes });
+
+// ── Valid execution and the snapshot ──────────────────────────────────────
+for (const k of KINDS) {
+  test(`${k.kind}: an authorized push runs against the submitted destination with a server-made snapshot`, async () => {
+    const w = await world();
+    const forged = { execution: { workspaceId: 1, externalTenantId: "1" }, workspaceId: 1, externalTenantId: "1", environment: "integration", initiatingUserId: 1 };
+    const id = await queue(k, forged);
+    const params = JSON.parse((await history(id)).job_params);
+    const { pricingDigest, submittedAt, ...snapshot } = params.execution;
+    assert.deepEqual(snapshot, {
+      version: 1, workspaceId: w.workspaceId, tenantRecordId: w.tenantId, externalTenantId: w.external, environment: "production",
+      apiBaseUrl: "https://api.servicetitan.io", authUrl: "https://auth.servicetitan.io/connect/token",
+      initiatingUserId: w.memberId, operation: k.operation, formulaVersion: params.formulaVersion, subscriptionExemption: false,
+    });
+    assert.match(pricingDigest, /^[0-9a-f]{64}$/);
+    assert.ok(!Number.isNaN(Date.parse(submittedAt)));
+    const end = await run(id);
+    assert.equal(end.status, "completed", end.error_messages);
+    assert.equal(end.updated_count, 3);
+    assert.equal(writes().length, 3);
+    assert.deepEqual([...new Set(fake.requests.map((r) => `${r.host} ${r.tenant}`))], [`api.servicetitan.io ${w.external}`]);
+    assert.equal((await audits(id)).length, 0);
+    const listed = (await call("GET", "push-history", undefined, "owner")).body.find((i: any) => i.id === id);
+    assert.equal(JSON.parse(listed.jobParams).execution, undefined, "snapshot is not sent to the browser");
+    assert.equal(JSON.parse((await call("GET", `push-history/${id}`, undefined, "owner")).body.jobParams).execution, undefined);
+  });
+}
+
+// ── Changes while queued ──────────────────────────────────────────────────
+const patchSnapshot = (id: number, patch: object) => pool.query(
+  "UPDATE push_history SET job_params = jsonb_set(job_params::jsonb, '{execution}', (job_params::jsonb->'execution') || $2::jsonb)::text WHERE id = $1",
+  [id, JSON.stringify(patch)]);
+const otherWorkspace = async () => (await pool.query("INSERT INTO workspaces (owner_user_id, name) VALUES ($1, 'other') RETURNING id", [current.ownerId])).rows[0].id;
+const member = (set: string) => sql(`UPDATE workspace_memberships SET ${set} WHERE workspace_id = $1 AND user_id = $2`, [current.workspaceId, current.memberId]);
+const subscription = (set: string) => sql(`UPDATE billing_workspace_subscriptions SET ${set} WHERE workspace_id = $1`, [current.workspaceId]);
+
+const QUEUED_CHANGES: Array<[string, string, RegExp, (id: number) => Promise<unknown>]> = [
+  ["external tenant ID changed", "destination_changed", /destination changed/i, () => sql("UPDATE tenants SET tenant_id = '88880001' WHERE id = $1", [current.tenantId])()],
+  ["authorized for integration, now production", "destination_changed", /destination changed/i,
+    (id) => patchSnapshot(id, { environment: "integration", apiBaseUrl: "https://api-integration.servicetitan.io", authUrl: "https://auth-integration.servicetitan.io/connect/token" })],
+  ["tenant moved to another workspace", "tenant_unavailable", /connection is no longer available/i,
+    async () => pool.query("UPDATE tenants SET workspace_id = $2 WHERE id = $1", [current.tenantId, await otherWorkspace()])],
+  ["tenant deleted", "tenant_unavailable", /connection is no longer available/i, () => sql("DELETE FROM tenants WHERE id = $1", [current.tenantId])()],
+  ["tenant deactivated", "tenant_unavailable", /connection is no longer available/i, () => sql("UPDATE tenants SET is_active = false WHERE id = $1", [current.tenantId])()],
+  ["user removed from workspace", "workspace_access_removed", /workspace access.*removed/i,
+    () => sql("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", [current.workspaceId, current.memberId])()],
+  ["user suspended", "account_unavailable", /account.*not active/i, () => sql("UPDATE users SET app_status = 'suspended' WHERE id = $1", [current.memberId])()],
+  ["user suspended, platform administrator", "account_unavailable", /account.*not active/i,
+    () => sql("UPDATE users SET app_status = 'suspended', platform_role = 'super_admin' WHERE id = $1", [current.memberId])()],
+  ["platform administrator without membership", "workspace_access_removed", /workspace access.*removed/i, async () => {
+    await pool.query("UPDATE users SET platform_role = 'super_admin', role = 'admin', push_permission = 'both' WHERE id = $1", [current.memberId]);
+    await pool.query("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", [current.workspaceId, current.memberId]);
+  }],
+  ["workspace suspended", "workspace_unavailable", /workspace is not active/i, () => sql("UPDATE workspaces SET status = 'suspended' WHERE id = $1", [current.workspaceId])()],
+  ["tenant assignment revoked", "tenant_access_removed", /tenant access.*removed/i, () => sql("DELETE FROM user_tenant_access WHERE user_id = $1", [current.memberId])()],
+  ["permission changed to add-only", "permission_removed", /push permission.*removed/i, () => member("push_permission = 'add_new_only'")()],
+  ["permission changed to none", "permission_removed", /push permission.*removed/i, () => member("push_permission = 'none'")()],
+  // The account-wide role and permission are generous here: they must not be used instead of the workspace's.
+  ["role downgraded", "permission_removed", /push permission.*removed/i, async () => {
+    await member("app_role = 'everyone'")();
+    await pool.query("UPDATE users SET role = 'admin', push_permission = 'both' WHERE id = $1", [current.memberId]);
+  }],
+  ["plan no longer includes bulk repricing", "subscription_ineligible", /subscription no longer permits/i, () => subscription("plan_id = 'starter'")()],
+  ["workspace coverage lapsed", "subscription_ineligible", /subscription no longer permits/i, () => subscription("paid_through = now() - interval '1 minute'")()],
+  ["minimum margin raised", "financial_policy_changed", /minimum gross margin/i,
+    () => sql("UPDATE settings SET gross_margin_min_percent = 50 WHERE workspace_id = $1", [current.workspaceId])()],
+  ["execution snapshot missing", "snapshot_incomplete", /information is incomplete/i,
+    (id) => pool.query("UPDATE push_history SET job_params = (job_params::jsonb - 'execution')::text WHERE id = $1", [id])],
+  ["job parameters malformed", "snapshot_incomplete", /information is incomplete/i, (id) => pool.query("UPDATE push_history SET job_params = '{not json' WHERE id = $1", [id])],
+  ["job parameters missing", "snapshot_incomplete", /information is incomplete/i, (id) => pool.query("UPDATE push_history SET job_params = NULL WHERE id = $1", [id])],
+  ["job parameters not an object", "snapshot_incomplete", /information is incomplete/i, (id) => pool.query("UPDATE push_history SET job_params = 'null' WHERE id = $1", [id])],
+  ["unknown snapshot version", "snapshot_incomplete", /information is incomplete/i, (id) => patchSnapshot(id, { version: 2 })],
+  ["snapshot without environment", "snapshot_incomplete", /information is incomplete/i, (id) => patchSnapshot(id, { environment: null })],
+  ["approved pricing altered", "snapshot_incomplete", /information is incomplete/i,
+    (id) => pool.query("UPDATE push_history SET job_params = jsonb_set(job_params::jsonb, '{targetGmPercent}', '5')::text WHERE id = $1", [id])],
+  ["selected categories altered", "snapshot_incomplete", /information is incomplete/i, (id) => pool.query("UPDATE push_history SET category_ids = '[1,2]' WHERE id = $1", [id])],
+  ["initiating user missing", "snapshot_incomplete", /information is incomplete/i, (id) => pool.query("UPDATE push_history SET pushed_by_user_id = NULL WHERE id = $1", [id])],
+  ["initiating user replaced", "snapshot_incomplete", /information is incomplete/i, (id) => pool.query("UPDATE push_history SET pushed_by_user_id = $2 WHERE id = $1", [id, current.ownerId])],
+];
+
+for (const k of KINDS) {
+  for (const [name, code, message, change] of QUEUED_CHANGES) {
+    test(`${k.kind}: queued job refused — ${name}`, async () => {
+      await world();
+      const id = await queue(k);
+      await change(id);
+      await assertRefused(id, code, message);
+    });
+  }
+
+  test(`${k.kind}: queued job refused — connection now resolves to the local test environment`, async () => {
+    await world();
+    const id = await queue(k);
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = "development";
+    try {
+      await pool.query("UPDATE tenants SET client_id = 'synthetic-dev-other' WHERE id = $1", [current.tenantId]);
+      await assertRefused(id, "destination_changed", /destination changed/i);
+    } finally {
+      process.env.NODE_ENV = previous;
+    }
+  });
+
+  test(`${k.kind}: secret rotation and a new client ID keep the same destination and still run`, async () => {
+    const w = await world();
+    const id = await queue(k);
+    const res = await call("PUT", `tenants/${w.tenantId}`, edit(w, { clientSecret: "rotated-client-secret", clientId: "rotated-client" }), "owner");
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal((await run(id)).status, "completed");
+    assert.deepEqual([...new Set(writes().map((r) => r.tenant))], [w.external]);
+  });
+
+  // ── Reclaimed and requeued jobs ─────────────────────────────────────────
+  const interrupted = (id: number) => pool.query(
+    "UPDATE push_history SET status = 'in_progress', worker_id = 'dead', attempt_count = 1, lease_expires_at = now() - interval '1 minute' WHERE id = $1", [id]);
+
+  test(`${k.kind}: a reclaimed job is checked again before it runs`, async () => {
+    await world();
+    const id = await queue(k);
+    await interrupted(id);
+    await member("push_permission = 'none'")();
+    await assertRefused(id, "permission_removed", /push permission.*removed/i);
+    assert.equal((await audits(id))[0].details.stage, "reclaim");
+  });
+
+  test(`${k.kind}: a reclaimed job that is still authorized runs at the same destination`, async () => {
+    const w = await world();
+    const id = await queue(k);
+    await interrupted(id);
+    assert.equal((await run(id)).status, "completed");
+    assert.deepEqual([...new Set(writes().map((r) => r.tenant))], [w.external]);
+  });
+
+  // ── Changes during execution ────────────────────────────────────────────
+  test(`${k.kind}: authorization revoked while the catalog loads stops before any write`, async () => {
+    await world();
+    const id = await queue(k);
+    fake.intercept = async (_m, path) => { if (path === "/materials") await member("push_permission = 'add_new_only'")(); };
+    const end = await run(id);
+    assert.equal(writes().length, 0);
+    assert.deepEqual([end.status, end.updated_count, end.external_writes_started], ["failed", 0, false]);
+    assert.match(end.error_messages, /push permission.*removed/i);
+    assert.match(end.error_messages, /No changes were made/);
+    const [entry] = await audits(id);
+    assert.deepEqual([entry.action, entry.details.stage, entry.details.code], ["push.execution_refused", "before_write_batch", "permission_removed"]);
+  });
+
+  const MID_CHANGES: Array<[string, string, () => Promise<unknown>]> = [
+    ["permission removed", "permission_removed", () => member("push_permission = 'none'")()],
+    ["account suspended", "account_unavailable", () => sql("UPDATE users SET app_status = 'suspended' WHERE id = $1", [current.memberId])()],
+    ["destination changed", "destination_changed", () => sql("UPDATE tenants SET tenant_id = '88880002' WHERE id = $1", [current.tenantId])()],
+    ["coverage lapsed", "subscription_ineligible", () => subscription("paid_through = now() - interval '1 minute'")()],
+    ["the hold on the ServiceTitan tenant was lost", "authorization_unavailable",
+      () => sql("DELETE FROM external_tenant_reservations WHERE workspace_id = $1", [current.workspaceId])()],
+    ["minimum margin raised", "financial_policy_changed", () => sql("UPDATE settings SET gross_margin_min_percent = 50 WHERE workspace_id = $1", [current.workspaceId])()],
+  ];
+  for (const [name, code, change] of MID_CHANGES) {
+    test(`${k.kind}: ${name} during a multi-batch push sends no further batch and keeps what was done`, async () => {
+      const w = await world();
+      const id = await queue(k, { concurrency: 1, adaptiveConcurrency: false });
+      fake.intercept = async (method) => { if (method === "PATCH") await change(); };
+      const end = await run(id);
+      assert.deepEqual(writes().map((r) => [r.tenant, r.path]), [[w.external, "/services/101"]]);
+      assert.deepEqual([end.status, end.updated_count], ["cancelled", 1]);
+      assert.deepEqual(JSON.parse(end.original_values).map((v: any) => [v.serviceId, v.originalPrice]), [[101, 10]]);
+      assert.match(end.error_messages, /Stopped after 1 of 3 price updates/);
+      const [entry] = await audits(id);
+      assert.deepEqual([entry.action, entry.details.code, entry.details.confirmed, entry.details.attempted, entry.details.uncertain],
+        ["push.execution_stopped", code, 1, 1, 0]);
+    });
+  }
+
+  for (const [status, uncertain] of [[429, 0], [504, 1]] as const) {
+    test(`${k.kind}: a ${status} answer is not retried once authorization is gone`, async () => {
+      await world();
+      const id = await queue(k, { concurrency: 1, adaptiveConcurrency: false });
+      fake.intercept = async (method) => {
+        if (method !== "PATCH") return;
+        await member("push_permission = 'none'")();
+        return json({ message: "synthetic" }, status);
+      };
+      const end = await run(id);
+      assert.equal(writes().length, 1, "no second attempt");
+      assert.deepEqual([end.updated_count, end.ambiguous_count], [0, uncertain]);
+      assert.notEqual(end.status, "completed");
+      const held = await pool.query("SELECT status FROM external_tenant_reservations WHERE operation_id = $1", [`push-${id}`]);
+      assert.equal(held.rows[0]?.status, uncertain ? "ambiguous_reconciliation_required" : undefined);
+      if (uncertain) assert.match(end.error_messages, /reconcil|check them in ServiceTitan/i);
+      await pool.query("DELETE FROM external_tenant_reservations WHERE operation_id = $1", [`push-${id}`]);
+    });
+  }
+
+  // ── Connection edits against active work ────────────────────────────────
+  test(`${k.kind}: the destination can't be changed or removed while a push is queued or running`, async () => {
+    const w = await world();
+    const id = await queue(k);
+    const attempts = async () => [
+      (await call("PUT", `tenants/${w.tenantId}`, edit(w, { tenantId: "77770001" }), "owner")).status,
+      (await call("DELETE", `tenants/${w.tenantId}`, undefined, "owner")).status,
+    ];
+    assert.deepEqual(await attempts(), [409, 409], "queued");
+    assert.equal((await call("PUT", `tenants/${w.tenantId}`, edit(w, { name: "Renamed" }), "owner")).status, 200);
+    let during: number[] = [];
+    fake.intercept = async (_m, path) => { if (path === "/materials") during = await attempts(); };
+    assert.equal((await run(id)).status, "completed");
+    assert.deepEqual(during, [409, 409], "running");
+    assert.equal((await call("PUT", `tenants/${w.tenantId}`, edit(w, { tenantId: "77770001" }), "owner")).status, 200, "allowed once finished");
+  });
+
+  test(`${k.kind}: a submission racing a destination edit never writes to the new destination`, async () => {
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const w = await world();
+      const hold = mock.method(pushQueue, "triggerDrain", async () => {});
+      let push, edit_;
+      try {
+        [push, edit_] = await Promise.all([
+          call("POST", `servicetitan/${w.tenantId}/${k.route}`, pushBody()),
+          call("PUT", `tenants/${w.tenantId}`, edit(w, { tenantId: `55${1000 + sequence}` }), "owner"),
+        ]);
+      } finally {
+        hold.mock.restore();
+      }
+      assert.ok([200, 409].includes(edit_.status), JSON.stringify(edit_.body));
+      if (push.status === 200 || push.status === 202) {
+        await run(push.body.historyId);
+        const tenants = [...new Set(writes().map((r) => r.tenant))];
+        const submitted = JSON.parse((await history(push.body.historyId)).job_params).execution.externalTenantId;
+        assert.ok(tenants.every((t) => t === submitted), `${tenants} vs ${submitted} (edit ${edit_.status})`);
+      } else {
+        assert.equal(push.status, 409, JSON.stringify(push.body));
+        assert.equal(fake.requests.length, 0);
+      }
+    }
+  });
+
+  test(`${k.kind}: a submission is refused without workspace authority, whatever the request claims`, async () => {
+    const w = await world();
+    await member("push_permission = 'add_new_only'")();
+    const res = await call("POST", `servicetitan/${w.tenantId}/${k.route}`, pushBody());
+    assert.equal(res.status, 403);
+    assert.equal(res.body.code, "permission_removed");
+    assert.equal((await pool.query("SELECT 1 FROM push_history WHERE tenant_id = $1", [w.tenantId])).rowCount, 0);
+    assert.equal(fake.requests.length, 0);
+    const audit = await pool.query("SELECT 1 FROM platform_audit_logs WHERE action = 'push.execution_refused' AND workspace_id = $1 AND details->>'stage' = 'submission'", [w.workspaceId]);
+    assert.equal(audit.rowCount, 1);
+  });
+}
+
+test("two workers can't both claim one job", async () => {
+  await world();
+  const id = await queue(KINDS[0]);
+  const claims = await Promise.all([pushQueue.claimNextJob("one"), pushQueue.claimNextJob("two")]);
+  assert.equal(claims.filter((c) => c?.id === id).length, 1);
+  assert.equal(claims.filter(Boolean).length, 1);
+  await pool.query("UPDATE push_history SET status = 'cancelled' WHERE id = $1", [id]);
+});
+
+test("no credential or token is stored in job data, history or audit records", async () => {
+  await world();
+  const done = await queue(KINDS[0]);
+  await run(done);
+  const refused = await queue(KINDS[1]);
+  await member("push_permission = 'none'")();
+  await run(refused);
+  const stored = JSON.stringify([
+    (await pool.query("SELECT * FROM push_history")).rows,
+    (await pool.query("SELECT * FROM platform_audit_logs WHERE action LIKE 'push.%'")).rows,
+  ]);
+  assert.doesNotMatch(stored, /synthetic-client-secret|synthetic-app-key|synthetic-access-token|client-exa-/);
+});
+
+test("Retry and Reversal remain unavailable", async () => {
+  await world();
+  const id = await queue(KINDS[0]);
+  await run(id);
+  for (const operation of ["retry", "revert"]) {
+    const res = await call("POST", `push-history/${id}/${operation}`, {}, "owner");
+    assert.equal(res.status, 409);
+    assert.match(res.body.message, /temporarily unavailable/);
+  }
+});

@@ -1,7 +1,7 @@
 /**
  * ServiceTitan push safeguards: investigation (6G.12F.6C.1A.8) and first corrections (1A.8A).
  *
- * "SAFEGUARD" tests require the corrected behaviour. F1, F3, F11, F14, F16 and the cancellation part of F23.
+ * "SAFEGUARD" tests require the corrected behaviour. F1, F3, F4, F5, F6, F10, F11, F14, F16 and the cancellation part of F23.
  * "OBSERVED" tests are UNRESOLVED defects: each asserts what the application still does today. A correction is
  * expected to make its test fail; replace it then with the approved behaviour.
  * "CONTROL" tests record a protection that already worked.
@@ -12,7 +12,7 @@
 process.env.PUSH_WORKER_LEASE_MS = "5000";
 process.env.SESSION_SECRET = "synthetic-push-safeguard-test-secret-0123456789";
 
-import test from "node:test";
+import test, { mock } from "node:test";
 import assert from "node:assert/strict";
 import express from "express";
 import { createServer } from "node:http";
@@ -22,6 +22,8 @@ import { pool } from "./db";
 
 const { storage } = await import("./storage");
 const { initializeBillingFoundation } = await import("./billingState");
+const { pricingMode } = await import("./billingEnvironment");
+const { PRICING_FORMULA_VERSION } = await import("../shared/pricing");
 const { registerRoutes } = await import("./routes");
 const { encryptCredential } = await import("./credentialEncryption");
 const { pushQueue } = await import("./pushQueue");
@@ -101,6 +103,12 @@ async function world(): Promise<World> {
     `INSERT INTO tenants (workspace_id, name, tenant_id, client_id, client_secret_encrypted, client_secret, app_key)
      VALUES ($1, $2, $3, $4, $5, '', '') RETURNING id`,
     [workspaceId, tag, external, `client-${tag}`, encryptCredential("synthetic-secret")])).rows[0].id;
+  // The execution gate (1A.8B) reads membership and coverage from the database.
+  await pool.query("INSERT INTO workspace_memberships (workspace_id, user_id, role, app_role, push_permission) VALUES ($1, $2, 'owner', 'admin', 'both')", [workspaceId, ownerId]);
+  await pool.query(
+    `INSERT INTO billing_workspace_subscriptions (workspace_id, plan_id, status, stripe_mode, stripe_verified_at, paid_through, contracted_pricing)
+     VALUES ($1, 'growth', 'active', $2, now(), now() + interval '1 day', $3)`,
+    [workspaceId, pricingMode(), JSON.stringify({ includedSeats: 50, includedTenants: 5 })]);
   resetFake();
   return { workspaceId, ownerId, tenantId, external };
 }
@@ -172,39 +180,43 @@ const row = async (w: World, status: string, extra: { originalValues?: string | 
   try { entries = JSON.parse(extra.originalValues ?? "[]").length; } catch { /* deliberately unreadable */ }
   return (await storage.createPushHistory({
     ...snapshot, tenantId: w.tenantId, status: status as any, pushType: "update", updatedCount: entries, processedCount: entries,
-    jobParams: JSON.stringify({ calculationMode: "gm", targetGmPercent: 40 }), ...extra,
+    jobParams: JSON.stringify({ formulaVersion: PRICING_FORMULA_VERSION, calculationMode: "gm", targetGmPercent: 40 }), ...extra,
   } as any)).id;
 };
 const originals = (entries: Array<[number, number, number]>) =>
   JSON.stringify(entries.map(([serviceId, originalPrice, newPrice]) => ({ serviceId, originalPrice, newPrice, originalCost: 0 })));
 
 // ── Retry ─────────────────────────────────────────────────────────────────
-test("OBSERVED F4: retry repeats a bulk reprice for a plan that may no longer bulk reprice", async () => {
+test("SAFEGUARD F4: a retry is refused once the plan no longer includes bulk repricing", async () => {
   const w = await use();
   const first = await call("POST", `servicetitan/${w.tenantId}/push`, pushBody());
   await finished(first.body.historyId);
-  const starter = { features: { bulkRepricing: false, controlledRollback: false } };
-  assert.equal((await call("POST", `servicetitan/${w.tenantId}/push`, pushBody(), starter)).body.code, "plan_entitlement_required");
+  await pool.query("UPDATE billing_workspace_subscriptions SET plan_id = 'starter' WHERE workspace_id = $1", [w.workspaceId]);
   resetFake();
-  const retried = await call("POST", `push-history/${first.body.historyId}/retry`, {}, starter);
-  assert.equal(retried.status, 200);
-  await finished(retried.body.historyId);
-  assert.equal(fake.writes.length, 3, "live prices written");
+  const retried = await call("POST", `push-history/${first.body.historyId}/retry`, {});
+  assert.deepEqual([retried.status, retried.body.code], [403, "subscription_ineligible"]);
+  assert.equal(fake.writes.length, 0);
+  assert.equal(await rowCount(w), 1);
 });
 
-test("OBSERVED F5: retry writes a margin below the company minimum that a new push would refuse", async () => {
+/** A workspace member (not an administrator) with access to the connection. */
+async function addMember(w: World, name: string) {
+  const id = (await pool.query("INSERT INTO users (name, email, role) VALUES ($1, $2, 'user') RETURNING id", [name, `${name}-${w.tenantId}@example.invalid`])).rows[0].id;
+  await pool.query("INSERT INTO workspace_memberships (workspace_id, user_id, role, app_role, push_permission) VALUES ($1, $2, 'member', 'user', 'both')", [w.workspaceId, id]);
+  await pool.query("INSERT INTO user_tenant_access (user_id, tenant_id) VALUES ($1, $2)", [id, w.tenantId]);
+  return id as number;
+}
+
+test("SAFEGUARD F5: a retry can't write a margin below the current company minimum", async () => {
   const w = await use();
   const first = await call("POST", `servicetitan/${w.tenantId}/push`, pushBody({ targetGmPercent: 30 }));
   await finished(first.body.historyId);
   await setMinimum(w, 50);
-  const user = { role: "user", permission: "both" };
-  await pool.query("INSERT INTO user_tenant_access (user_id, tenant_id) VALUES ($1, $2)", [w.ownerId, w.tenantId]);
-  assert.equal((await call("POST", `servicetitan/${w.tenantId}/push`, pushBody({ targetGmPercent: 30 }), user)).status, 400);
+  const user = { role: "user", permission: "both", userId: await addMember(w, "f5") };
   resetFake();
   const retried = await call("POST", `push-history/${first.body.historyId}/retry`, {}, user);
-  assert.equal(retried.status, 200);
-  await finished(retried.body.historyId);
-  assert.equal(fake.writes.length, 3);
+  assert.deepEqual([retried.status, retried.body.code], [403, "financial_policy_changed"]);
+  assert.equal(fake.writes.length, 0);
 });
 
 test("OBSERVED F9: the company minimum margin is not applied in the other calculation modes", async () => {
@@ -219,23 +231,36 @@ test("OBSERVED F9: the company minimum margin is not applied in the other calcul
 });
 
 // ── Execution-time checks ─────────────────────────────────────────────────
-test("OBSERVED F6: the worker writes after the requester's access has been removed", async () => {
+/** Submits through the real route and leaves the job queued. */
+async function held_(w: World, as: As = {}): Promise<number> {
+  const hold = mock.method(pushQueue, "triggerDrain", async () => {});
+  try {
+    const res = await call("POST", `servicetitan/${w.tenantId}/push`, pushBody(), as);
+    assert.ok(res.body.historyId, JSON.stringify(res.body));
+    return res.body.historyId;
+  } finally {
+    hold.mock.restore();
+  }
+}
+
+test("SAFEGUARD F6: the worker refuses a job whose requester's access has been removed", async () => {
   const w = await use();
-  const removed = (await pool.query("INSERT INTO users (name, email, role, push_permission) VALUES ('gone', $1, 'user', 'none') RETURNING id", [`gone-${w.tenantId}@example.invalid`])).rows[0].id;
-  // No membership, no tenant assignment, no permission, and no subscription record at all.
-  const id = await row(w, "pending", { pushedByUserId: removed });
+  const userId = await addMember(w, "f6");
+  await setMinimum(w, 0);
+  const id = await held_(w, { userId, role: "user" });
+  await pool.query("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", [w.workspaceId, userId]);
   await pushQueue.triggerDrain();
-  assert.equal((await finished(id)).status, "completed");
-  assert.equal(fake.writes.length, 3);
+  assert.equal((await finished(id)).status, "failed");
+  assert.equal(fake.writes.length, 0);
 });
 
-test("OBSERVED F10: a queued push follows the connection to a different ServiceTitan tenant", async () => {
+test("SAFEGUARD F10: a queued push never follows the connection to a different ServiceTitan tenant", async () => {
   const w = await use();
-  const id = await row(w, "pending");
+  const id = await held_(w);
   await pool.query("UPDATE tenants SET tenant_id = '88880001' WHERE id = $1", [w.tenantId]);
   await pushQueue.triggerDrain();
-  await finished(id);
-  assert.deepEqual([...new Set(fake.writes.map((x) => x.tenant))], ["88880001"]);
+  assert.match((await finished(id)).error_messages, /destination changed/);
+  assert.equal(fake.writes.length, 0);
 });
 
 // ── Cancellation, deletion and reversal ───────────────────────────────────
@@ -336,7 +361,7 @@ test("OBSERVED F18: a push waiting on a busy tenant is claimed again and again",
   const w = await use();
   const held = await lock.acquireExternalTenantReservation({ externalTenantId: w.external, environment: "production", operationType: "create_service", operationId: "hold-f18", workspaceId: w.workspaceId });
   assert.ok(held.acquired);
-  const id = await row(w, "pending");
+  const id = await held_(w);
   await pushQueue.triggerDrain();
   await sleep(1_000);
   const attempts = (await history(id)).attempt_count;
@@ -610,6 +635,14 @@ test("SAFEGUARD F11/F14: a simultaneous retry and reversal never both start", as
     assert.equal([a, b].filter((r) => r.status === 200).length, 1, `${a.status}/${b.status}`);
     if (a.status === 200) await finished(a.body.historyId);
   }
+});
+
+test("SAFEGUARD 8B: a record without complete pricing parameters can't start a retry", async () => {
+  const w = await use();
+  const id = await row(w, "completed", { ...written(), jobParams: JSON.stringify({ calculationMode: "gm", targetGmPercent: 40 }) });
+  const res = await call("POST", `push-history/${id}/retry`, {});
+  assert.deepEqual([res.status, res.body.code], [409, "snapshot_incomplete"]);
+  assert.equal(await rowCount(w), 1);
 });
 
 // ── SAFEGUARD: cancellation authority (F23) ───────────────────────────────

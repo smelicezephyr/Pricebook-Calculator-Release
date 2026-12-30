@@ -2,6 +2,20 @@ import type { NextFunction, Request, RequestHandler, Response } from "express";
 import { storage } from "./storage";
 import { pool } from "./db";
 
+/** What one workspace grants a person. The account-wide role and permission are never used. */
+export function effectiveWorkspaceAccess(isOwner: boolean, membership?: { role?: string; app_role?: string | null; push_permission?: string | null }) {
+  const workspaceRole = (isOwner ? "owner" : membership?.role) as "owner" | "admin" | "member" | undefined;
+  if (!workspaceRole) return null;
+  const administers = ["owner", "admin"].includes(workspaceRole);
+  const raw = membership?.push_permission;
+  return {
+    workspaceRole,
+    role: (administers ? "admin" : membership?.app_role ?? "user") as "everyone" | "user" | "manager" | "admin",
+    pushPermission: (administers ? "both"
+      : raw && ["both", "reprice_only", "add_new_only", "none"].includes(raw) ? raw : "none") as "both" | "reprice_only" | "add_new_only" | "none",
+  };
+}
+
 export const attachWorkspace: RequestHandler = async (req, _res, next) => {
   if (!req.isAuthenticated() || !req.user) return next();
 
@@ -34,14 +48,11 @@ export const attachWorkspace: RequestHandler = async (req, _res, next) => {
       req.session.activeWorkspaceId=req.workspace.id;
     }
     const {rows:[membership]}=await pool.query("SELECT role,app_role,push_permission FROM workspace_memberships WHERE workspace_id=$1 AND user_id=$2",[req.workspace!.id,req.user.id]);
-    req.workspaceRole=req.workspace!.ownerUserId===req.user.id?"owner":membership?.role;
-    if(!req.workspaceRole)return _res.status(403).json({message:"Workspace membership required."});
-    req.user.role=["owner","admin"].includes(req.workspaceRole)?"admin":membership?.app_role??"user";
-    const validPushPerms = new Set(["both", "reprice_only", "add_new_only", "none"]);
-    const rawPerm = membership?.push_permission;
-    req.user.pushPermission = ["owner", "admin"].includes(req.workspaceRole)
-      ? "both"
-      : (rawPerm && validPushPerms.has(rawPerm) ? rawPerm : "none");
+    const access=effectiveWorkspaceAccess(req.workspace!.ownerUserId===req.user.id,membership);
+    if(!access)return _res.status(403).json({message:"Workspace membership required."});
+    req.workspaceRole=access.workspaceRole;
+    req.user.role=access.role;
+    req.user.pushPermission=access.pushPermission;
     next();
   } catch (error) {
     next(error);

@@ -1,6 +1,6 @@
 import type { Tenant } from "@shared/schema";
 import { createHash } from "node:crypto";
-import { parseRetryAfterMs, withRetry } from "./pushQueue";
+import { classifyError, parseRetryAfterMs, withRetry } from "./pushQueue";
 import { resolveDevSyntheticServiceTitanUrls } from "./devSyntheticServiceTitan";
 import { assertExternalServiceAllowed } from "./testDbGuard";
 
@@ -171,6 +171,8 @@ export interface ServiceTitanAPIOptions {
   retryBaseDelayMs?: number;
   metrics?: ServiceTitanMetricsCollector;
   signal?: AbortSignal;
+  /** Asked before a write is sent again. A reason means it is not sent. */
+  beforeWriteRetry?: () => Promise<{ message: string } | null>;
 }
 
 export class ServiceTitanAmbiguousWriteError extends Error {
@@ -331,6 +333,23 @@ function combineAbortSignals(timeoutMs: number, externalSignal?: AbortSignal): {
   };
 }
 
+export interface ServiceTitanDestination {
+  environment: "production" | "integration" | "synthetic";
+  apiBaseUrl: string;
+  authUrl: string;
+}
+
+/**
+ * The ServiceTitan endpoint requests for a connection go to. No connection stores an environment of its own:
+ * every one is production, except the local synthetic test connection in an isolated development process.
+ */
+export function resolveServiceTitanDestination(tenant: { tenantId: string; clientId: string }): ServiceTitanDestination {
+  const synthetic = resolveDevSyntheticServiceTitanUrls(tenant.tenantId, tenant.clientId);
+  return synthetic
+    ? { environment: "synthetic", apiBaseUrl: synthetic.baseUrl, authUrl: synthetic.authUrl }
+    : { environment: "production", apiBaseUrl: "https://api.servicetitan.io", authUrl: "https://auth.servicetitan.io/connect/token" };
+}
+
 export class ServiceTitanAPI {
   private tenant: Tenant;
   private environment: string;
@@ -342,6 +361,7 @@ export class ServiceTitanAPI {
   private retryBaseDelayMs: number;
   private metrics?: ServiceTitanMetricsCollector;
   private signal?: AbortSignal;
+  private beforeWriteRetry?: ServiceTitanAPIOptions["beforeWriteRetry"];
   private fetchImpl?: typeof fetch;
 
   constructor(tenant: Tenant, options: ServiceTitanAPIOptions & { fetchImpl?: typeof fetch } = {}) {
@@ -358,6 +378,7 @@ export class ServiceTitanAPI {
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? 1000;
     this.metrics = options.metrics;
     this.signal = options.signal;
+    this.beforeWriteRetry = options.beforeWriteRetry;
     this.fetchImpl = options.fetchImpl;
   }
 
@@ -511,8 +532,20 @@ export class ServiceTitanAPI {
     const cacheKey = this.getTokenCacheKey();
     let refreshedTokenOnce = false;
 
+    let attempts = 0;
+    let outcomeUnknown = false;
     return withRetry(
       async () => {
+        if (attempts++ > 0 && method !== "GET" && this.beforeWriteRetry) {
+          const stop = await this.beforeWriteRetry();
+          if (stop) {
+            // Nothing more is sent. An earlier attempt whose outcome is unknown stays unknown.
+            const err: any = new Error(`Not sent again. ${stop.message}`);
+            err.retryable = false;
+            err.ambiguous = outcomeUnknown;
+            throw err;
+          }
+        }
         const token = await this.getAccessToken();
         const { signal, cleanup, wasTimeout } = combineAbortSignals(this.requestTimeoutMs, this.signal);
 
@@ -575,6 +608,7 @@ export class ServiceTitanAPI {
 
           return (await response.json()) as T;
         } catch (error: any) {
+          outcomeUnknown = outcomeUnknown || classifyError(error).isAmbiguous;
           if (error instanceof ServiceTitanAmbiguousWriteError) {
             throw error;
           }

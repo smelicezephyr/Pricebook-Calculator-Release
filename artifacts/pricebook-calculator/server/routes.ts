@@ -12,8 +12,11 @@ import { pushProgressEmitter } from "./pushProgress";
 import { pushQueue, MAX_CONCURRENT_PUSHES } from "./pushQueue";
 import { resolveUpdateConcurrency, type PersistedJobParams } from "./pushProcessor";
 import { executePushRevert } from "./pushRevert";
-import { cancelQueued, cancelRunning, claimReversal, createRetry, deleteRecord, describeHistory, releaseReversal } from "./pushHistorySafeguards";
-import type { PushHistory } from "@shared/schema";
+import { cancelQueued, cancelRunning, claimReversal, createRetry, deleteRecord, describeHistory, heldOperations, releaseReversal } from "./pushHistorySafeguards";
+import type { NewPushHistory } from "./storage";
+import { tenants, type PushHistory, type Tenant } from "@shared/schema";
+import { eq } from "drizzle-orm";
+import { ACTIVE_PUSH_MESSAGE, changeConnection, prepareSubmission, queueAuthorizedPush, withoutSnapshot } from "./pushAuthorization";
 import {
   PRICING_FORMULA_VERSION,
   validateSystemPricingConfig,
@@ -122,6 +125,16 @@ export async function registerRoutes(
     if (role === "admin") return true;
     const assigned = await storage.getUserTenantIds(req.user.id, req.workspace.id);
     return assigned.includes(tenantId);
+  }
+
+  /** Identity for a new execution snapshot comes from the authenticated request, never from its body. */
+  function submissionContext(req: Request, tenant: Tenant) {
+    return {
+      workspaceId: req.workspace!.id,
+      userId: req.user!.id,
+      tenant,
+      subscriptionExemption: Boolean(req.entitlements?.administratorExempt),
+    };
   }
 
   function allowedHistoryActions(req: Request) {
@@ -1572,7 +1585,11 @@ export async function registerRoutes(
         if (duplicate) return res.status(409).json({ message: "That ServiceTitan tenant ID is already connected to this workspace." });
       }
       
-      const tenant = await storage.updateTenant(id, updateData);
+      const changed = await changeConnection(id, { tenantId: tenantId || undefined, clientId: updateData.clientId }, async (tx) => {
+        await tx.update(tenants).set({ ...updateData, updatedAt: new Date() }).where(eq(tenants.id, id));
+      });
+      if (!changed) return res.status(409).json({ code: "push_in_progress", message: ACTIVE_PUSH_MESSAGE });
+      const tenant = await storage.getTenant(id);
       if (!tenant) {
         return res.status(404).json({ message: "Tenant not found" });
       }
@@ -1597,7 +1614,10 @@ export async function registerRoutes(
     if (!(await canAccessTenant(req, id))) {
       return res.status(404).json({ message: "Tenant not found." });
     }
-    await storage.deleteTenant(id);
+    const removed = await changeConnection(id, null, async (tx) => {
+      await tx.delete(tenants).where(eq(tenants.id, id));
+    });
+    if (!removed) return res.status(409).json({ code: "push_in_progress", message: ACTIVE_PUSH_MESSAGE });
     res.status(204).send();
   });
 
@@ -2738,7 +2758,7 @@ export async function registerRoutes(
 
     // Always persist the job durably as 'pending' first so atomic claiming handles
     // deployment-wide concurrency, per-tenant exclusivity, and fair workspace scheduling.
-    const { id: historyId } = await storage.createPushHistory({
+    const queued = await queueAuthorizedPush({
       tenantId,
       status: 'pending',
       pushType: 'update',
@@ -2757,7 +2777,11 @@ export async function registerRoutes(
       jobParams: JSON.stringify(jobParams),
       pushedByUserId: req.user?.id ?? null,
       pushedByName: req.user?.name ?? null,
-    });
+    }, submissionContext(req, tenant));
+    if (queued.refusal) {
+      return res.status(queued.refusal.status).json({ code: queued.refusal.code, message: queued.refusal.message });
+    }
+    const { historyId } = queued;
 
     // Trigger durable worker claim immediately
     await pushQueue.triggerDrain();
@@ -2958,7 +2982,7 @@ export async function registerRoutes(
       adaptiveConcurrency: clientAdaptiveConcurrency !== undefined ? Boolean(clientAdaptiveConcurrency) : true,
     };
 
-    const history = await storage.createPushHistory({
+    const queued = await queueAuthorizedPush({
       tenantId,
       status: 'pending',
       pushType: 'update_repair',
@@ -2977,8 +3001,11 @@ export async function registerRoutes(
       jobParams: JSON.stringify(jobParams),
       pushedByUserId: req.user?.id ?? null,
       pushedByName: req.user?.name ?? null,
-    });
-    const historyId = history.id;
+    }, submissionContext(req, tenant));
+    if (queued.refusal) {
+      return res.status(queued.refusal.status).json({ code: queued.refusal.code, message: queued.refusal.message });
+    }
+    const { historyId } = queued;
 
     await pushQueue.triggerDrain();
 
@@ -3010,10 +3037,10 @@ export async function registerRoutes(
       }
       const history = await storage.getPushHistory(tenantId, req.workspace!.id);
       if (req.user!.role === "admin") {
-        return res.json(await describeHistory(history, allowedHistoryActions(req)));
+        return res.json((await describeHistory(history, allowedHistoryActions(req))).map(withoutSnapshot));
       }
       const assigned = await storage.getUserTenantIds(req.user!.id, req.workspace!.id);
-      res.json(await describeHistory(history.filter((h) => assigned.includes(h.tenantId)), allowedHistoryActions(req)));
+      res.json((await describeHistory(history.filter((h) => assigned.includes(h.tenantId)), allowedHistoryActions(req))).map(withoutSnapshot));
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -3032,7 +3059,7 @@ export async function registerRoutes(
       if (!(await canAccessTenant(req, item.tenantId))) {
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
-      res.json(item);
+      res.json(withoutSnapshot(item));
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -3089,7 +3116,7 @@ export async function registerRoutes(
         return res.status(403).json({ message: "You don't have access to this tenant" });
       }
       const pending = await storage.getPendingPushes(tenantId);
-      res.json(pending);
+      res.json(pending.map(withoutSnapshot));
     } catch (err: any) {
       res.status(500).json({ message: err.message });
     }
@@ -3342,7 +3369,7 @@ export async function registerRoutes(
         return res.status(404).json({ message: "Tenant not found" });
       }
 
-      const retry = await createRetry(id, req.workspace!.id, (original) => {
+      const buildRetry = (original: PushHistory): NewPushHistory => {
         const skipZeroEquipment = original.skipZeroEquipment ?? false;
         return {
           tenantId: original.tenantId,
@@ -3368,7 +3395,18 @@ export async function registerRoutes(
           pushedByUserId: req.user?.id ?? null,
           pushedByName: req.user?.name ?? null,
         };
-      });
+      };
+      // A retry is a new submission: current authority and destination, for the person retrying.
+      let prepared: NewPushHistory | undefined;
+      if (!heldOperations.retry && (historyItem.pushType === "update" || historyItem.pushType === "update_repair")) {
+        const submission = await prepareSubmission(buildRetry(historyItem), submissionContext(req, tenant));
+        if (submission.refusal) {
+          return res.status(submission.refusal.status).json({ code: submission.refusal.code, message: submission.refusal.message });
+        }
+        prepared = submission.item;
+      }
+
+      const retry = await createRetry(id, req.workspace!.id, (original) => prepared ?? buildRetry(original));
       if (retry.refusal) {
         return res.status(retry.refusal.status).json({ code: "push_record_not_eligible", message: retry.refusal.message });
       }
