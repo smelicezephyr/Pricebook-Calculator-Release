@@ -462,3 +462,17 @@ mtime_ms = 1798640031055
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/a92ceba5-5c31-4594-9d6e-e575780d0981/f25503de-917e-4e15-986d-db8375a3e1b4"
 storage_version_token = "1798640034904456"
 content_type = "text/markdown"
+
+[[outputs]]
+id = "79Tf4GK_AykMNUJRcg_OM"
+uri = "file://artifacts/pricebook-calculator/docs/phase6g12f6c1a8b1-write-attempts.md"
+type = "text"
+title = "Phase 8B.1 report: write attempts and worker ownership"
+description = "For independent review"
+logical_id = "18c004b5-6134-41e3-aa83-3d9270058323"
+content_hash = "sha256:3da424c63b2fcf465fb2c56b2e325c8c8590c662c2d4acbdef5ff95bc93ee3ef"
+size = 5834
+mtime_ms = 1798642737373
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/18c004b5-6134-41e3-aa83-3d9270058323/a52a8bf5-05c9-4de8-b0f0-b20802f041cd"
+storage_version_token = "1798642739341648"
+content_type = "text/markdown"
