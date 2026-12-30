@@ -76,8 +76,8 @@ that behavior was not verified against ServiceTitan. Deactivating a connection i
 ## Unavoidable window
 
 Requests already sent can't be recalled. A batch is checked once and then sent concurrently (default 20, maximum 50),
-so a change made just after the check can be followed by up to one batch of writes. The single immediate resend after
-an HTTP 401 (after refreshing the token) is not rechecked.
+so a change made just after the check can be followed by up to one batch of writes. Resends, including the one after an
+HTTP 401, were not fully protected here; see `phase6g12f6c1a8b1-write-attempts.md`.
 
 ## Remaining gaps (not addressed in this phase)
 
