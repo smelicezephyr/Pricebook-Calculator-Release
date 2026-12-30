@@ -764,9 +764,11 @@ test("Failure & resource protection (30-40): status propagation, 3xx->502, conne
   // 34 & 36 & 40: Upstream connection failure returns 502 (never 200, no retry)
   const deadServer = createServer();
   const closedPort = await listenLoopback(deadServer);
-  await closeServer(deadServer);
   const deadGateway = createResendWebhookGateway({ targetPort: closedPort });
+  // Listen before freeing the port. Freed first, it can be given to the gateway, which then forwards to
+  // itself and answers 503 once its own concurrency limit is reached.
   const deadGatewayPort = await listenLoopback(deadGateway);
+  await closeServer(deadServer);
   try {
     const connFailResp = await fetch(`http://127.0.0.1:${deadGatewayPort}${RESEND_WEBHOOK_PATH}`, {
       method: "POST",
