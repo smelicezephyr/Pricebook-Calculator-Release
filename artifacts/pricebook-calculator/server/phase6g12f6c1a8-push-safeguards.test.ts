@@ -286,8 +286,22 @@ test("OBSERVED F8: the reservation is not renewed while loading, so a slow catal
   const id = (await call("POST", `servicetitan/${w.tenantId}/push`, pushBody())).body.historyId;
   await until(async () => (await history(id)).status === "failed", "failure");
   assert.ok(other, "another operation could take the tenant while the push was still running");
-  assert.match((await history(id)).error_messages, /ownership lost/);
+  assert.match((await history(id)).error_messages, /exclusive hold on this ServiceTitan tenant was lost/);
   await pool.query("DELETE FROM external_tenant_reservations WHERE operation_id = 'second'");
+});
+
+test("SAFEGUARD 8B.1: a write slower than the lease keeps the job and the tenant hold", { timeout: 40_000 }, async () => {
+  const w = await use();
+  let taken = true, slow = true;
+  fake.intercept = async (method) => {
+    if (method !== "PATCH" || !slow) return;
+    slow = false;
+    await sleep(6_500); // longer than the 5 s lease
+    taken = (await lock.acquireExternalTenantReservation({ externalTenantId: w.external, environment: "production", operationType: "revert_push", operationId: "second", workspaceId: w.workspaceId })).acquired;
+  };
+  const id = (await call("POST", `servicetitan/${w.tenantId}/push`, pushBody({ concurrency: 1, adaptiveConcurrency: false }))).body.historyId;
+  const end = await finished(id);
+  assert.deepEqual([taken, end.status, end.updated_count], [false, "completed", 3], end.error_messages);
 });
 
 test("OBSERVED F12: a partly failed reversal is marked reverted and cannot be run again", async () => {

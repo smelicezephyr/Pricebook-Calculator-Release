@@ -48,6 +48,8 @@ pass the check before it is released (8D).
   original prices to the record of the same claim, and marks its reservation (only its own) as needing reconciliation.
 - If it had not written, it changes nothing; recovery requeues the job, which passes the whole gate again.
 - Resends that arrive together share one check, which always starts after they ask.
+- While writing, the heartbeat renews both the job lease and the tenant hold. It now runs at a quarter of the lease
+  (previously never more often than every 5 seconds, which at the shortest lease setting let it expire).
 
 ## Remaining concurrency windows
 
@@ -67,14 +69,18 @@ pass the check before it is released (8D).
 - There is no way to clear "needs reconciliation" in the application (F7).
 - HTTP 500 and 503 are still treated as definite failures when retries run out, not as uncertain.
 - An uncertain item does not stop later batches of the same push.
-- F8 is unchanged: a catalog load longer than the reservation lease now stops with "reservation lost".
+- F8 is unchanged: a catalog load longer than the reservation lease still fails the push ("exclusive hold lost").
 
 ## Tests
 
 - Before: with the new tests on the previous code, 99 passed and 52 failed in the focused file. Some repair failures
   there are knock-on: failed installation tests left jobs occupying the worker slots.
 - After: focused file 151/151; type check, production build, audit compatibility and schema safety (6/6) pass.
-- One existing test changed because `markExternalWritesStarted` now takes a claim and returns whether it applied.
+- The first pair of full runs on this phase failed: two tests in the push safeguard file (both runs). Cause: the
+  5-second heartbeat no longer kept a 5-second test lease alive; the second failure followed from the first. Fixed as
+  above, with a test for a write slower than the lease.
+- One record-isolation screen test, unrelated to pushes, failed once in the second run; it passed 3 of 3 runs alone.
+- Existing tests changed: `markExternalWritesStarted` now takes a claim; the F8 test expects the new message.
 
 ## Deployment
 

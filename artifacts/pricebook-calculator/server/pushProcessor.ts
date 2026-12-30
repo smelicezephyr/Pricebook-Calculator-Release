@@ -1336,7 +1336,8 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
   const queueWaitDurationMs = Math.max(0, startedMs - createdMs);
 
   let leaseLost = false;
-  const heartbeatIntervalMs = Math.max(5_000, Math.floor(DEFAULT_LEASE_DURATION_MS / 4));
+  // Well inside the lease even at its shortest setting: an expired lease is no longer revived.
+  const heartbeatIntervalMs = Math.max(1_000, Math.floor(DEFAULT_LEASE_DURATION_MS / 4));
   const heartbeatTimer = setInterval(() => {
     void pushQueue
       .renewLease(historyId, job.workerId, DEFAULT_LEASE_DURATION_MS, job.attemptCount)
@@ -1344,6 +1345,11 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
         if (!renewed) {
           leaseLost = true;
           console.warn(`[PushQueue] Lease lost for history ${historyId} (worker ${job.workerId}); halting writes.`);
+          return;
+        }
+        // A long batch must not let the hold lapse once writing. Loading is deliberately unchanged (F8).
+        if (externalWritesDispatched && reservation) {
+          return renewExternalTenantReservation(reservation.externalTenantKey, reservation.ownerToken, DEFAULT_LEASE_DURATION_MS).then(() => {});
         }
       })
       .catch((err) => {
