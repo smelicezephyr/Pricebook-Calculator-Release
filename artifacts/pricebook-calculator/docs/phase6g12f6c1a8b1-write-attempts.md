@@ -80,6 +80,10 @@ pass the check before it is released (8D).
   5-second heartbeat no longer kept a 5-second test lease alive; the second failure followed from the first. Fixed as
   above, with a test for a write slower than the lease.
 - One record-isolation screen test, unrelated to pushes, failed once in the second run; it passed 3 of 3 runs alone.
+- Full suite on the final code (`c7fa5dd`), three runs: 650/650; 649/650; 650/650 (57 suites each). The one failure
+  was in `resend-webhook-gateway.test.ts` (503 where 502 was expected), code this phase did not change; that file then
+  passed 3 of 3 runs alone. The two unrelated one-off failures suggest timing-sensitive tests under load; neither was
+  fixed here.
 - Existing tests changed: `markExternalWritesStarted` now takes a claim; the F8 test expects the new message.
 
 ## Deployment
