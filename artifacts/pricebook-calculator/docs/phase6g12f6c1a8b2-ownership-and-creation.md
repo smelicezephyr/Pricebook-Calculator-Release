@@ -83,3 +83,12 @@ freed. The assertion is unchanged and no retry was added.
   application-time lease checks.
 - Lease columns hold UTC wall time, as before. The database clock is now the authority, so application clock drift no
   longer affects lease decisions.
+
+## Test results
+
+- Before the fixes, the new tests on unchanged code: the focused suite had 68 failures (some are knock-on from jobs a
+  failed test left occupying worker slots).
+- After: focused suite 225 of 225. Full regression run twice: 57 of 57 suites, 724 of 724 tests each time.
+- Type check, production build, static audit compatibility and schema safety passed.
+- An earlier pair of full runs each failed one history test, whose ServiceTitan stand-in threw an unmarked error for a
+  refusal. The stand-in now marks it as a definite rejection; its assertions are unchanged.
