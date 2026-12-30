@@ -476,3 +476,17 @@ mtime_ms = 1798642737373
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/18c004b5-6134-41e3-aa83-3d9270058323/a52a8bf5-05c9-4de8-b0f0-b20802f041cd"
 storage_version_token = "1798642739341648"
 content_type = "text/markdown"
+
+[[outputs]]
+id = "oIFcmovWQHOJAi90UJZR4"
+uri = "file://artifacts/pricebook-calculator/docs/phase6g12f6c1a8b2-ownership-and-creation.md"
+type = "text"
+title = "Phase 6G.12F.6C.1A.8B.2 report"
+description = "Execution ownership, database-time leases and single-task creation resends, for independent review"
+logical_id = "e718e8ac-35dc-43c7-a7a2-6227f29ef94b"
+content_hash = "sha256:8641a44bc99b25827d94aab99a2efdd650c7d9c05673a3b55f9d0e4cc8e523d1"
+size = 5749
+mtime_ms = 1798646914370
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/e718e8ac-35dc-43c7-a7a2-6227f29ef94b/9a93031f-299e-44ea-bfea-7ba12a9411c7"
+storage_version_token = "1798646918576108"
+content_type = "text/markdown"
