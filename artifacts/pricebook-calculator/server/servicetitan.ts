@@ -173,6 +173,8 @@ export interface ServiceTitanAPIOptions {
   signal?: AbortSignal;
   /** Asked before every further send of a write, whatever caused it. A reason means it is not sent. */
   beforeWriteRetry?: () => Promise<{ message: string } | null>;
+  /** Asked immediately before every send of a write, the first included, after sign-in. */
+  beforeWrite?: (resend: boolean) => Promise<{ message: string } | null>;
 }
 
 export class ServiceTitanAmbiguousWriteError extends Error {
@@ -362,6 +364,7 @@ export class ServiceTitanAPI {
   private metrics?: ServiceTitanMetricsCollector;
   private signal?: AbortSignal;
   private beforeWriteRetry?: ServiceTitanAPIOptions["beforeWriteRetry"];
+  private beforeWrite?: ServiceTitanAPIOptions["beforeWrite"];
   private fetchImpl?: typeof fetch;
 
   constructor(tenant: Tenant, options: ServiceTitanAPIOptions & { fetchImpl?: typeof fetch } = {}) {
@@ -379,6 +382,7 @@ export class ServiceTitanAPI {
     this.metrics = options.metrics;
     this.signal = options.signal;
     this.beforeWriteRetry = options.beforeWriteRetry;
+    this.beforeWrite = options.beforeWrite;
     this.fetchImpl = options.fetchImpl;
   }
 
@@ -538,10 +542,11 @@ export class ServiceTitanAPI {
     let unrejected = 0; // Sends the provider has not definitely rejected.
     // The only place a request leaves this method, so no resend path can skip the check on writes.
     const send = async (token: string, signal: AbortSignal | undefined) => {
-      if (method !== "GET" && this.beforeWriteRetry && (sends > 0 || attempts > 1)) {
-        const stop = await this.beforeWriteRetry();
+      if (method !== "GET") {
+        const resend = sends > 0 || attempts > 1;
+        const stop = (await this.beforeWrite?.(sends > 0)) ?? (resend ? await this.beforeWriteRetry?.() : null);
         if (stop) {
-          const err: any = new Error(`Not sent again. ${stop.message}`);
+          const err: any = new Error(`${resend ? "Not sent again" : "Not sent"}. ${stop.message}`);
           err.retryable = false;
           throw err;
         }
@@ -931,42 +936,24 @@ export class ServiceTitanAPI {
     if (typeof serviceData.allowDiscountCodes === "boolean") payload.allowDiscountCodes = serviceData.allowDiscountCodes;
     if (typeof serviceData.allowMembershipDiscounts === "boolean") payload.allowMembershipDiscounts = serviceData.allowMembershipDiscounts;
 
-    try {
-      // Non-idempotent POST: do NOT blindly retry on ambiguous timeout/5xx/network failure
-      return await this.request<PricebookService>(
-        `/pricebook/v2/tenant/${this.tenant.tenantId}/services`,
-        {
-          method: "POST",
-          body: JSON.stringify(payload),
-        },
-        { operation: "createService", idempotent: false, maxRetries: 0 },
-      );
-    } catch (error) {
-      if (error instanceof ServiceTitanAmbiguousWriteError && serviceData.code) {
-        // Safe read-only reconciliation: check whether the service was actually created by code
-        try {
-          const existing = await this.findServiceByCode(serviceData.code);
-          if (existing) {
-            return existing;
-          }
-        } catch {
-          // Reconciliation failed; surface the original ambiguous error rather than duplicating
-        }
-      }
-      throw error;
-    }
-  }
-
-  private async findServiceByCode(code: string): Promise<PricebookService | null> {
-    const target = code.trim().toLowerCase();
-    if (!target) return null;
-    const response = await this.request<{ data: PricebookService[] }>(
-      `/pricebook/v2/tenant/${this.tenant.tenantId}/services?pageSize=50&page=1&code=${encodeURIComponent(code)}`,
-      {},
-      { operation: "services", idempotent: true, maxRetries: 1 },
+    // Non-idempotent POST: never resent after an unanswered or server-error response, and a service found
+    // by the same code is not proof that this request created it.
+    const created = await this.request<PricebookService>(
+      `/pricebook/v2/tenant/${this.tenant.tenantId}/services`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      { operation: "createService", idempotent: false, maxRetries: 0 },
     );
-    const items = Array.isArray(response?.data) ? response.data : [];
-    return items.find((s) => (s.code ?? "").trim().toLowerCase() === target) ?? null;
+    // A success status proves nothing by itself: the answer has to identify the service.
+    const { id, code } = (created && typeof created === "object" && !Array.isArray(created) ? created : {}) as { id?: unknown; code?: unknown };
+    const otherCode = code !== undefined && code !== null && code !== ""
+      && (typeof code !== "string" || code.trim().toLowerCase() !== serviceData.code.trim().toLowerCase());
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0 || otherCode) {
+      throw new ServiceTitanAmbiguousWriteError("ServiceTitan's answer did not identify the created service.");
+    }
+    return created;
   }
 
   /**
@@ -1301,47 +1288,55 @@ export class ServiceTitanAPI {
     };
   }
 
+  /** An error carries `notApplied` when the image is certainly not attached to the service. */
   async uploadServiceImage(serviceId: number, imageBuffer: Buffer, filename: string, mimeType: string): Promise<any> {
+    // Storing the file attaches nothing, so any failure up to the update leaves the service unchanged.
+    const uploaded = await this.storeImage(imageBuffer, filename, mimeType).catch((error: any) => {
+      throw Object.assign(error, { notApplied: true });
+    });
+    return this.request<PricebookService>(
+      `/pricebook/v2/tenant/${this.tenant.tenantId}/services/${serviceId}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          assets: [{ type: "Image", url: uploaded }],
+        }),
+      },
+      { operation: "uploadImage", idempotent: true },
+    );
+  }
+
+  private async storeImage(imageBuffer: Buffer, filename: string, mimeType: string): Promise<string> {
     const token = await this.getAccessToken();
 
     const formData = new FormData();
     const blob = new Blob([imageBuffer], { type: mimeType });
     formData.append("file", blob, filename);
 
+    const stop = await this.beforeWrite?.(false);
+    if (stop) throw new Error(`Not sent. ${stop.message}`);
+
     this.metrics?.recordRequest("uploadImage");
-    const uploadResponse = await fetch(
-      `${this.baseUrl}/pricebook/v2/tenant/${this.tenant.tenantId}/images`,
-      {
-        method: "POST",
-        signal: AbortSignal.timeout(this.requestTimeoutMs),
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "ST-App-Key": this.tenant.appKey,
-        },
-        body: formData,
+    const url = `${this.baseUrl}/pricebook/v2/tenant/${this.tenant.tenantId}/images`;
+    const uploadResponse = await this.resolveTransportFetch(url)(url, {
+      method: "POST",
+      signal: AbortSignal.timeout(this.requestTimeoutMs),
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "ST-App-Key": this.tenant.appKey,
       },
-    );
+      body: formData,
+    });
 
     if (!uploadResponse.ok) {
-      const error = await uploadResponse.text();
-      throw new Error(`Failed to upload image: ${uploadResponse.status} - ${error}`);
+      throw new Error(`Failed to upload image: ${uploadResponse.status}`);
     }
 
-    const uploadResult = await uploadResponse.json();
-    if (uploadResult && uploadResult.path) {
-      return this.request<PricebookService>(
-        `/pricebook/v2/tenant/${this.tenant.tenantId}/services/${serviceId}`,
-        {
-          method: "PATCH",
-          body: JSON.stringify({
-            assets: [{ type: "Image", url: uploadResult.path }],
-          }),
-        },
-        { operation: "uploadImage", idempotent: true },
-      );
+    const uploadResult: any = await uploadResponse.json();
+    if (typeof uploadResult?.path !== "string" || !uploadResult.path) {
+      throw new Error("ServiceTitan did not return a stored image.");
     }
-
-    return uploadResult;
+    return uploadResult.path;
   }
 }
 

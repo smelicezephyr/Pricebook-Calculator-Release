@@ -16,8 +16,9 @@ import { cancelQueued, cancelRunning, claimReversal, createRetry, deleteRecord, 
 import type { NewPushHistory } from "./storage";
 import { tenants, type PushHistory, type Tenant } from "@shared/schema";
 import { eq } from "drizzle-orm";
-import { ACTIVE_PUSH_MESSAGE, auditRefusal, authorizeCreation, changeConnection, prepareSubmission, queueAuthorizedPush, withoutSnapshot, type ExecutionRefusal } from "./pushAuthorization";
+import { ACTIVE_PUSH_MESSAGE, auditRefusal, authorizeCreation, authorizeImage, type ApprovedTarget, changeConnection, prepareSubmission, queueAuthorizedPush, withoutSnapshot, type ExecutionRefusal } from "./pushAuthorization";
 import { randomUUID } from "node:crypto";
+import { issueCreationGrant, readCreationGrant } from "./creationGrant";
 import {
   PRICING_FORMULA_VERSION,
   validateSystemPricingConfig,
@@ -35,6 +36,7 @@ import { classifyError } from "./pushQueue";
 import { getCachedTechRate, getStaleCachedTechRate, setCachedTechRate, clearCachedTechRate, TECH_RATE_CACHE_TTL_MS, MAX_STALE_TECH_RATE_AGE_MS } from "./techRateCache";
 import {
   reserveManagedItemCapacity,
+  confirmManagedItemCreation,
   markManagedItemActive,
   markManagedItemAmbiguous,
   releaseManagedItemReservations,
@@ -2173,19 +2175,21 @@ export async function registerRoutes(
   });
 
   app.post("/api/servicetitan/:tenantId/services", requireUserOrAdmin, async (req, res) => {
+    // Every answer says what happened, so the screen never has to guess from a status code.
+    const notCreated = (status: number, body: object) => res.status(status).json({ outcome: "not_created", ...body });
     const tenantId = Number(req.params.tenantId);
     if (isNaN(tenantId)) {
-      return res.status(400).json({ message: "Invalid tenant ID" });
+      return notCreated(400, { message: "Invalid tenant ID" });
     }
     const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
-      return res.status(404).json({ message: "Tenant not found" });
+      return notCreated(404, { message: "Tenant not found" });
     }
     if (!(await canAccessTenant(req, tenantId))) {
-      return res.status(403).json({ message: "You don't have access to this tenant" });
+      return notCreated(403, { message: "You don't have access to this tenant" });
     }
     if (!isPushPermissionAllowed(req.user?.role, req.user?.pushPermission, "add_new")) {
-      return res.status(403).json({ message: "You don't have permission to add new tasks" });
+      return notCreated(403, { message: "You don't have permission to add new tasks" });
     }
     let validatedBody;
     let taskHistory: z.infer<typeof taskHistorySchema>;
@@ -2193,20 +2197,20 @@ export async function registerRoutes(
       validatedBody = createServiceSchema.parse(req.body);
       const snapshot = taskHistorySchema.safeParse(req.body?.history);
       if (!snapshot.success) {
-        return res.status(400).json({ message: "The pricing details for Push History are missing or invalid. Reload the page and try again.", field: "history" });
+        return notCreated(400, { message: "The pricing details for Push History are missing or invalid. Reload the page and try again.", field: "history" });
       }
       taskHistory = snapshot.data;
       if (validatedBody.price !== undefined && (!Number.isFinite(validatedBody.price) || validatedBody.price < 0)) {
-        return res.status(400).json({ message: "Calculated task price must be a finite non-negative amount." });
+        return notCreated(400, { message: "Calculated task price must be a finite non-negative amount." });
       }
     } catch (err: any) {
       if (err instanceof z.ZodError) {
-        return res.status(400).json({
+        return notCreated(400, {
           message: err.errors[0].message,
           field: err.errors[0].path.join('.'),
         });
       }
-      return res.status(400).json({ message: err.message });
+      return notCreated(400, { message: err.message });
     }
 
     const itemLimit = req.entitlements?.administratorExempt ? null : (req.entitlements?.features?.pricebookItemLimit ?? null);
@@ -2219,7 +2223,7 @@ export async function registerRoutes(
       operationType: "create",
     });
     if (!capacity.allowed) {
-      return res.status(409).json({
+      return notCreated(409, {
         code: "managed_item_limit_reached",
         message: capacity.message,
         currentCount: capacity.currentCount,
@@ -2227,18 +2231,25 @@ export async function registerRoutes(
       });
     }
 
-    const reservationAttempt = await acquireExternalTenantReservation({
-      externalTenantId: tenant.tenantId,
-      environment: (tenant as any).isIntegration ? "integration" : "production",
-      operationType: "create_service",
-      operationId: `create-${tenantId}-${Date.now()}`,
-      workspaceId: req.workspace!.id,
-      tenantDbId: tenantId,
-      initiatedByUserId: req.user?.id ?? null,
-    });
+    let reservationAttempt;
+    try {
+      reservationAttempt = await acquireExternalTenantReservation({
+        externalTenantId: tenant.tenantId,
+        environment: (tenant as any).isIntegration ? "integration" : "production",
+        operationType: "create_service",
+        operationId: `create-${tenantId}-${Date.now()}`,
+        workspaceId: req.workspace!.id,
+        tenantDbId: tenantId,
+        initiatedByUserId: req.user?.id ?? null,
+      });
+    } catch (err: any) {
+      console.error(`[CreateService] Could not hold tenant ${tenantId}:`, err.message);
+      await releaseManagedItemReservations({ workspaceId: req.workspace!.id, tenantId, externalServiceIds: [provisionalKey] }).catch(() => {});
+      return notCreated(500, { message: "The task was not created in ServiceTitan. Please try again." });
+    }
     if (!reservationAttempt.acquired) {
       await releaseManagedItemReservations({ workspaceId: req.workspace!.id, tenantId, externalServiceIds: [provisionalKey] });
-      return res.status(409).json({
+      return notCreated(409, {
         message:
           reservationAttempt.conflict.status === "ambiguous_reconciliation_required"
             ? "A prior ServiceTitan mutation for this tenant ended in an ambiguous state and requires reconciliation before creating new tasks."
@@ -2247,24 +2258,29 @@ export async function registerRoutes(
       });
     }
     const { externalTenantKey, ownerToken } = reservationAttempt.reservation;
-    let service: unknown;
+    let service: { id: number };
     let api: ServiceTitanAPI | undefined;
     let refusal: ExecutionRefusal | null = null;
+    let stage: "before_write" | "before_write_retry" = "before_write";
+    // What was authorized when the request arrived. Checked again immediately before every send.
+    let target: ApprovedTarget | undefined;
     try {
       if (!(await verifyExternalTenantReservation(externalTenantKey, ownerToken))) {
         await releaseManagedItemReservations({ workspaceId: req.workspace!.id, tenantId, externalServiceIds: [provisionalKey] });
-        return res.status(409).json({ message: "External tenant reservation ownership was lost before dispatch." });
+        return notCreated(409, { message: "External tenant reservation ownership was lost before dispatch." });
       }
-      // What was authorized when the request arrived. Checked again before the request is ever sent a second time.
-      const approved = {
-        target: {
-          ...submissionContext(req, tenant), ...resolveServiceTitanDestination(tenant),
-          initiatingUserId: req.user!.id, tenantRecordId: tenant.id, externalTenantId: tenant.tenantId,
-        },
-        provisionalItemId: provisionalKey,
-        hold: { externalTenantKey, ownerToken },
+      const { workspaceId, subscriptionExemption } = submissionContext(req, tenant);
+      target = {
+        workspaceId, subscriptionExemption, ...resolveServiceTitanDestination(tenant),
+        initiatingUserId: req.user!.id, tenantRecordId: tenant.id, externalTenantId: tenant.tenantId,
       };
-      api = new ServiceTitanAPI(tenant, { beforeWriteRetry: async () => (refusal ??= await authorizeCreation(approved)) });
+      const approved = { target, provisionalItemId: provisionalKey, hold: { externalTenantKey, ownerToken } };
+      api = new ServiceTitanAPI(tenant, {
+        beforeWrite: async (resend) => {
+          if (resend) stage = "before_write_retry";
+          return (refusal ??= await authorizeCreation(approved));
+        },
+      });
       service = await api.createService(validatedBody);
     } catch (err: any) {
       // Unknown unless the client can show that nothing sent could have been applied.
@@ -2278,6 +2294,7 @@ export async function registerRoutes(
         await settle(() => markManagedItemAmbiguous({ workspaceId: req.workspace!.id, tenantId, externalServiceId: provisionalKey }));
         await settle(() => markExternalTenantReservationAmbiguous(externalTenantKey, ownerToken, `Ambiguous createService outcome: ${err.message}`));
         return res.status(502).json({
+          outcome: "unknown",
           code: "creation_outcome_unknown",
           message: `ServiceTitan did not confirm whether task "${validatedBody.code}" was created. Check ServiceTitan for this code before doing anything else, and do not submit it again until you have.`,
         });
@@ -2287,13 +2304,13 @@ export async function registerRoutes(
       const stopped = refusal as ExecutionRefusal | null;
       if (stopped) {
         await auditRefusal("push.execution_refused", stopped, {
-          stage: "before_write_retry", historyId: null, workspaceId: req.workspace!.id, tenantRecordId: tenantId,
+          stage, historyId: null, workspaceId: req.workspace!.id, tenantRecordId: tenantId,
           userId: req.user!.id, operation: "create_service",
         });
-        return res.status(["destination_changed", "reservation_lost", "capacity_unavailable"].includes(stopped.code) ? 409 : 403)
-          .json({ code: stopped.code, message: `The task was not created in ServiceTitan. ${stopped.message}` });
+        return notCreated(["destination_changed", "reservation_lost", "capacity_unavailable"].includes(stopped.code) ? 409 : 403,
+          { code: stopped.code, message: `The task was not created in ServiceTitan. ${stopped.message}` });
       }
-      return res.status(500).json({ message: `The task was not created in ServiceTitan. ${err.message}` });
+      return notCreated(500, { message: `The task was not created in ServiceTitan. ${err.message}` });
     }
 
     // The task now exists in ServiceTitan. A local failure from here on must never be reported as a failed
@@ -2319,59 +2336,109 @@ export async function registerRoutes(
       pushedByUserId: req.user?.id ?? null,
       pushedByName: req.user?.name ?? null,
     }));
-    await afterCreate("releasing the pending item", () =>
-      releaseManagedItemReservations({ workspaceId: req.workspace!.id, tenantId, externalServiceIds: [provisionalKey] }));
-    const createdId = (service as any)?.id;
-    if (createdId !== undefined && createdId !== null) {
-      await afterCreate("tracking the managed item", () => markManagedItemActive({
-        workspaceId: req.workspace!.id,
-        tenantId,
-        externalServiceId: String(createdId),
-        operationType: "create",
-      }));
-    }
+    await afterCreate("tracking the managed item", () => confirmManagedItemCreation({
+      workspaceId: req.workspace!.id,
+      tenantId,
+      provisionalId: provisionalKey,
+      externalServiceId: String(service.id),
+    }));
     await afterCreate("releasing the tenant reservation", () => releaseExternalTenantReservation(externalTenantKey, ownerToken));
-    res.status(201).json({ ...(service as object), historyRecorded });
+    res.status(201).json({ ...service, outcome: "created", historyRecorded, imageUploadToken: issueCreationGrant(target!, service.id) });
   });
 
   const uploadImageSchema = z.object({
+    creationToken: z.unknown(),
     imageData: z.string().min(1, "Image data is required"),
     filename: z.string().min(1, "Filename is required"),
     mimeType: z.string().regex(/^image\//, "Must be an image MIME type"),
   });
 
   app.post("/api/servicetitan/:tenantId/services/:serviceId/image", requirePushAccess, async (req, res) => {
+    const notAttached = (status: number, body: object) => res.status(status).json({ outcome: "not_attached", ...body });
     if (!isPushPermissionAllowed(req.user?.role, req.user?.pushPermission, "add_new")) {
-      return res.status(403).json({ message: "You don't have permission to add ServiceTitan service images." });
+      return notAttached(403, { message: "You don't have permission to add ServiceTitan service images." });
     }
     const tenantId = Number(req.params.tenantId);
     const serviceId = Number(req.params.serviceId);
     if (isNaN(tenantId) || isNaN(serviceId)) {
-      return res.status(400).json({ message: "Invalid ID" });
+      return notAttached(400, { message: "Invalid ID" });
     }
     const tenant = await storage.getTenantWithCredentials(tenantId, req.workspace!.id);
     if (!tenant) {
-      return res.status(404).json({ message: "Tenant not found" });
+      return notAttached(404, { message: "Tenant not found" });
     }
     if (!(await canAccessTenant(req, tenantId))) {
-      return res.status(403).json({ message: "You don't have access to this tenant" });
+      return notAttached(403, { message: "You don't have access to this tenant" });
     }
+    const parsed = uploadImageSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return notAttached(400, { message: parsed.error.errors[0].message, field: parsed.error.errors[0].path.join('.') });
+    }
+    const { imageData, filename, mimeType, creationToken } = parsed.data;
+    // A service ID from the browser proves nothing: only the creation this server confirmed for this user does.
+    const grant = readCreationGrant(creationToken);
+    if (!grant || grant.serviceId !== serviceId || grant.tenantRecordId !== tenantId
+      || grant.workspaceId !== req.workspace!.id || grant.initiatingUserId !== req.user!.id) {
+      return notAttached(403, {
+        code: "creation_not_verified",
+        message: "The image was not uploaded. Images can be attached here only to a task you have just created. Add it in ServiceTitan.",
+      });
+    }
+
+    let hold: { externalTenantKey: string; ownerToken: string } | undefined;
+    let api: ServiceTitanAPI | undefined;
+    let refusal: ExecutionRefusal | null = null;
+    let stage: "before_write" | "before_write_retry" = "before_write";
+    // Sent only once the hold is released, so the answer never races the next request.
+    let reply: () => unknown;
     try {
-      const { imageData, filename, mimeType } = uploadImageSchema.parse(req.body);
-      const imageBuffer = Buffer.from(imageData, 'base64');
-      const api = new ServiceTitanAPI(tenant);
-      const result = await api.uploadServiceImage(serviceId, imageBuffer, filename, mimeType);
-      res.json(result);
+      const attempt = await acquireExternalTenantReservation({
+        externalTenantId: grant.externalTenantId,
+        environment: (tenant as any).isIntegration ? "integration" : "production",
+        operationType: "create_service",
+        operationId: `image-${tenantId}-${serviceId}`,
+        workspaceId: req.workspace!.id,
+        tenantDbId: tenantId,
+        initiatedByUserId: req.user!.id,
+      });
+      if (!attempt.acquired) {
+        return notAttached(409, { message: "The image was not uploaded: another ServiceTitan operation holds this tenant. Add it in ServiceTitan." });
+      }
+      const { externalTenantKey, ownerToken } = attempt.reservation;
+      hold = { externalTenantKey, ownerToken };
+      api = new ServiceTitanAPI(tenant, {
+        beforeWrite: async (resend) => {
+          if (resend) stage = "before_write_retry";
+          return (refusal ??= await authorizeImage(grant, hold!));
+        },
+      });
+      await api.uploadServiceImage(serviceId, Buffer.from(imageData, 'base64'), filename, mimeType);
+      reply = () => res.json({ outcome: "attached" });
     } catch (err: any) {
-      if (err instanceof z.ZodError) {
-        return res.status(400).json({
-          message: err.errors[0].message,
-          field: err.errors[0].path.join('.'),
+      console.error(`[UploadImage] Error uploading image:`, err.message);
+      // Unknown only if something that could change the service may have been applied.
+      const unknown = api !== undefined && !err.notApplied;
+      const stopped = refusal as ExecutionRefusal | null;
+      if (stopped) {
+        await auditRefusal("push.execution_refused", stopped, {
+          stage, historyId: null, workspaceId: req.workspace!.id, tenantRecordId: tenantId,
+          userId: req.user!.id, operation: "attach_image",
         });
       }
-      console.error(`[UploadImage] Error uploading image:`, err.message);
-      res.status(500).json({ message: err.message });
+      reply = unknown
+        ? () => res.status(502).json({
+          outcome: "unknown", code: stopped?.code,
+          message: "ServiceTitan did not confirm whether the image was attached. Check the task in ServiceTitan.",
+        })
+        : () => notAttached(stopped ? 409 : 502, {
+          code: stopped?.code,
+          message: `The image was not attached. ${stopped ? `${stopped.message} ` : ""}Add it in ServiceTitan.`,
+        });
+    } finally {
+      // Setting an image again is harmless, so an uncertain upload doesn't keep the tenant held.
+      if (hold) await releaseExternalTenantReservation(hold.externalTenantKey, hold.ownerToken).catch(() => {});
     }
+    reply();
   });
 
   // Diagnostic endpoint: Get single service details to see raw API response

@@ -159,6 +159,50 @@ export async function markManagedItemActive(params: {
   );
 }
 
+/**
+ * Turns the slot held for a task being created into the created service's slot, in one transaction, so the
+ * slot is never free in between. On failure the held slot stays counted.
+ */
+export async function confirmManagedItemCreation(params: {
+  workspaceId: number;
+  tenantId: number;
+  provisionalId: string;
+  externalServiceId: string;
+}): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`managed-items:ws:${params.workspaceId}`]);
+    const scope = [params.workspaceId, params.tenantId];
+    const tracked = await client.query(
+      `UPDATE managed_pricebook_items SET status = 'active', last_operation_at = now()
+       WHERE workspace_id = $1 AND tenant_id = $2 AND external_service_id = $3`,
+      [...scope, params.externalServiceId]);
+    if (tracked.rowCount) {
+      await client.query(
+        "DELETE FROM managed_pricebook_items WHERE workspace_id = $1 AND tenant_id = $2 AND external_service_id = $3 AND status = 'reserved'",
+        [...scope, params.provisionalId]);
+    } else {
+      const renamed = await client.query(
+        `UPDATE managed_pricebook_items SET external_service_id = $4, status = 'active', last_operation_at = now()
+         WHERE workspace_id = $1 AND tenant_id = $2 AND external_service_id = $3`,
+        [...scope, params.provisionalId, params.externalServiceId]);
+      if (!renamed.rowCount) {
+        await client.query(
+          `INSERT INTO managed_pricebook_items (workspace_id, tenant_id, external_service_id, status, first_operation_type, last_operation_at)
+           VALUES ($1, $2, $3, 'active', 'create', now())`,
+          [...scope, params.externalServiceId]);
+      }
+    }
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 export async function markManagedItemAmbiguous(params: {
   workspaceId: number;
   tenantId: number;

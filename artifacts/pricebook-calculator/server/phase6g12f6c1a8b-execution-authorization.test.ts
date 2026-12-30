@@ -28,6 +28,7 @@ interface Call_ { method: string; tenant: string; host: string; path: string }
 const fake = {
   requests: [] as Call_[],
   prices: new Map<number, number>(),
+  limit: null as number | null,
   auth: undefined as undefined | (() => Response | void),
   intercept: undefined as undefined | ((method: string, path: string) => Promise<Response | void> | Response | void),
 };
@@ -93,6 +94,7 @@ async function world(): Promise<World> {
   fake.requests = [];
   fake.intercept = undefined;
   fake.auth = undefined;
+  fake.limit = null;
   fake.prices = new Map([[101, 10], [102, 10], [103, 10]]);
   return (current = { workspaceId, ownerId, memberId, tenantId, external });
 }
@@ -111,7 +113,7 @@ test.before(async () => {
     req.isAuthenticated = () => true;
     req.user = { id: owner ? current.ownerId : current.memberId, name: "synthetic", role: owner ? "admin" : "user", pushPermission: "both", platformRole: "none" };
     req.workspace = { id: current.workspaceId, ownerUserId: current.ownerId };
-    req.entitlements = { administratorExempt: false, hasAccess: true, features: { bulkRepricing: true, controlledRollback: true, pricebookItemLimit: null } };
+    req.entitlements = { administratorExempt: false, hasAccess: true, features: { bulkRepricing: true, controlledRollback: true, pricebookItemLimit: fake.limit } };
     next();
   });
   server = createServer(app);
@@ -969,7 +971,7 @@ const taskBody = (pushType: string, code = `NT-${++sequence}`) => ({
     laborBurdenPercent: "20", commissionPercent: "10", commissionBurdenPercent: "20", financingFeePercent: "6", roundUp: true },
 });
 type Answer = () => Response | Promise<Response>;
-const created: Answer = () => json({ id: 900, code: "created" });
+const created: Answer = () => json({ id: 900 });
 /** Each creation request takes the next answer; `then` runs after the first request arrives. */
 function answers(list: Answer[], then: () => unknown = () => {}) {
   let count = 0;
@@ -1102,5 +1104,317 @@ test("8B.2: the screen never calls an unanswered creation a failure", async () =
   await unconfirmed(async () => new Response("<html>", { status: 201 }));
   await unconfirmed(async () => json({ code: "creation_outcome_unknown", message: "Check ServiceTitan" }, 502));
   assert.deepEqual(await through(async () => json({ message: "No permission" }, 403)), { ok: false, unconfirmed: false, message: "No permission" });
-  assert.deepEqual(await through(async () => json({ id: 1 }, 201)), { ok: true, task: { id: 1 } });
+  // 8B.3: a success without the server's explicit outcome no longer counts as created.
+  await unconfirmed(async () => json({ id: 1 }, 201));
+  assert.deepEqual(await through(async () => json({ outcome: "created", id: 1 }, 201)), { ok: true, task: { outcome: "created", id: 1 } });
+});
+
+// ── 8B.3: what proves a creation ──────────────────────────────────────────
+const unconfirmedState = { history: [], items: ["ambiguous"], holds: ["ambiguous_reconciliation_required"], audits: [] };
+async function assertUnconfirmed(res: { status: number; body: any }) {
+  assert.deepEqual([res.status, res.body.code, res.body.outcome], [502, "creation_outcome_unknown", "unknown"], JSON.stringify(res.body));
+  assert.equal(res.body.imageUploadToken, undefined);
+  assert.equal(res.body.id, undefined);
+  assert.deepEqual(await state(), unconfirmedState);
+  await clearReservations();
+}
+const text = (body: string, code = 200) => () => new Response(body, { status: code, headers: { "content-type": "application/json" } });
+
+const UNUSABLE: Array<[string, (code: string) => Answer]> = [
+  ["an empty object", () => text("{}")], ["null", () => text("null")], ["an empty body", () => text("")],
+  ["an empty 204", () => () => new Response(null, { status: 204 })], ["malformed JSON", () => text('{"id": 9')],
+  ["a missing ID", (code) => text(JSON.stringify({ code }))], ["a zero ID", () => text('{"id":0}')], ["a negative ID", () => text('{"id":-3}')],
+  ["a text ID", () => text('{"id":"900"}')], ["a fractional ID", () => text('{"id":1.5}')], ["an unsafe ID", () => text('{"id":9007199254740993}')],
+  ["an array", () => text('[{"id":900}]')], ["a wrapped object", () => text('{"data":{"id":900}}')], ["a bare number", () => text("900")],
+  ["another service's code", () => text('{"id":900,"code":"SOMETHING-ELSE"}')],
+];
+
+for (const [kind, pushType] of TASKS) {
+  for (const [name, failure] of [["HTTP 500", () => status(500)], ["a network failure", () => () => { throw new TypeError("fetch failed"); }]] as const) {
+    test(`8B.3 ${kind}: a service with the same code after ${name} doesn't confirm the creation`, async () => {
+      const w = await world();
+      const body = taskBody(pushType);
+      fake.intercept = (method, path) => {
+        if (path !== "/services") return;
+        return method === "POST" ? failure()() : json({ data: [{ id: 555, code: body.code }], hasMore: false });
+      };
+      await assertUnconfirmed(await create(pushType, body));
+      sentTo(w, 1);
+    });
+  }
+
+  for (const [name, respond] of UNUSABLE) {
+    test(`8B.3 ${kind}: a success answer with ${name} is unconfirmed`, async () => {
+      const w = await world();
+      const body = taskBody(pushType);
+      answers([respond(body.code)]);
+      await assertUnconfirmed(await create(pushType, body));
+      sentTo(w, 1);
+    });
+  }
+
+  for (const [name, respond] of [["no code", (_: string) => ({ id: 900 })], ["its code in another case", (code: string) => ({ id: 900, code: ` ${code.toLowerCase()} ` })]] as const) {
+    test(`8B.3 ${kind}: a success answer with a usable ID and ${name} is confirmed`, async () => {
+      const w = await world();
+      const body = taskBody(pushType);
+      answers([() => json(respond(body.code))]);
+      const res = await create(pushType, body);
+      assert.deepEqual([res.status, res.body.outcome, res.body.id, res.body.historyRecorded], [201, "created", 900, true], JSON.stringify(res.body));
+      assert.equal(typeof res.body.imageUploadToken, "string");
+      sentTo(w, 1);
+      assert.deepEqual(await state(), { history: [`${pushType} completed`], items: ["active"], holds: [], audits: [] });
+    });
+  }
+
+  // ── Initial dispatch ────────────────────────────────────────────────────
+  for (const [name, code, change] of CREATION_CHANGES) {
+    test(`8B.3 ${kind}: nothing is sent when, during sign-in, ${name}`, async () => {
+      await world();
+      let changed = false;
+      const inject = globalThis.fetch;
+      mock.method(globalThis, "fetch", async (input: any, init: any) => {
+        if (!changed && new URL(String(input)).hostname.startsWith("auth")) { changed = true; await change(); }
+        return inject(input, init);
+      });
+      try {
+        const res = await create(pushType);
+        assert.ok(changed, "signed in");
+        assert.deepEqual([res.body.code, res.body.outcome], [code, "not_created"], JSON.stringify(res.body));
+        assert.match(res.body.message, /was not created/);
+        assert.equal(writes().length, 0);
+        const after = await state();
+        assert.deepEqual([after.history, after.items, after.audits.length, after.audits[0]?.stage], [[], [], 1, "before_write"]);
+        await clearReservations();
+      } finally {
+        mock.restoreAll();
+      }
+    });
+  }
+
+  // ── Capacity and recovery ───────────────────────────────────────────────
+  test(`8B.3 ${kind}: concurrent creations don't exceed the plan's capacity`, async () => {
+    const w = await world();
+    fake.limit = 1;
+    answers([created]);
+    const results = await Promise.all([create(pushType), create(pushType), create(pushType)]);
+    assert.deepEqual(results.map((r) => r.status).sort(), [201, 409, 409]);
+    sentTo(w, 1);
+    assert.deepEqual((await state()).items, ["active"]);
+  });
+
+  test(`8B.3 ${kind}: capacity stays counted when the created service can't be recorded`, async () => {
+    await world();
+    answers([created]);
+    await pool.query(`CREATE OR REPLACE FUNCTION refuse_active() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic write failure'; END $$;
+      CREATE TRIGGER refuse_active BEFORE INSERT OR UPDATE ON managed_pricebook_items FOR EACH ROW WHEN (NEW.status = 'active') EXECUTE FUNCTION refuse_active();`);
+    try {
+      const res = await create(pushType);
+      assert.deepEqual([res.status, res.body.outcome, res.body.id], [201, "created", 900]);
+      assert.deepEqual((await state()).items, ["reserved"], "the slot is still held");
+    } finally {
+      await pool.query("DROP TRIGGER refuse_active ON managed_pricebook_items");
+    }
+  });
+
+  test(`8B.3 ${kind}: the tenant stays held when the uncertainty can't be marked`, async () => {
+    const w = await world();
+    answers([status(503)]);
+    await pool.query(`CREATE OR REPLACE FUNCTION refuse_mark() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic write failure'; END $$;
+      CREATE TRIGGER refuse_mark BEFORE UPDATE ON external_tenant_reservations FOR EACH ROW WHEN (NEW.status = 'ambiguous_reconciliation_required') EXECUTE FUNCTION refuse_mark();`);
+    try {
+      assert.equal((await create(pushType)).body.outcome, "unknown");
+    } finally {
+      await pool.query("DROP TRIGGER refuse_mark ON external_tenant_reservations");
+    }
+    const hold = async () => (await pool.query(
+      "SELECT status, lease_expires_at > (clock_timestamp() AT TIME ZONE 'UTC') + interval '1 year' AS lasting FROM external_tenant_reservations WHERE workspace_id = $1", [w.workspaceId])).rows[0];
+    assert.deepEqual(await hold(), { status: "active", lasting: true }, "it can't lapse and be taken over");
+    assert.equal((await create(pushType)).status, 409);
+    // Once no request could still be running, it is treated as uncertain.
+    await pool.query("UPDATE external_tenant_reservations SET heartbeat_at = heartbeat_at - interval '11 minutes' WHERE workspace_id = $1", [w.workspaceId]);
+    const later = await create(pushType);
+    assert.equal(later.body.conflict.status, "ambiguous_reconciliation_required");
+    sentTo(w, 1);
+    await clearReservations();
+  });
+}
+
+// ── 8B.3: image upload ────────────────────────────────────────────────────
+const PNG = { imageData: Buffer.from("synthetic").toString("base64"), filename: "a.png", mimeType: "image/png" };
+const imagePath = (id: number | string, tenantId = current.tenantId) => `servicetitan/${tenantId}/services/${id}/image`;
+/** A confirmed creation, then a clean request log. */
+async function createdTask(pushType = "new_system") {
+  const w = await world();
+  answers([created]);
+  const res = await create(pushType);
+  assert.equal(res.status, 201);
+  fake.requests = [];
+  const images: { post?: Answer; patch?: Answer[]; during?: () => unknown } = {};
+  let patches = 0;
+  fake.intercept = async (method, path) => {
+    if (method === "POST" && path === "/images") { await images.during?.(); return images.post?.() ?? json({ path: "synthetic/a.png" }); }
+    if (method === "PATCH") return images.patch?.[patches++]?.();
+  };
+  const upload = (token: unknown = res.body.imageUploadToken, id: number | string = 900, tenantId = w.tenantId, as: As = "member") =>
+    call("POST", imagePath(id, tenantId), { ...PNG, creationToken: token }, as);
+  return { w, upload, images, token: res.body.imageUploadToken as string };
+}
+const imageWrites = () => writes().map((r) => `${r.method} ${r.path}`);
+const holds = async () => (await state()).holds;
+
+for (const [kind, pushType] of TASKS) {
+  test(`8B.3 ${kind}: the image of the task just created is attached`, async () => {
+    const t = await createdTask(pushType);
+    const res = await t.upload();
+    assert.deepEqual([res.status, res.body.outcome], [200, "attached"], JSON.stringify(res.body));
+    assert.deepEqual(imageWrites(), ["POST /images", "PATCH /services/900"]);
+    assert.ok(writes().every((r) => r.tenant === t.w.external));
+    assert.deepEqual(await holds(), []);
+  });
+}
+
+test("8B.3: an image can't be attached to a service this user didn't just create", async () => {
+  const t = await createdTask();
+  const [payload, mac] = t.token.split(".");
+  const forged = `${Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(payload, "base64url").toString()), serviceId: 101 })).toString("base64url")}.${mac}`;
+  const second = (await pool.query(
+    `INSERT INTO tenants (workspace_id, name, tenant_id, client_id, client_secret_encrypted, client_secret, app_key)
+     SELECT workspace_id, 'second', tenant_id || '9', client_id, client_secret_encrypted, '', '' FROM tenants WHERE id = $1 RETURNING id`, [t.w.tenantId])).rows[0].id;
+  await pool.query("INSERT INTO user_tenant_access (user_id, tenant_id) VALUES ($1, $2)", [t.w.memberId, second]);
+  for (const [name, attempt] of [
+    ["no token", () => t.upload(null, 101)], ["no token for the created service", () => t.upload(null)],
+    ["another service", () => t.upload(t.token, 101)], ["a forged token", () => t.upload(forged, 101)],
+    ["another tenant", () => t.upload(t.token, 900, second)], ["another user", () => t.upload(t.token, 900, t.w.tenantId, "owner")],
+  ] as const) {
+    const res = await attempt();
+    assert.ok(res.status >= 400 && res.status < 500, `${name}: ${res.status}`);
+    assert.equal(res.body.outcome, "not_attached", name);
+  }
+  mock.timers.enable({ apis: ["Date"], now: Date.now() + 3_600_000 });
+  try {
+    assert.equal((await t.upload()).body.code, "creation_not_verified", "expired");
+  } finally {
+    mock.timers.reset();
+  }
+  const other = await createdTask();
+  assert.equal((await other.upload(t.token)).body.code, "creation_not_verified", "another workspace");
+  assert.equal(writes().length, 0);
+});
+
+const IMAGE_CHANGES = CREATION_CHANGES.filter(([, code]) => !["capacity_unavailable", "reservation_lost"].includes(code));
+for (const [name, code, change] of IMAGE_CHANGES) {
+  test(`8B.3 image: not uploaded once ${name}`, async () => {
+    const t = await createdTask();
+    await change();
+    const res = await t.upload();
+    assert.deepEqual([res.body.outcome, writes().length], ["not_attached", 0], `${code} ${JSON.stringify(res.body)}`);
+    await clearReservations();
+  });
+  test(`8B.3 image: not attached when, between upload and attach, ${name}`, async () => {
+    const t = await createdTask();
+    t.images.during = change;
+    const res = await t.upload();
+    assert.deepEqual([res.body.outcome, res.body.code], ["not_attached", code], JSON.stringify(res.body));
+    assert.deepEqual(imageWrites(), ["POST /images"]);
+    await clearReservations();
+  });
+  for (const first of [401, 429, 503]) {
+    test(`8B.3 image: attach not resent after ${first} once ${name}`, async () => {
+      const t = await createdTask();
+      t.images.patch = [async () => { await change(); return answer(first); }];
+      const res = await t.upload();
+      // A 503 may have been applied; a refusal afterwards doesn't make that certain.
+      assert.equal(res.body.outcome, first === 503 ? "unknown" : "not_attached", JSON.stringify(res.body));
+      assert.deepEqual(imageWrites(), ["POST /images", "PATCH /services/900"]);
+      await clearReservations();
+    });
+  }
+}
+
+test("8B.3 image: the tenant hold is required, and lost ownership stops the attach", async () => {
+  const busy = await createdTask();
+  await lock.acquireExternalTenantReservation({ externalTenantId: busy.w.external, operationType: "bulk_system_push", operationId: "other", workspaceId: busy.w.workspaceId });
+  const refused = await busy.upload();
+  assert.deepEqual([refused.status, refused.body.outcome, writes().length], [409, "not_attached", 0]);
+  await clearReservations();
+  for (const lose of [dropReservation, () => pool.query("UPDATE external_tenant_reservations SET lease_expires_at = now() - interval '1 minute' WHERE workspace_id = $1", [current.workspaceId])]) {
+    const t = await createdTask();
+    t.images.during = lose;
+    const res = await t.upload();
+    assert.deepEqual([res.body.outcome, res.body.code], ["not_attached", "reservation_lost"], JSON.stringify(res.body));
+    assert.deepEqual(imageWrites(), ["POST /images"]);
+    await clearReservations();
+  }
+});
+
+for (const [name, set, outcome, sent] of [
+  ["a rejected upload", { post: status(400) }, "not_attached", 1],
+  ["an upload that returns no file path", { post: () => json({}) }, "not_attached", 1],
+  ["an unanswered upload", { post: () => { throw new TypeError("fetch failed"); } }, "not_attached", 1],
+  ["a rejected attach", { patch: [status(400)] }, "not_attached", 2],
+  ["an unanswered attach", { patch: Array(9).fill(status(500)) }, "unknown", -1],
+  ["an unreadable attach answer", { patch: Array(9).fill(text("<html>")) }, "unknown", -1],
+] as const) {
+  test(`8B.3 image: ${name} is reported as ${outcome}`, async () => {
+    const t = await createdTask();
+    Object.assign(t.images, set);
+    const res = await t.upload();
+    assert.equal(res.body.outcome, outcome, JSON.stringify(res.body));
+    assert.notEqual(res.status, 200);
+    assert.match(res.body.message, /ServiceTitan/);
+    assert.doesNotMatch(res.body.message, /create (it|the task) again/i);
+    if (sent > 0) assert.equal(writes().length, sent);
+    assert.deepEqual(await holds(), []);
+  });
+}
+
+// ── 8B.3: what the screen says ────────────────────────────────────────────
+test("8B.3: only an explicit server outcome is treated as created or rejected", async () => {
+  const { requestTaskCreation } = await import("../client/src/lib/createTask");
+  const read = (status: number, body: unknown) => requestTaskCreation("/synthetic", {}, (async () =>
+    typeof body === "string" ? new Response(body, { status }) : json(body, status)) as any);
+  const kind = async (status: number, body: unknown) => {
+    const r: any = await read(status, body);
+    return r.ok ? "created" : r.unconfirmed ? "unknown" : "rejected";
+  };
+  for (const s of [408, 500, 502, 503, 504]) assert.equal(await kind(s, { message: "Bad gateway" }), "unknown", `${s}`);
+  for (const [s, body] of [[200, {}], [200, { id: 1 }], [201, { id: 1 }], [201, { outcome: "created" }], [201, { outcome: "created", id: "1" }],
+    [200, "null"], [200, "<html>"], [403, "<html>"], [499, {}], [502, { outcome: "unknown" }]] as const) {
+    assert.equal(await kind(s, body), "unknown", `${s} ${JSON.stringify(body)}`);
+  }
+  assert.equal(await kind(201, { outcome: "created", id: 1 }), "created");
+  assert.equal(await kind(500, { outcome: "not_created", message: "x" }), "rejected");
+  // Refusals made before the route runs (sign-in, workspace, subscription).
+  for (const s of [400, 401, 402, 403, 404, 409]) assert.equal(await kind(s, { message: "No" }), "rejected", `${s}`);
+});
+
+test("8B.3: one message carries the creation, image and history outcomes together", async () => {
+  const { describeCreation } = await import("../client/src/lib/createTask");
+  const say = (historyRecorded: boolean, image: any) => describeCreation({ label: "Task", name: "Synthetic", price: 150, historyRecorded, image });
+  const clean = say(true, { outcome: "none" });
+  assert.equal(clean.warning, false);
+  assert.equal(say(true, { outcome: "attached" }).warning, false);
+  for (const history of [true, false]) {
+    for (const outcome of ["none", "attached", "not_attached", "unknown"]) {
+      const m = say(history, { outcome });
+      const all = `${m.title} ${m.description}`;
+      assert.match(all, /created in ServiceTitan/i);
+      assert.equal(/Push History/.test(all), !history);
+      assert.equal(/image (was not|could not be confirmed)/i.test(all), outcome === "not_attached" || outcome === "unknown");
+      assert.equal(m.warning, !history || outcome === "not_attached" || outcome === "unknown");
+      if (m.warning) assert.match(all, /Do not create it again/);
+    }
+  }
+});
+
+test("8B.3: a lost or unexpected image answer is never reported as success", async () => {
+  const { requestImageUpload } = await import("../client/src/lib/createTask");
+  const read = (respond: () => Promise<Response>) => requestImageUpload("/synthetic", {}, respond as any).then((r) => r.outcome);
+  assert.equal(await read(async () => json({ outcome: "attached" })), "attached");
+  assert.equal(await read(async () => json({ outcome: "not_attached", message: "No" }, 403)), "not_attached");
+  assert.equal(await read(async () => json({ message: "Too large" }, 413)), "not_attached");
+  assert.equal(await read(async () => new Response("<html>", { status: 413 })), "unknown");
+  assert.equal(await read(async () => json({})), "unknown");
+  assert.equal(await read(async () => json({ message: "gateway" }, 502)), "unknown");
+  assert.equal(await read(async () => { throw new TypeError("Failed to fetch"); }), "unknown");
 });

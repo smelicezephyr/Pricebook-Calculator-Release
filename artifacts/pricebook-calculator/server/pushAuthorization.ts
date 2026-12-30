@@ -19,7 +19,7 @@ import { workspaceEntitlements } from "./billingState";
 import { audit } from "./platformSecurity";
 import { resolveServiceTitanDestination, type ServiceTitanDestination } from "./servicetitan";
 import { effectiveWorkspaceAccess } from "./workspaceAuth";
-import { renewExternalTenantReservation } from "./externalTenantLock";
+import { pinExternalTenantReservation, renewExternalTenantReservation } from "./externalTenantLock";
 
 export const SNAPSHOT_VERSION = 1;
 
@@ -44,11 +44,11 @@ export type RefusalCode =
   | "subscription_ineligible" | "financial_policy_changed" | "authorization_unavailable"
   // Found by the worker about its own hold on the job and the external tenant.
   | "cancelled" | "ownership_lost" | "reservation_lost" | "reconciliation_required"
-  // Single-task creation.
+  // Single-task creation and its image.
   | "capacity_unavailable";
 
 export type ValidationStage =
-  | "submission" | "claim" | "reclaim" | "before_requests" | "before_write_batch" | "before_write_retry";
+  | "submission" | "claim" | "reclaim" | "before_requests" | "before_write_batch" | "before_write" | "before_write_retry";
 
 export interface ExecutionRefusal { code: RefusalCode; message: string }
 
@@ -221,7 +221,7 @@ const CREATION_MESSAGES: Partial<Record<RefusalCode, string>> = {
   workspace_access_removed: "Your workspace access was removed.",
   tenant_access_removed: "Your access to this tenant was removed.",
   permission_removed: "Your permission to add new tasks was removed.",
-  destination_changed: "The ServiceTitan destination changed while the task was being created.",
+  destination_changed: "The ServiceTitan destination changed after the request was made.",
   subscription_ineligible: "The workspace subscription no longer permits creating tasks.",
 };
 
@@ -232,9 +232,11 @@ export interface CreationRequest {
   hold: { externalTenantKey: string; ownerToken: string };
 }
 
-/** Asked before a creation request is sent again. Anything that can't be established refuses it. */
+const creationRefusal = (code: RefusalCode) => refuse(code, CREATION_MESSAGES[code] ?? MESSAGES[code]);
+
+/** Asked before a creation request is sent, the first time and again. Anything that can't be established refuses it. */
 export async function authorizeCreation({ target, provisionalItemId, hold }: CreationRequest): Promise<ExecutionRefusal | null> {
-  const no = (code: RefusalCode) => refuse(code, CREATION_MESSAGES[code] ?? MESSAGES[code]);
+  const no = creationRefusal;
   try {
     const { refusal, entitlements } = await checkAccess(target, "add_new");
     if (refusal) return no(refusal.code);
@@ -244,11 +246,24 @@ export async function authorizeCreation({ target, provisionalItemId, hold }: Cre
               (SELECT count(*)::int FROM managed_pricebook_items WHERE workspace_id = $1 AND status IN ('reserved', 'active', 'ambiguous')) AS used`,
       [target.workspaceId, target.tenantRecordId, provisionalItemId]);
     if (item.held !== "reserved" || (limit !== null && item.used > limit)) return no("capacity_unavailable");
-    if (!(await renewExternalTenantReservation(hold.externalTenantKey, hold.ownerToken))) return no("reservation_lost");
+    if (!(await pinExternalTenantReservation(hold.externalTenantKey, hold.ownerToken))) return no("reservation_lost");
     return null;
   } catch (error) {
     console.error("[PushAuthorization] Could not check a task creation:", error instanceof Error ? error.message : "unknown error");
     return no("authorization_unavailable");
+  }
+}
+
+/** Asked before each request that stores or attaches the image of a task this user just created. */
+export async function authorizeImage(target: ApprovedTarget, hold: CreationRequest["hold"]): Promise<ExecutionRefusal | null> {
+  try {
+    const { refusal } = await checkAccess(target, "add_new");
+    if (refusal) return creationRefusal(refusal.code);
+    if (!(await renewExternalTenantReservation(hold.externalTenantKey, hold.ownerToken))) return creationRefusal("reservation_lost");
+    return null;
+  } catch (error) {
+    console.error("[PushAuthorization] Could not check an image upload:", error instanceof Error ? error.message : "unknown error");
+    return creationRefusal("authorization_unavailable");
   }
 }
 

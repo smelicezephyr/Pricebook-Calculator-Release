@@ -394,19 +394,21 @@ test("OBSERVED F17: a push in which every update failed is recorded as completed
 });
 
 // ── Other routes that write to ServiceTitan ───────────────────────────────
-test("OBSERVED F19: an add-only user can replace the image of an existing service", async () => {
+test("SAFEGUARD F19: an add-only user can't replace the image of an existing service", async () => {
   const w = await use();
   await pool.query("INSERT INTO user_tenant_access (user_id, tenant_id) VALUES ($1, $2)", [w.ownerId, w.tenantId]);
   const res = await call("POST", `servicetitan/${w.tenantId}/services/101/image`,
     { imageData: Buffer.from("x").toString("base64"), filename: "a.png", mimeType: "image/png" }, { role: "user", permission: "add_new_only" });
-  assert.equal(res.status, 200);
-  assert.deepEqual(fake.writes.map((x) => `${x.method} ${x.path}`), ["POST /images", "PATCH /services/101"]);
+  assert.deepEqual([res.status, res.body.code], [403, "creation_not_verified"]);
+  assert.equal(fake.writes.length, 0);
 });
 
-test("OBSERVED F20: the success message replaces the image warning", () => {
-  let state = reducer({ toasts: [] }, { type: "ADD_TOAST", toast: { id: "1", title: "Task Created", description: "image upload failed" } } as any);
-  state = reducer(state, { type: "ADD_TOAST", toast: { id: "2", title: "Success" } } as any);
-  assert.deepEqual(state.toasts.map((t: any) => t.title), ["Success"]);
+test("SAFEGUARD F20: the one visible notification carries the creation and the image warning", async () => {
+  const { describeCreation } = await import("../client/src/lib/createTask");
+  const summary = describeCreation({ label: "Task", name: "Synthetic", price: 1, historyRecorded: true, image: { outcome: "not_attached" } });
+  const state = reducer({ toasts: [] }, { type: "ADD_TOAST", toast: { id: "1", title: summary.title, description: summary.description } } as any);
+  assert.equal(state.toasts.length, 1);
+  assert.match(String(state.toasts[0].description), /was created in ServiceTitan.*image was not attached/);
 });
 
 // ── SAFEGUARD: helpers ────────────────────────────────────────────────────

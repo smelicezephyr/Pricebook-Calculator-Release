@@ -37,6 +37,8 @@ export type ReservationAcquireResult =
 
 export const DEFAULT_RESERVATION_LEASE_MS = 120_000;
 
+const CREATION_IN_FLIGHT = "A task creation is waiting for ServiceTitan to answer.";
+
 /**
  * Builds a canonical external ServiceTitan tenant key incorporating environment
  * so separate workspaces targeting the same external ServiceTitan tenant coordinate
@@ -85,6 +87,16 @@ export async function acquireExternalTenantReservation(params: {
   const ownerToken = params.ownerToken ?? `res-${randomUUID()}`;
   const leaseMs = Math.max(1000, params.leaseDurationMs ?? DEFAULT_RESERVATION_LEASE_MS);
   const newLease = `${DB_NOW} + make_interval(secs => $8)`;
+
+  // A creation that never settled its hold (the process died, or uncertainty couldn't be recorded). No request
+  // can still be running after this long.
+  await pool.query(
+    `UPDATE external_tenant_reservations
+     SET status = 'ambiguous_reconciliation_required', ambiguity_reason = 'A task creation never reported its outcome.', updated_at = ${DB_NOW}
+     WHERE external_tenant_key = $1 AND status = 'active' AND ambiguity_reason = $2
+       AND heartbeat_at <= ${DB_NOW} - interval '10 minutes'`,
+    [key, CREATION_IN_FLIGHT],
+  );
 
   // ON CONFLICT locks the existing row before evaluating the condition and assignments, so expiry and the
   // new lease are both judged after any wait.
@@ -189,6 +201,25 @@ export async function renewExternalTenantReservation(
          AND status = 'active'
          AND lease_expires_at > ${DB_NOW}`,
       [externalTenantKey, ownerToken, Math.max(1000, leaseDurationMs) / 1000],
+    );
+    return (rowCount ?? 0) > 0;
+  });
+}
+
+/**
+ * The last ownership check before a task creation is sent. The hold can't lapse afterwards, so an outcome that
+ * is never recorded can't be taken over. Release or ambiguity marking by the owner ends it.
+ */
+export async function pinExternalTenantReservation(externalTenantKey: string, ownerToken: string): Promise<boolean> {
+  return withRowsLocked(LOCK_FOR_CHANGE, [externalTenantKey], async (client) => {
+    const { rowCount } = await client.query(
+      `UPDATE external_tenant_reservations
+       SET lease_expires_at = ${DB_NOW} + interval '100 years', heartbeat_at = ${DB_NOW}, updated_at = ${DB_NOW}, ambiguity_reason = $3
+       WHERE external_tenant_key = $1
+         AND owner_token = $2
+         AND status = 'active'
+         AND lease_expires_at > ${DB_NOW}`,
+      [externalTenantKey, ownerToken, CREATION_IN_FLIGHT],
     );
     return (rowCount ?? 0) > 0;
   });

@@ -503,14 +503,13 @@ test("11-13. Resilience: HTTP 429 + Retry-After + adaptive concurrency, transien
     // Permanent 422 must NOT be retried and must preserve structured validation message
     assert.ok(res.errors.some((e) => e.includes("Price: Price must be non-negative.")));
 
-    // Non-idempotent POST createService must NOT blindly send a second POST; reconciles via code lookup
+    // Non-idempotent POST createService must NOT blindly send a second POST. Since 8B.3 a service found by the
+    // same code doesn't confirm the creation: the outcome stays uncertain.
     const stApi = new ServiceTitanAPI(tenant, { retryBaseDelayMs: 10 });
-    const created = await stApi.createService({
-      code: "RECONCILE-CODE",
-      displayName: "Reconciled Task",
-      price: 250,
-    });
-    assert.equal(created.id, 99123);
+    await assert.rejects(
+      stApi.createService({ code: "RECONCILE-CODE", displayName: "Reconciled Task", price: 250 }),
+      (error: any) => error.ambiguous === true && error.notApplied === false,
+    );
     assert.equal(mock.counts.postService, 1, "Non-idempotent POST must NOT be retried blindly");
   } finally {
     mock.restore();
