@@ -171,7 +171,7 @@ export interface ServiceTitanAPIOptions {
   retryBaseDelayMs?: number;
   metrics?: ServiceTitanMetricsCollector;
   signal?: AbortSignal;
-  /** Asked before a write is sent again. A reason means it is not sent. */
+  /** Asked before every further send of a write, whatever caused it. A reason means it is not sent. */
   beforeWriteRetry?: () => Promise<{ message: string } | null>;
 }
 
@@ -533,51 +533,45 @@ export class ServiceTitanAPI {
     let refreshedTokenOnce = false;
 
     let attempts = 0;
+    let sends = 0;
     let outcomeUnknown = false;
+    // The only place a request leaves this method, so no resend path can skip the check on writes.
+    const send = async (token: string, signal: AbortSignal | undefined) => {
+      if (method !== "GET" && this.beforeWriteRetry && (sends > 0 || attempts > 1)) {
+        const stop = await this.beforeWriteRetry();
+        if (stop) {
+          const err: any = new Error(`Not sent again. ${stop.message}`);
+          err.retryable = false;
+          throw err;
+        }
+      }
+      sends++;
+      this.metrics?.recordRequest(operation);
+      return transportFetch(requestUrl, {
+        ...options,
+        signal,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "ST-App-Key": this.tenant.appKey,
+          "Content-Type": "application/json",
+          ...options.headers,
+        },
+      });
+    };
     return withRetry(
       async () => {
-        if (attempts++ > 0 && method !== "GET" && this.beforeWriteRetry) {
-          const stop = await this.beforeWriteRetry();
-          if (stop) {
-            // Nothing more is sent. An earlier attempt whose outcome is unknown stays unknown.
-            const err: any = new Error(`Not sent again. ${stop.message}`);
-            err.retryable = false;
-            err.ambiguous = outcomeUnknown;
-            throw err;
-          }
-        }
+        attempts++;
         const token = await this.getAccessToken();
         const { signal, cleanup, wasTimeout } = combineAbortSignals(this.requestTimeoutMs, this.signal);
 
         try {
-          this.metrics?.recordRequest(operation);
-          let response = await transportFetch(requestUrl, {
-            ...options,
-            signal,
-            headers: {
-              Authorization: `Bearer ${token}`,
-              "ST-App-Key": this.tenant.appKey,
-              "Content-Type": "application/json",
-              ...options.headers,
-            },
-          });
+          let response = await send(token, signal);
 
           // Bounded single OAuth token refresh on HTTP 401 with single-flight deduplication
           if (response.status === 401 && !refreshedTokenOnce) {
             refreshedTokenOnce = true;
             this.invalidateCachedToken(cacheKey, token);
-            const freshToken = await this.getAccessToken();
-            this.metrics?.recordRequest(operation);
-            response = await transportFetch(requestUrl, {
-              ...options,
-              signal,
-              headers: {
-                Authorization: `Bearer ${freshToken}`,
-                "ST-App-Key": this.tenant.appKey,
-                "Content-Type": "application/json",
-                ...options.headers,
-              },
-            });
+            response = await send(await this.getAccessToken(), signal);
           }
 
           if (!response.ok) {
@@ -648,7 +642,11 @@ export class ServiceTitanAPI {
         signal: this.signal,
         onRetry: ({ isRateLimited }) => this.metrics?.recordRetry(isRateLimited),
       },
-    );
+    ).catch((error: any) => {
+      // Once an attempt may have been applied, a later refusal or failure doesn't make it certain.
+      if (method !== "GET" && outcomeUnknown && error && typeof error === "object") error.ambiguous = true;
+      throw error;
+    });
   }
 
   async testConnection(): Promise<void> {

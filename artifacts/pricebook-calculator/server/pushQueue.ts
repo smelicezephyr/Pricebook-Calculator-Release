@@ -1,8 +1,9 @@
 import { EventEmitter } from "events";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
-import { pool } from "./db";
-import type { PushHistory } from "@shared/schema";
+import { and, eq, sql } from "drizzle-orm";
+import { db, pool } from "./db";
+import { pushHistory, type PushHistory } from "@shared/schema";
 
 const DEFAULT_MAX_CONCURRENT_PUSHES = 3;
 const MIN_CONCURRENT_PUSHES = 1;
@@ -292,6 +293,19 @@ export interface ClaimedPushJob {
   attemptCount: number;
   workerId: string;
   leaseExpiresAt: Date;
+}
+
+/** One claim of one job. The same process claiming the job again gets a higher attempt count. */
+export type PushClaim = Pick<ClaimedPushJob, "id" | "workerId" | "attemptCount">;
+
+/** What an execution knows about writes it has already sent. */
+export interface DispatchedEvidence {
+  processedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  ambiguousCount: number;
+  originalValues: string | null;
+  errorMessages: string | null;
 }
 
 export interface LeaseRecoverySummary {
@@ -605,36 +619,99 @@ class PushQueue extends EventEmitter {
     }
   }
 
+  /** Extends a lease that is still valid. An expired one is left for recovery. */
   async renewLease(
     historyId: number,
     workerId: string = this.workerId,
     leaseDurationMs: number = DEFAULT_LEASE_DURATION_MS,
+    attemptCount?: number,
   ): Promise<boolean> {
     const now = new Date();
     const leaseExpiresAt = new Date(now.getTime() + leaseDurationMs);
     const { rowCount } = await pool.query(
       `UPDATE push_history
        SET heartbeat_at = $3, lease_expires_at = $4
-       WHERE id = $1 AND status = 'in_progress' AND worker_id = $2`,
-      [historyId, workerId, now, leaseExpiresAt],
+       WHERE id = $1 AND status = 'in_progress' AND worker_id = $2 AND lease_expires_at > $3
+         AND ($5::int IS NULL OR attempt_count = $5)`,
+      [historyId, workerId, now, leaseExpiresAt, attemptCount ?? null],
     );
     return (rowCount ?? 0) > 0;
   }
 
-  async verifyLeaseOwnership(historyId: number, workerId: string): Promise<boolean> {
-    const { rows } = await pool.query(
-      `SELECT worker_id, status FROM push_history WHERE id = $1`,
-      [historyId],
+  async verifyLeaseOwnership(historyId: number, workerId: string, attemptCount?: number): Promise<boolean> {
+    const { rowCount } = await pool.query(
+      `SELECT 1 FROM push_history
+       WHERE id = $1 AND status = 'in_progress' AND worker_id = $2 AND lease_expires_at > $3
+         AND ($4::int IS NULL OR attempt_count = $4)`,
+      [historyId, workerId, new Date(), attemptCount ?? null],
     );
-    const row = rows[0];
-    return Boolean(row && row.status === "in_progress" && row.worker_id === workerId);
+    return (rowCount ?? 0) > 0;
   }
 
-  async markExternalWritesStarted(historyId: number): Promise<void> {
-    await pool.query(
-      `UPDATE push_history SET external_writes_started = true WHERE id = $1`,
-      [historyId],
+  /**
+   * The transition into external writing, in one statement: only the current claim, with a valid lease and
+   * no cancellation, may make it. Repeating it for later writes is harmless.
+   */
+  async markExternalWritesStarted(claim: PushClaim): Promise<boolean> {
+    const { rowCount } = await pool.query(
+      `UPDATE push_history SET external_writes_started = true
+       WHERE id = $1 AND status = 'in_progress' AND worker_id = $2 AND attempt_count = $3
+         AND lease_expires_at > $4 AND cancel_requested_at IS NULL`,
+      [claim.id, claim.workerId, claim.attemptCount, new Date()],
     );
+    return (rowCount ?? 0) > 0;
+  }
+
+  /** Writes the job record only while this claim still owns it. */
+  async updateClaimed(claim: PushClaim, updates: Partial<PushHistory>): Promise<boolean> {
+    const rows = await db.update(pushHistory).set(updates).where(and(
+      eq(pushHistory.id, claim.id),
+      eq(pushHistory.status, "in_progress"),
+      eq(pushHistory.workerId, claim.workerId),
+      eq(pushHistory.attemptCount, claim.attemptCount),
+      sql`${pushHistory.leaseExpiresAt} > ${new Date()}`,
+    )).returning({ id: pushHistory.id });
+    return rows.length > 0;
+  }
+
+  /**
+   * For an execution that lost its lease after writing. Keeps what it learned without touching status, lease
+   * or owner. A job that has written is never requeued, so no newer execution can be overwritten.
+   */
+  async recordDispatchedEvidence(claim: PushClaim, evidence: DispatchedEvidence): Promise<void> {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const { rows: [row] } = await client.query(
+        "SELECT error_messages FROM push_history WHERE id = $1 AND attempt_count = $2 AND external_writes_started FOR UPDATE",
+        [claim.id, claim.attemptCount],
+      );
+      if (row) {
+        const list = (json: string | null): string[] => {
+          try { return json ? JSON.parse(json) : []; } catch { return []; }
+        };
+        const errors = Array.from(new Set([...list(row.error_messages), ...list(evidence.errorMessages)]));
+        await client.query(
+          `UPDATE push_history
+           SET processed_count = GREATEST(COALESCE(processed_count, 0), $2),
+               updated_count = GREATEST(COALESCE(updated_count, 0), $3),
+               skipped_count = GREATEST(COALESCE(skipped_count, 0), $4),
+               ambiguous_count = GREATEST(COALESCE(ambiguous_count, 0), $5),
+               original_values = COALESCE($6, original_values),
+               error_count = $7,
+               error_messages = $8
+           WHERE id = $1`,
+          [claim.id, evidence.processedCount, evidence.updatedCount, evidence.skippedCount, evidence.ambiguousCount,
+            evidence.originalValues, errors.length, errors.length > 0 ? JSON.stringify(errors) : null],
+        );
+      }
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   async requestCancelForTenant(tenantId: number, workspaceId?: number, db: Pick<typeof pool, "query"> = pool): Promise<number> {

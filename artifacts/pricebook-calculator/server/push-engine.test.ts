@@ -606,7 +606,7 @@ test("14-17. Durable PostgreSQL queue: workspace fairness, same-tenant exclusivi
 
     // Worker restart / lease expiration recovery:
     // Mark c1 (jobA1_first) as having started external writes and expired lease -> MUST become 'failed' (NOT replayed!)
-    await pushQueue.markExternalWritesStarted(c1.id);
+    assert.equal(await pushQueue.markExternalWritesStarted(c1), true);
     await client.query(`UPDATE push_history SET lease_expires_at = now() - interval '5 minutes' WHERE id = $1`, [c1.id]);
     // Mark c2 (jobB1) as NOT having started external writes and expired lease -> MUST be safely re-queued to 'pending'!
     await client.query(`UPDATE push_history SET lease_expires_at = now() - interval '5 minutes' WHERE id = $1`, [c2.id]);

@@ -3,6 +3,7 @@
  *
  * Jobs are submitted through the real routes, held in the queue, then run by the real worker after something
  * changes. ServiceTitan is an in-process fake installed over fetch. Synthetic data, disposable database.
+ * The "8B.1" tests at the end cover every resend of a write, and worker ownership.
  */
 process.env.SESSION_SECRET = "synthetic-execution-authorization-secret-0123456789";
 
@@ -18,6 +19,7 @@ const { pricingMode } = await import("./billingEnvironment");
 const { registerRoutes } = await import("./routes");
 const { encryptCredential } = await import("./credentialEncryption");
 const { pushQueue } = await import("./pushQueue");
+const { processClaimedPushJob } = await import("./pushProcessor");
 
 // ── Fake ServiceTitan ─────────────────────────────────────────────────────
 interface Call_ { method: string; tenant: string; host: string; path: string }
@@ -339,7 +341,7 @@ for (const k of KINDS) {
     ["account suspended", "account_unavailable", () => sql("UPDATE users SET app_status = 'suspended' WHERE id = $1", [current.memberId])()],
     ["destination changed", "destination_changed", () => sql("UPDATE tenants SET tenant_id = '88880002' WHERE id = $1", [current.tenantId])()],
     ["coverage lapsed", "subscription_ineligible", () => subscription("paid_through = now() - interval '1 minute'")()],
-    ["the hold on the ServiceTitan tenant was lost", "authorization_unavailable",
+    ["the hold on the ServiceTitan tenant was lost", "reservation_lost",
       () => sql("DELETE FROM external_tenant_reservations WHERE workspace_id = $1", [current.workspaceId])()],
     ["minimum margin raised", "financial_policy_changed", () => sql("UPDATE settings SET gross_margin_min_percent = 50 WHERE workspace_id = $1", [current.workspaceId])()],
   ];
@@ -468,3 +470,286 @@ test("Retry and Reversal remain unavailable", async () => {
     assert.match(res.body.message, /temporarily unavailable/);
   }
 });
+
+// ── 8B.1: every further write attempt is re-authorized ────────────────────
+/** A provider refusal that asks to be retried at once. */
+const answer = (status: number, retryAfter = "0") =>
+  new Response(JSON.stringify({ message: "synthetic" }), { status, headers: { "content-type": "application/json", "retry-after": retryAfter } });
+const ONE_AT_A_TIME = { concurrency: 1, adaptiveConcurrency: false };
+/** The first write gets `status`; `then` happens before the worker can react. Later writes are normal. */
+function failFirstWrite(status: number, then: () => unknown = () => {}) {
+  let failed = false;
+  fake.intercept = async (method) => {
+    if (method !== "PATCH" || failed) return;
+    failed = true;
+    await then();
+    return answer(status);
+  };
+}
+const cancel = (id: number) => pool.query("UPDATE push_history SET cancel_requested_at = now() WHERE id = $1", [id]);
+const dropReservation = () => pool.query("DELETE FROM external_tenant_reservations WHERE workspace_id = $1", [current.workspaceId]);
+const clearReservations = () => pool.query("DELETE FROM external_tenant_reservations");
+const reservation = async (id: number) => (await pool.query("SELECT * FROM external_tenant_reservations WHERE operation_id = $1", [`push-${id}`])).rows[0];
+const sent = (w: World) => writes().map((r) => {
+  assert.deepEqual([r.host, r.tenant], ["api.servicetitan.io", w.external], "never another tenant or environment");
+  return r.path;
+});
+
+const WITHDRAWN: Array<[string, string, (id: number) => Promise<unknown>]> = [
+  ["push permission revoked", "permission_removed", () => member("push_permission = 'none'")()],
+  ["workspace membership removed", "workspace_access_removed",
+    () => sql("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", [current.workspaceId, current.memberId])()],
+  ["tenant assignment lost", "tenant_access_removed", () => sql("DELETE FROM user_tenant_access WHERE user_id = $1", [current.memberId])()],
+  ["destination changed", "destination_changed", () => sql("UPDATE tenants SET tenant_id = '88880003' WHERE id = $1", [current.tenantId])()],
+  ["cancellation requested", "cancelled", cancel],
+  ["reservation lost", "reservation_lost", dropReservation],
+  ["reservation expired", "reservation_lost", () => sql("UPDATE external_tenant_reservations SET lease_expires_at = now() - interval '1 minute' WHERE workspace_id = $1", [current.workspaceId])()],
+  ["reconciliation required", "reconciliation_required",
+    () => sql("UPDATE external_tenant_reservations SET status = 'ambiguous_reconciliation_required' WHERE workspace_id = $1", [current.workspaceId])()],
+];
+const RESENDS: Array<[number, (typeof WITHDRAWN)[number]]> = [
+  ...WITHDRAWN.map((c) => [401, c] as [number, (typeof WITHDRAWN)[number]]),
+  [429, WITHDRAWN[0]], [429, WITHDRAWN[5]], [504, WITHDRAWN[5]], [503, WITHDRAWN[5]], [504, WITHDRAWN[4]],
+];
+
+for (const k of KINDS) {
+  for (const status of [401, 429, 503, 504]) {
+    test(`8B.1 ${k.kind}: an authorized resend after ${status} goes through to the same destination`, async () => {
+      const w = await world();
+      const id = await queue(k, ONE_AT_A_TIME);
+      failFirstWrite(status);
+      const end = await run(id);
+      assert.deepEqual([end.status, end.updated_count, end.ambiguous_count], ["completed", 3, 0], end.error_messages);
+      assert.deepEqual(sent(w), ["/services/101", "/services/101", "/services/102", "/services/103"]);
+      assert.equal((await audits(id)).length, 0);
+    });
+  }
+
+  for (const [status, [name, code, change]] of RESENDS) {
+    test(`8B.1 ${k.kind}: no resend after ${status} once ${name}`, async () => {
+      const w = await world();
+      const id = await queue(k, ONE_AT_A_TIME);
+      failFirstWrite(status, () => change(id));
+      const end = await run(id);
+      assert.deepEqual(sent(w), ["/services/101"], "exactly the one request already sent");
+      const uncertain = status === 504 ? 1 : 0;
+      assert.deepEqual([end.status, end.updated_count, end.ambiguous_count, end.original_values ?? null],
+        ["cancelled", 0, uncertain, null], end.error_messages);
+      const [entry, ...more] = await audits(id);
+      assert.equal(more.length, 0);
+      assert.deepEqual([entry.action, entry.details.stage, entry.details.code, entry.details.attempted, entry.details.uncertain],
+        ["push.execution_stopped", "before_write_retry", code, 1, uncertain]);
+      await clearReservations();
+    });
+  }
+
+  test(`8B.1 ${k.kind}: cancelling during the retry delay stops the resend`, async () => {
+    const w = await world();
+    const id = await queue(k, ONE_AT_A_TIME);
+    let first = true;
+    fake.intercept = (method) => {
+      if (method !== "PATCH" || !first) return;
+      first = false;
+      setTimeout(() => void cancel(id), 250);
+      return answer(429, "1");
+    };
+    const end = await run(id);
+    assert.deepEqual(sent(w), ["/services/101"]);
+    assert.deepEqual([end.status, (await audits(id))[0].details.code], ["cancelled", "cancelled"]);
+  });
+
+  test(`8B.1 ${k.kind}: cancelling immediately before the first write sends nothing`, async () => {
+    await world();
+    const id = await queue(k);
+    const real = pushQueue.markExternalWritesStarted.bind(pushQueue) as (...a: any[]) => Promise<any>;
+    const held = mock.method(pushQueue, "markExternalWritesStarted", async (...a: any[]) => { await cancel(id); return real(...a); });
+    try {
+      const end = await run(id);
+      assert.equal(writes().length, 0);
+      assert.deepEqual([end.status, end.updated_count, end.external_writes_started], ["cancelled", 0, false]);
+      assert.equal((await audits(id))[0].details.code, "cancelled");
+    } finally {
+      held.mock.restore();
+    }
+  });
+
+  for (const [name, statuses] of [["a later refusal", [504, 400]], ["exhausted rate limiting", [504, 429, 429, 429, 429, 429, 429, 429]],
+    ["an authentication refresh", [504, 401, 400]]] as const) {
+    test(`8B.1 ${k.kind}: an uncertain write stays uncertain through ${name}`, async () => {
+      await world();
+      const id = await queue(k, ONE_AT_A_TIME);
+      const queued = [...statuses];
+      fake.intercept = (method, path) => (method === "PATCH" && path === "/services/101" && queued.length ? answer(queued.shift()!) : undefined);
+      const end = await run(id);
+      assert.deepEqual([end.status, end.updated_count, end.ambiguous_count], ["completed", 2, 1], end.error_messages);
+      assert.equal((await reservation(id)).status, "ambiguous_reconciliation_required");
+      await clearReservations();
+    });
+  }
+
+  const unconfirmable: Array<[string, () => { mock: { restore(): void } }]> = [
+    ["a database error during authorization", () => {
+      const real = pool.query.bind(pool) as (...a: any[]) => any;
+      return mock.method(pool, "query", ((...a: any[]) => {
+        if (writes().length && String(a[0]).includes("FROM user_tenant_access a WHERE")) return Promise.reject(new Error("synthetic database error"));
+        return real(...a);
+      }) as any);
+    }],
+    ["worker ownership that can't be confirmed", () => {
+      const real = pushQueue.markExternalWritesStarted.bind(pushQueue) as (...a: any[]) => Promise<any>;
+      return mock.method(pushQueue, "markExternalWritesStarted", async (...a: any[]) => {
+        if (writes().length) throw new Error("synthetic database error");
+        return real(...a);
+      });
+    }],
+  ];
+  for (const [name, breakIt] of unconfirmable) {
+    test(`8B.1 ${k.kind}: ${name} stops the resend`, async () => {
+      const w = await world();
+      const id = await queue(k, ONE_AT_A_TIME);
+      failFirstWrite(429);
+      const broken = breakIt();
+      try {
+        const end = await run(id);
+        assert.deepEqual(sent(w), ["/services/101"]);
+        assert.deepEqual([end.status, (await audits(id))[0].details.code], ["cancelled", "authorization_unavailable"]);
+        assert.doesNotMatch(end.error_messages, /synthetic database error/);
+      } finally {
+        broken.mock.restore();
+      }
+    });
+  }
+
+  test(`8B.1 ${k.kind}: progress that can't be saved stops further writes and keeps the evidence`, async () => {
+    const w = await world();
+    const id = await queue(k, ONE_AT_A_TIME);
+    const real = (pushQueue as any).updateClaimed.bind(pushQueue);
+    let broken = true;
+    const held = mock.method(pushQueue as any, "updateClaimed", async (...a: any[]) => {
+      if (broken) { broken = false; throw new Error("synthetic database error"); }
+      return real(...a);
+    });
+    try {
+      const end = await run(id);
+      assert.deepEqual(sent(w), ["/services/101"]);
+      assert.deepEqual([end.status, end.updated_count, JSON.parse(end.original_values).length], ["cancelled", 1, 1]);
+    } finally {
+      held.mock.restore();
+    }
+  });
+
+  // ── Worker ownership ────────────────────────────────────────────────────
+  /** Holds the worker at one request until the test lets it go. */
+  function holdAt(match: (method: string, path: string) => boolean) {
+    let arrive!: () => void, release!: () => void;
+    const reached = new Promise<void>((r) => (arrive = r)), released = new Promise<void>((r) => (release = r));
+    let held = false;
+    fake.intercept = async (method, path) => {
+      if (held || !match(method, path)) return;
+      held = true;
+      arrive();
+      await released;
+    };
+    return { reached, release };
+  }
+  const expireLease = (id: number) => pool.query("UPDATE push_history SET lease_expires_at = now() - interval '1 minute' WHERE id = $1", [id]);
+  const claim = async (id: number, worker?: string) => {
+    const job = await pushQueue.claimNextJob(worker);
+    assert.equal(job?.id, id);
+    return job!;
+  };
+
+  test(`8B.1 ${k.kind}: a lease that expires while the catalog loads sends nothing and is safely requeued`, async () => {
+    const w = await world();
+    const id = await queue(k);
+    const job = await claim(id);
+    const hold = holdAt((_m, path) => path === "/materials");
+    const running = processClaimedPushJob(job);
+    await hold.reached;
+    await expireLease(id);
+    hold.release();
+    await running;
+    assert.equal(writes().length, 0);
+    const left = await history(id);
+    assert.deepEqual([left.status, left.external_writes_started, left.error_messages], ["in_progress", false, null], "left for recovery");
+    assert.equal((await audits(id))[0].details.code, "ownership_lost");
+    assert.equal(await reservation(id), undefined);
+    assert.deepEqual((await pushQueue.recoverExpiredLeases()).requeuedIds, [id]);
+    assert.equal((await run(id)).status, "completed");
+    assert.equal(sent(w).length, 3);
+  });
+
+  test(`8B.1 ${k.kind}: an old execution can't act after the same process claims the job again`, async () => {
+    const w = await world();
+    const id = await queue(k);
+    const old = await claim(id);
+    const hold = holdAt((_m, path) => path === "/materials");
+    const running = processClaimedPushJob(old);
+    await hold.reached;
+    await expireLease(id);
+    await pool.query("UPDATE external_tenant_reservations SET lease_expires_at = now() - interval '1 minute' WHERE operation_id = $1", [`push-${id}`]);
+    const next = await claim(id, old.workerId);
+    assert.deepEqual([next.workerId, next.attemptCount], [old.workerId, old.attemptCount + 1]);
+    const nextHold = holdAt((_m, path) => path === "/materials");
+    const resumed = hold.release;
+    const current_ = processClaimedPushJob(next);
+    await nextHold.reached;
+    const owned = await reservation(id);
+    resumed();
+    await running;
+    assert.equal(writes().length, 0);
+    assert.equal((await history(id)).status, "in_progress");
+    assert.equal((await reservation(id)).owner_token, owned.owner_token, "the newer execution keeps its protection");
+    nextHold.release();
+    await current_;
+    assert.deepEqual([(await history(id)).status, sent(w).length], ["completed", 3]);
+  });
+
+  test(`8B.1 ${k.kind}: a worker that loses the job after a temporary failure neither resends nor finalizes`, async () => {
+    const w = await world();
+    const id = await queue(k, ONE_AT_A_TIME);
+    failFirstWrite(503, () => pool.query("UPDATE push_history SET worker_id = 'another', attempt_count = attempt_count + 1 WHERE id = $1", [id]));
+    await processClaimedPushJob(await claim(id));
+    assert.deepEqual(sent(w), ["/services/101"]);
+    const row = await history(id);
+    assert.deepEqual([row.status, row.worker_id, row.updated_count, row.error_messages], ["in_progress", "another", 0, null]);
+    assert.equal((await audits(id))[0].details.code, "ownership_lost");
+    await pool.query("UPDATE push_history SET status = 'cancelled' WHERE id = $1", [id]);
+    await clearReservations();
+  });
+
+  test(`8B.1 ${k.kind}: a lease that expires during a retry delay stops the resend`, async () => {
+    const w = await world();
+    const id = await queue(k, ONE_AT_A_TIME);
+    failFirstWrite(429, () => expireLease(id));
+    await processClaimedPushJob(await claim(id));
+    assert.deepEqual(sent(w), ["/services/101"]);
+    assert.equal((await audits(id))[0].details.code, "ownership_lost");
+    await pushQueue.recoverExpiredLeases();
+    assert.equal((await history(id)).status, "failed", "writes may have started: never requeued");
+    assert.equal(await pushQueue.claimNextJob(), null);
+    await clearReservations();
+  });
+
+  test(`8B.1 ${k.kind}: interrupted after writing, the old worker keeps its evidence and writes no more`, async () => {
+    const w = await world();
+    const id = await queue(k, ONE_AT_A_TIME);
+    const job = await claim(id);
+    const hold = holdAt((method, path) => method === "PATCH" && path === "/services/102");
+    const running = processClaimedPushJob(job);
+    await hold.reached;
+    await expireLease(id);
+    assert.deepEqual((await pushQueue.recoverExpiredLeases()).failedAmbiguousIds, [id]);
+    hold.release();
+    await running;
+    assert.deepEqual(sent(w), ["/services/101", "/services/102"]);
+    const row = await history(id);
+    assert.deepEqual([row.status, row.worker_id, row.updated_count], ["failed", null, 2]);
+    assert.deepEqual(JSON.parse(row.original_values).map((v: any) => [v.serviceId, v.originalPrice]), [[101, 10], [102, 10]]);
+    assert.ok(row.ambiguous_count >= 1);
+    assert.match(row.error_messages, /automatic replay suppressed/);
+    assert.equal(await pushQueue.claimNextJob(), null);
+    assert.equal((await reservation(id)).status, "ambiguous_reconciliation_required");
+    await clearReservations();
+  });
+}

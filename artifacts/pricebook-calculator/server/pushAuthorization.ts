@@ -40,7 +40,9 @@ export interface ExecutionSnapshot extends ServiceTitanDestination {
 export type RefusalCode =
   | "snapshot_incomplete" | "workspace_unavailable" | "account_unavailable" | "workspace_access_removed"
   | "tenant_unavailable" | "tenant_access_removed" | "permission_removed" | "destination_changed"
-  | "subscription_ineligible" | "financial_policy_changed" | "authorization_unavailable";
+  | "subscription_ineligible" | "financial_policy_changed" | "authorization_unavailable"
+  // Found by the worker about its own hold on the job and the external tenant.
+  | "cancelled" | "ownership_lost" | "reservation_lost" | "reconciliation_required";
 
 export type ValidationStage =
   | "submission" | "claim" | "reclaim" | "before_requests" | "before_write_batch" | "before_write_retry";
@@ -59,8 +61,12 @@ const MESSAGES: Record<RefusalCode, string> = {
   subscription_ineligible: "The workspace subscription no longer permits bulk repricing.",
   financial_policy_changed: "",
   authorization_unavailable: "Authorization for this push could not be confirmed.",
+  cancelled: "The push was cancelled.",
+  ownership_lost: "The worker running this push no longer holds the job.",
+  reservation_lost: "The exclusive hold on this ServiceTitan tenant was lost.",
+  reconciliation_required: "This ServiceTitan tenant has an uncertain earlier write that needs reconciliation.",
 };
-const refuse = (code: RefusalCode, message = MESSAGES[code]): ExecutionRefusal => ({ code, message });
+export const refuse = (code: RefusalCode, message = MESSAGES[code]): ExecutionRefusal => ({ code, message });
 
 const operationFor = (pushType: string | null | undefined) =>
   pushType === "update" ? "bulk_system_reprice" as const : pushType === "update_repair" ? "bulk_repair_reprice" as const : null;

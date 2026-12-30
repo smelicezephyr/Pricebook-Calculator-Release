@@ -3,6 +3,7 @@ import {
   authorizeExecution,
   auditRefusal,
   readExecutionSnapshot,
+  refuse,
   type ExecutionRefusal,
   type ExecutionSnapshot,
   type ValidationStage,
@@ -36,7 +37,7 @@ import { sendPushCompleteNotification } from "./email";
 import {
   acquireExternalTenantReservation,
   renewExternalTenantReservation,
-  verifyExternalTenantReservation,
+  isExternalTenantAwaitingReconciliation,
   markExternalTenantReservationAmbiguous,
   releaseExternalTenantReservation,
 } from "./externalTenantLock";
@@ -132,7 +133,6 @@ export interface PushExecutionHooks {
   checkCancelled?: () => Promise<boolean>;
   /** Asked before the first and every later write batch. False sends nothing further. */
   authorizeWrites?: () => Promise<boolean>;
-  onExternalWritesStart?: () => Promise<void>;
   onBatchPersist?: (snapshot: {
     processedCount: number;
     updatedCount: number;
@@ -453,7 +453,6 @@ async function executeUpdatesWithAdaptiveConcurrency(params: {
   );
 
   let cursor = 0;
-  let writesStarted = false;
   while (cursor < pendingUpdates.length) {
     if (await checkCancelled()) {
       wasCancelled = true;
@@ -466,8 +465,6 @@ async function executeUpdatesWithAdaptiveConcurrency(params: {
       results.cancelledCount = pendingUpdates.length - cursor;
       break;
     }
-    if (!writesStarted && hooks?.onExternalWritesStart) await hooks.onExternalWritesStart();
-    writesStarted = true;
 
     const batchSize = currentConcurrency;
     const batch = pendingUpdates.slice(cursor, cursor + batchSize);
@@ -1289,13 +1286,13 @@ export async function processRepairPush(
 // ─── Durable Queue Execution ──────────────────────────────────────────────────
 
 async function failWithoutChanges(job: ClaimedPushJob, record: PushHistory, refusal: ExecutionRefusal, stage: ValidationStage): Promise<void> {
-  if (!(await pushQueue.verifyLeaseOwnership(job.id, job.workerId))) return;
+  if (!(await pushQueue.verifyLeaseOwnership(job.id, job.workerId, job.attemptCount))) return;
   const message = `Operation stopped before any changes. ${refusal.message} No changes were made in ServiceTitan. Review it and submit the push again.`;
   await auditRefusal("push.execution_refused", refusal, {
     stage, historyId: job.id, workspaceId: record.workspaceId, tenantRecordId: record.tenantId,
     userId: record.pushedByUserId, operation: record.pushType,
   });
-  await storage.updatePushHistory(job.id, {
+  await pushQueue.updateClaimed(job, {
     status: "failed",
     completedAt: new Date(),
     workerId: null,
@@ -1342,7 +1339,7 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
   const heartbeatIntervalMs = Math.max(5_000, Math.floor(DEFAULT_LEASE_DURATION_MS / 4));
   const heartbeatTimer = setInterval(() => {
     void pushQueue
-      .renewLease(historyId, job.workerId, DEFAULT_LEASE_DURATION_MS)
+      .renewLease(historyId, job.workerId, DEFAULT_LEASE_DURATION_MS, job.attemptCount)
       .then((renewed) => {
         if (!renewed) {
           leaseLost = true;
@@ -1359,50 +1356,102 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
 
   const categoryIds: number[] = JSON.parse(historyItem.categoryIds || "[]");
 
-  let stopped: (ExecutionRefusal & { stage: ValidationStage }) | null = null;
-  const stillAuthorized = async (stage: ValidationStage) => {
-    if (!stopped) {
-      const refusal = await authorizeExecution(historyItem, tenant);
-      if (refusal) stopped = { ...refusal, stage };
+  type Stop = ExecutionRefusal & { stage: ValidationStage };
+  let stopped: Stop | null = null;
+  // Held per claim, so an earlier execution of this job (even by this process) can never pass for this one.
+  let reservation: { externalTenantKey: string; ownerToken: string } | undefined;
+  let externalWritesDispatched = false;
+  let progressUnsaved = false;
+
+  /** Everything that must still be true to send a write. Anything that can't be established refuses it. */
+  const findObstacle = async (): Promise<ExecutionRefusal | null> => {
+    try {
+      const denied = await authorizeExecution(historyItem, tenant);
+      if (denied) return denied;
+      const owned = () => pushQueue.verifyLeaseOwnership(historyId, job.workerId, job.attemptCount);
+      if (!(await owned())) {
+        leaseLost = true;
+        return refuse("ownership_lost");
+      }
+      if (await pushQueue.isCancellationRequestedInDb(historyId)) return refuse("cancelled");
+      if (!reservation) return refuse("reservation_lost");
+      const { externalTenantKey, ownerToken } = reservation;
+      if (!(await renewExternalTenantReservation(externalTenantKey, ownerToken, DEFAULT_LEASE_DURATION_MS))) {
+        return refuse(await isExternalTenantAwaitingReconciliation(externalTenantKey) ? "reconciliation_required" : "reservation_lost");
+      }
+      // Last, and atomic: the claim, lease and cancellation state at the moment of dispatch.
+      if (!(await pushQueue.markExternalWritesStarted(job))) {
+        if (await owned()) return refuse("cancelled");
+        leaseLost = true;
+        return refuse("ownership_lost");
+      }
+      externalWritesDispatched = true;
+      return null;
+    } catch (error) {
+      console.error(`[PushQueue] Could not confirm write protections for history ${historyId}:`, error instanceof Error ? error.message : "unknown error");
+      return refuse("authorization_unavailable");
     }
-    return stopped;
+  };
+
+  // Concurrent resends share a check, but never one that began before they asked.
+  let checking: Promise<Stop | null> | null = null;
+  let nextCheck: Promise<Stop | null> | null = null;
+  const stillAuthorized = (stage: ValidationStage): Promise<Stop | null> => {
+    if (stopped) return Promise.resolve(stopped);
+    if (checking) {
+      return (nextCheck ??= checking.then(() => {
+        nextCheck = null;
+        return stillAuthorized(stage);
+      }));
+    }
+    return (checking = findObstacle()
+      .then((obstacle) => {
+        if (obstacle) stopped ??= { ...obstacle, stage };
+        return stopped;
+      })
+      .finally(() => {
+        checking = null;
+      }));
   };
 
   const hooks: PushExecutionHooks = {
     queueWaitDurationMs,
     checkCancelled: async () => leaseLost || (await pushQueue.isCancellationRequestedInDb(historyId)),
-    onExternalWritesStart: () => pushQueue.markExternalWritesStarted(historyId),
-    authorizeWrites: async () => !(await stillAuthorized("before_write_batch")),
+    authorizeWrites: async () => {
+      if (progressUnsaved) {
+        stopped ??= { code: "authorization_unavailable", message: "Progress could not be saved, so no further updates were sent.", stage: "before_write_batch" };
+      }
+      return !(await stillAuthorized("before_write_batch"));
+    },
     apiOptions: {
       // A local test endpoint may listen on a new port since submission; its environment was verified above.
       baseUrl: snapshot.environment === "synthetic" ? undefined : snapshot.apiBaseUrl,
       authUrl: snapshot.environment === "synthetic" ? undefined : snapshot.authUrl,
       beforeWriteRetry: () => stillAuthorized("before_write_retry"),
     },
-    onBatchPersist: async (snapshot) => {
-      const stillOwned = await pushQueue.renewLease(historyId, job.workerId, DEFAULT_LEASE_DURATION_MS);
-      if (!stillOwned) {
-        leaseLost = true;
-        return;
+    onBatchPersist: async (progress) => {
+      try {
+        if (reservation) {
+          await renewExternalTenantReservation(reservation.externalTenantKey, reservation.ownerToken, DEFAULT_LEASE_DURATION_MS);
+        }
+        const saved = (await pushQueue.renewLease(historyId, job.workerId, DEFAULT_LEASE_DURATION_MS, job.attemptCount))
+          && (await pushQueue.updateClaimed(job, { ...progress, heartbeatAt: new Date() }));
+        if (!saved) {
+          leaseLost = true;
+          await pushQueue.recordDispatchedEvidence(job, progress);
+        }
+      } catch (error) {
+        // The results stay in memory for the final write; nothing more is sent on top of unrecorded work.
+        progressUnsaved = true;
+        console.error(`[PushQueue] Progress for history ${historyId} could not be saved:`, error instanceof Error ? error.message : "unknown error");
       }
-      await storage.updatePushHistory(historyId, {
-        processedCount: snapshot.processedCount,
-        updatedCount: snapshot.updatedCount,
-        skippedCount: snapshot.skippedCount,
-        errorCount: snapshot.errorCount,
-        ambiguousCount: snapshot.ambiguousCount,
-        originalValues: snapshot.originalValues,
-        errorMessages: snapshot.errorMessages,
-        heartbeatAt: new Date(),
-        leaseExpiresAt: new Date(Date.now() + DEFAULT_LEASE_DURATION_MS),
-      });
     },
   };
 
   try {
     const versionResolution = resolveJobFormulaVersionPolicies(persistedParams);
     if (!versionResolution.supported) {
-      await storage.updatePushHistory(historyId, {
+      await pushQueue.updateClaimed(job, {
         status: "failed",
         completedAt: new Date(),
         workerId: null,
@@ -1424,12 +1473,12 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
       tenantDbId: historyItem.tenantId,
       initiatedByUserId: historyItem.pushedByUserId ?? null,
       leaseDurationMs: DEFAULT_LEASE_DURATION_MS,
-      ownerToken: job.workerId,
+      ownerToken: `${job.workerId}#${job.attemptCount}`,
     });
     if (!reservationAttempt.acquired) {
       // Another operation holds the external tenant reservation; re-queue if active or fail if ambiguous
       if (reservationAttempt.conflict.status === "ambiguous_reconciliation_required") {
-        await storage.updatePushHistory(historyId, {
+        await pushQueue.updateClaimed(job, {
           status: "failed",
           completedAt: new Date(),
           workerId: null,
@@ -1440,7 +1489,7 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
           ]),
         });
       } else {
-        await storage.updatePushHistory(historyId, {
+        await pushQueue.updateClaimed(job, {
           status: "pending",
           workerId: null,
           leaseExpiresAt: null,
@@ -1449,30 +1498,8 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
       return;
     }
     const { externalTenantKey, ownerToken } = reservationAttempt.reservation;
-    let externalWritesDispatched = false;
-    const origOnExternalWritesStart = hooks.onExternalWritesStart;
-    hooks.onExternalWritesStart = async () => {
-      if (!(await verifyExternalTenantReservation(externalTenantKey, ownerToken))) {
-        leaseLost = true;
-        throw new Error("External tenant reservation ownership lost before dispatching external writes.");
-      }
-      externalWritesDispatched = true;
-      if (origOnExternalWritesStart) await origOnExternalWritesStart();
-    };
-    const origAuthorizeWrites = hooks.authorizeWrites!;
-    hooks.authorizeWrites = async () => {
-      // Later batches also need the hold on the external tenant; another operation may otherwise be writing to it.
-      if (externalWritesDispatched && !(await renewExternalTenantReservation(externalTenantKey, ownerToken, DEFAULT_LEASE_DURATION_MS))) {
-        stopped ??= { code: "authorization_unavailable", message: "The exclusive hold on this ServiceTitan tenant was lost.", stage: "before_write_batch" };
-        return false;
-      }
-      return origAuthorizeWrites();
-    };
-    const origOnBatchPersist = hooks.onBatchPersist;
-    hooks.onBatchPersist = async (snapshot) => {
-      await renewExternalTenantReservation(externalTenantKey, ownerToken, DEFAULT_LEASE_DURATION_MS);
-      if (origOnBatchPersist) await origOnBatchPersist(snapshot);
-    };
+    reservation = { externalTenantKey, ownerToken };
+    let finalized = false;
 
     try {
     const results = isRepairPush
@@ -1562,37 +1589,25 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
           hooks,
         );
 
-    // Lease ownership fence: if another worker reclaimed or recovery failed this job, do not overwrite DB state
-    if (leaseLost || !(await pushQueue.verifyLeaseOwnership(historyId, job.workerId))) {
-      console.warn(`[PushQueue] Skipping final status write for history ${historyId}; worker ${job.workerId} no longer owns lease.`);
-      return;
-    }
-
     // A refusal part-way is reported as stopped, never as a full success.
-    const halted = stopped as (ExecutionRefusal & { stage: ValidationStage }) | null;
+    if (leaseLost && results.cancelled) stopped ??= { ...refuse("ownership_lost"), stage: "before_write_batch" };
+    const halted = stopped as Stop | null;
     const attempted = results.updated + results.failed + results.ambiguous;
     let finalStatus: "completed" | "cancelled" | "failed" = results.cancelled || halted ? "cancelled" : "completed";
     if (halted) {
       const planned = attempted + results.cancelledCount;
-      if (attempted === 0) finalStatus = "failed";
+      if (attempted === 0 && halted.code !== "cancelled") finalStatus = "failed";
       results.errors.unshift(attempted === 0
         ? `Operation stopped before any changes. ${halted.message} No changes were made in ServiceTitan. Review it and submit the push again.`
-        : `Operation stopped after partial completion. ${halted.message} Stopped after ${results.updated} of ${planned} price updates; the rest were not sent.${
+        : `Operation stopped${results.updated > 0 ? " after partial completion" : ""}. ${halted.message} Stopped after ${results.updated} of ${planned} price updates; the rest were not sent.${
           results.ambiguous > 0 ? ` Reconciliation required: ${results.ambiguous} update(s) have an unknown outcome. Check them in ServiceTitan.` : ""}`);
-    }
-
-    if (halted) {
       await auditRefusal(attempted === 0 ? "push.execution_refused" : "push.execution_stopped", halted, {
         stage: halted.stage, historyId, workspaceId: historyItem.workspaceId, tenantRecordId: historyItem.tenantId,
         userId: historyItem.pushedByUserId, operation: historyItem.pushType,
         confirmed: results.updated, attempted, uncertain: results.ambiguous,
       });
     }
-    await storage.updatePushHistory(historyId, {
-      status: finalStatus,
-      completedAt: new Date(),
-      workerId: null,
-      leaseExpiresAt: null,
+    const outcome = {
       processedCount: results.processed,
       updatedCount: results.updated,
       skippedCount: results.skipped,
@@ -1600,8 +1615,22 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
       ambiguousCount: results.ambiguous,
       errorMessages: results.errors.length > 0 ? JSON.stringify(results.errors) : null,
       originalValues: results.originalValues,
+    };
+    finalized = !leaseLost && await pushQueue.updateClaimed(job, {
+      ...outcome,
+      status: finalStatus,
+      completedAt: new Date(),
+      workerId: null,
+      leaseExpiresAt: null,
       metrics: JSON.stringify(results.metrics),
     });
+    // Without the claim the record's state belongs to recovery or a newer execution; only evidence is added.
+    if (!finalized) {
+      leaseLost = true;
+      console.warn(`[PushQueue] Skipping final status write for history ${historyId}; worker ${job.workerId} no longer owns lease.`);
+      await pushQueue.recordDispatchedEvidence(job, outcome);
+      return;
+    }
 
     if (results.ambiguous > 0) {
       await markExternalTenantReservationAmbiguous(
@@ -1631,11 +1660,12 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
       },
     }).catch(() => console.warn(`[PushQueue] Completion email could not be prepared for history ${historyId}`));
     } finally {
-      if (externalWritesDispatched && leaseLost) {
+      // Writes without a recorded result are unknown, whatever interrupted them.
+      if (externalWritesDispatched && !finalized) {
         await markExternalTenantReservationAmbiguous(
           externalTenantKey,
           ownerToken,
-          `Worker lost reservation ownership after external writes began for push ${historyId}.`,
+          `Worker could not record the result after external writes began for push ${historyId}.`,
         ).catch(() => {});
       } else {
         await releaseExternalTenantReservation(externalTenantKey, ownerToken).catch(() => {});
@@ -1643,7 +1673,7 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
     }
   } catch (err: any) {
     console.error(`[PushQueue] Push failed for history ${historyId}:`, err);
-    await storage.updatePushHistory(historyId, {
+    await pushQueue.updateClaimed(job, {
       status: "failed",
       completedAt: new Date(),
       workerId: null,

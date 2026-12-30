@@ -185,10 +185,19 @@ export async function renewExternalTenantReservation(
      SET lease_expires_at = $3, heartbeat_at = $4, updated_at = $4
      WHERE external_tenant_key = $1
        AND owner_token = $2
-       AND status = 'active'`,
+       AND status = 'active'
+       AND lease_expires_at > $4`,
     [externalTenantKey, ownerToken, nextExpiry, now],
   );
   return (rowCount ?? 0) > 0;
+}
+
+export async function isExternalTenantAwaitingReconciliation(externalTenantKey: string): Promise<boolean> {
+  const { rows } = await pool.query(
+    "SELECT 1 FROM external_tenant_reservations WHERE external_tenant_key = $1 AND status = 'ambiguous_reconciliation_required'",
+    [externalTenantKey],
+  );
+  return rows.length > 0;
 }
 
 /**
