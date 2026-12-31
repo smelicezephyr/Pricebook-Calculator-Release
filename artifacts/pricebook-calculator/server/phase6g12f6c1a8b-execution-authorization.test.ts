@@ -22,6 +22,7 @@ const { encryptCredential } = await import("./credentialEncryption");
 const { pushQueue } = await import("./pushQueue");
 const { processClaimedPushJob } = await import("./pushProcessor");
 const lock = await import("./externalTenantLock");
+const { clearServiceTitanTokenCache } = await import("./servicetitan");
 
 // ── Fake ServiceTitan ─────────────────────────────────────────────────────
 interface Call_ { method: string; tenant: string; host: string; path: string }
@@ -53,6 +54,7 @@ globalThis.fetch = (async (input: any, init: any = {}) => {
   const one = path.match(/^\/services\/(\d+)$/);
   if (method === "PATCH" && one) {
     const body = JSON.parse(init.body);
+    if (body.assets) return json({ ...service(Number(one[1])), assets: body.assets });
     fake.prices.set(Number(one[1]), body.price);
     return json(service(Number(one[1])));
   }
@@ -1417,4 +1419,83 @@ test("8B.3: a lost or unexpected image answer is never reported as success", asy
   assert.equal(await read(async () => json({})), "unknown");
   assert.equal(await read(async () => json({ message: "gateway" }, 502)), "unknown");
   assert.equal(await read(async () => { throw new TypeError("Failed to fetch"); }), "unknown");
+});
+
+// ── 8C.1: what confirms an attachment ─────────────────────────────────────
+const asset = (url = "synthetic/a.png", type = "Image") => ({ type, url, isDefault: true });
+const UNCONFIRMING: Array<[string, string]> = [
+  ["another service", '{"id":999}'], ["another service with the same asset", JSON.stringify({ id: 999, assets: [asset()] })],
+  ["an empty object", "{}"], ["null", "null"], ["an array", "[]"], ["a bare number", "900"], ["an empty body", ""],
+  ["no assets", '{"id":900}'], ["an empty asset list", '{"id":900,"assets":[]}'], ["assets that aren't a list", '{"id":900,"assets":{}}'],
+  ["a null asset", '{"id":900,"assets":[null]}'], ["a different file", JSON.stringify({ id: 900, assets: [asset("synthetic/other.png")] })],
+  ["the file as a document", JSON.stringify({ id: 900, assets: [asset("synthetic/a.png", "Attachment")] })],
+  ["a text service ID", JSON.stringify({ id: "900", assets: [asset()] })], ["no service ID", JSON.stringify({ assets: [asset()] })],
+];
+for (const [name, answered] of UNCONFIRMING) {
+  test(`8C.1 image: an update answered with ${name} is unconfirmed`, async () => {
+    const t = await createdTask();
+    t.images.patch = Array(9).fill(text(answered));
+    const res = await t.upload();
+    assert.deepEqual([res.status, res.body.outcome], [502, "unknown"], JSON.stringify(res.body));
+    assert.equal(writes().filter((r) => r.path === "/services").length, 0, "nothing is recreated");
+    assert.deepEqual(await holds(), []);
+    assert.deepEqual((await state()).history, ["new_system completed"], "the creation stays confirmed");
+  });
+}
+test("8C.1 image: the requested service listing the stored file confirms it, among other assets", async () => {
+  const t = await createdTask();
+  t.images.patch = [() => json({ id: 900, assets: [asset("synthetic/older.png"), asset()] })];
+  assert.equal((await t.upload()).body.outcome, "attached");
+});
+for (const [name, path] of [["spaces", "   "], ["tabs and newlines", "\t\n"], ["a number", 7], ["nothing", ""]] as const) {
+  test(`8C.1 image: a stored path of ${name} is never attached`, async () => {
+    const t = await createdTask();
+    t.images.post = () => json({ path });
+    const res = await t.upload();
+    assert.equal(res.body.outcome, "not_attached", JSON.stringify(res.body));
+    assert.deepEqual(imageWrites(), ["POST /images"]);
+  });
+}
+
+// ── 8C.1: the grant must still be valid at every send ─────────────────────
+const expire = () => { const real = Date.now.bind(Date); mock.method(Date, "now", () => real() + 11 * 60_000); };
+const EXPIRY: Array<[string, (t: Awaited<ReturnType<typeof createdTask>>) => void, string, string[]]> = [
+  ["during sign-in", () => { clearServiceTitanTokenCache(); fake.auth = () => { expire(); }; }, "not_attached", []],
+  ["between upload and attach", (t) => { t.images.during = expire; }, "not_attached", ["POST /images"]],
+  ["during sign-in after a 401", (t) => { t.images.patch = [() => { fake.auth = () => { expire(); }; return answer(401); }]; }, "not_attached", ["POST /images", "PATCH /services/900"]],
+  ["before the resend after a 429", (t) => { t.images.patch = [() => { expire(); return answer(429); }]; }, "not_attached", ["POST /images", "PATCH /services/900"]],
+  ["before the resend after a 503", (t) => { t.images.patch = [() => { expire(); return answer(503); }]; }, "unknown", ["POST /images", "PATCH /services/900"]],
+];
+for (const [name, arrange, outcome, sent] of EXPIRY) {
+  test(`8C.1 image: nothing more is sent once the grant expires ${name}`, async () => {
+    const t = await createdTask();
+    arrange(t);
+    try {
+      const res = await t.upload();
+      assert.deepEqual([res.body.outcome, res.body.code], [outcome, "creation_expired"], JSON.stringify(res.body));
+      assert.deepEqual(imageWrites(), sent);
+      assert.deepEqual(await holds(), []);
+    } finally {
+      mock.restoreAll();
+    }
+  });
+}
+
+// ── 8C.1: the screen's idea of a created task ─────────────────────────────
+test("8C.1: only a positive safe-integer ID in a consistent answer counts as created", async () => {
+  const { requestTaskCreation } = await import("../client/src/lib/createTask");
+  const kind = async (status: number, body: string) => {
+    const r: any = await requestTaskCreation("/synthetic", {}, (async () => new Response(body, { status })) as any);
+    return r.ok ? "created" : r.unconfirmed ? "unknown" : "rejected";
+  };
+  for (const id of ["0", "-1", "1.5", "9007199254740993", '"1"', "true", "null", "[1]", "{}", "1e400"]) {
+    assert.equal(await kind(201, `{"outcome":"created","id":${id}}`), "unknown", id);
+  }
+  for (const [status, body] of [[201, '{"outcome":"created"}'], [201, '{"outcome":"created","id":1'], [201, "[]"],
+    [500, '{"outcome":"created","id":1}'], [201, '{"outcome":"not_created","id":1}'], [500, '{"outcome":"not_created","id":1}'],
+    [201, '{"outcome":"not_created"}'], [201, '{"outcome":"unknown","id":1}'], [400, '{"outcome":"unknown"}'], [403, '{"id":1}']] as const) {
+    assert.equal(await kind(status, body), "unknown", `${status} ${body}`);
+  }
+  assert.equal(await kind(201, '{"outcome":"created","id":9007199254740991}'), "created");
+  assert.equal(await kind(403, '{"outcome":"not_created","message":"x"}'), "rejected");
 });

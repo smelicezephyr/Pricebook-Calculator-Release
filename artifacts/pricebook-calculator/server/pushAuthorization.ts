@@ -20,6 +20,7 @@ import { audit } from "./platformSecurity";
 import { resolveServiceTitanDestination, type ServiceTitanDestination } from "./servicetitan";
 import { effectiveWorkspaceAccess } from "./workspaceAuth";
 import { pinExternalTenantReservation, renewExternalTenantReservation } from "./externalTenantLock";
+import type { CreationGrant } from "./creationGrant";
 
 export const SNAPSHOT_VERSION = 1;
 
@@ -45,7 +46,7 @@ export type RefusalCode =
   // Found by the worker about its own hold on the job and the external tenant.
   | "cancelled" | "ownership_lost" | "reservation_lost" | "reconciliation_required"
   // Single-task creation and its image.
-  | "capacity_unavailable";
+  | "capacity_unavailable" | "creation_expired";
 
 export type ValidationStage =
   | "submission" | "claim" | "reclaim" | "before_requests" | "before_write_batch" | "before_write" | "before_write_retry";
@@ -69,6 +70,7 @@ const MESSAGES: Record<RefusalCode, string> = {
   reservation_lost: "The exclusive hold on this ServiceTitan tenant was lost.",
   reconciliation_required: "This ServiceTitan tenant has an uncertain earlier write that needs reconciliation.",
   capacity_unavailable: "The managed-item capacity held for this task is no longer available.",
+  creation_expired: "The time allowed for adding this image has passed.",
 };
 export const refuse = (code: RefusalCode, message = MESSAGES[code]): ExecutionRefusal => ({ code, message });
 
@@ -255,11 +257,13 @@ export async function authorizeCreation({ target, provisionalItemId, hold }: Cre
 }
 
 /** Asked before each request that stores or attaches the image of a task this user just created. */
-export async function authorizeImage(target: ApprovedTarget, hold: CreationRequest["hold"]): Promise<ExecutionRefusal | null> {
+export async function authorizeImage(grant: CreationGrant, hold: CreationRequest["hold"]): Promise<ExecutionRefusal | null> {
   try {
-    const { refusal } = await checkAccess(target, "add_new");
+    const { refusal } = await checkAccess(grant, "add_new");
     if (refusal) return creationRefusal(refusal.code);
     if (!(await renewExternalTenantReservation(hold.externalTenantKey, hold.ownerToken))) return creationRefusal("reservation_lost");
+    // Last, so that waiting on sign-in, the checks above or a retry delay can't outlast the grant.
+    if (!(grant.expiresAt > Date.now())) return creationRefusal("creation_expired");
     return null;
   } catch (error) {
     console.error("[PushAuthorization] Could not check an image upload:", error instanceof Error ? error.message : "unknown error");

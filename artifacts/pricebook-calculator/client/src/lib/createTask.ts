@@ -26,8 +26,9 @@ export async function requestTaskCreation(url: string, body: unknown, send: type
   const result = await post(url, body, send);
   if (result) {
     const { status, ok, answer } = result;
-    if (ok && answer.outcome === "created" && typeof answer.id === "number") return { ok: true, task: answer };
-    const rejected = !ok && (answer.outcome === "not_created"
+    // The same identity rule the server applies.
+    if (ok && answer.outcome === "created" && Number.isSafeInteger(answer.id) && answer.id > 0) return { ok: true, task: answer };
+    const rejected = !ok && answer.id === undefined && (answer.outcome === "not_created"
       || (answer.outcome === undefined && REFUSED_BEFORE_DISPATCH.includes(status)));
     if (rejected) return { ok: false, unconfirmed: false, message: answer.message || "The task was not created." };
     if (answer.outcome === "unknown" && answer.message) return { ok: false, unconfirmed: true, message: answer.message };

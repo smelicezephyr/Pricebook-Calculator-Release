@@ -1294,7 +1294,7 @@ export class ServiceTitanAPI {
     const uploaded = await this.storeImage(imageBuffer, filename, mimeType).catch((error: any) => {
       throw Object.assign(error, { notApplied: true });
     });
-    return this.request<PricebookService>(
+    const updated = await this.request<any>(
       `/pricebook/v2/tenant/${this.tenant.tenantId}/services/${serviceId}`,
       {
         method: "PATCH",
@@ -1304,6 +1304,13 @@ export class ServiceTitanAPI {
       },
       { operation: "uploadImage", idempotent: true },
     );
+    // The documented answer is the updated service with its assets. Only that service listing the stored file
+    // confirms the attachment; anything else may or may not have applied.
+    if (updated?.id !== serviceId || !Array.isArray(updated.assets)
+      || !updated.assets.some((asset: any) => asset?.type === "Image" && asset.url === uploaded)) {
+      throw new Error("ServiceTitan's answer did not confirm the image attachment.");
+    }
+    return updated;
   }
 
   private async storeImage(imageBuffer: Buffer, filename: string, mimeType: string): Promise<string> {
@@ -1333,7 +1340,7 @@ export class ServiceTitanAPI {
     }
 
     const uploadResult: any = await uploadResponse.json();
-    if (typeof uploadResult?.path !== "string" || !uploadResult.path) {
+    if (typeof uploadResult?.path !== "string" || !uploadResult.path.trim()) {
       throw new Error("ServiceTitan did not return a stored image.");
     }
     return uploadResult.path;
