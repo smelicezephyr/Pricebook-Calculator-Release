@@ -546,3 +546,17 @@ mtime_ms = 1798743213964
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/7499801c-9999-45dc-b44a-dee64e6fcfa8/24cedadb-32b9-493c-92d7-5b913aa6d3c4"
 storage_version_token = "1798743216184292"
 content_type = "text/markdown"
+
+[[outputs]]
+id = "CRSfsq78d34FaJ2z8mDzl"
+uri = "file://artifacts/pricebook-calculator/docs/phase6g12f6c1a8d1a-integrity-and-parity.md"
+type = "text"
+title = "Integration integrity and parity report"
+description = "Findings, evidence, calculation matrix, test results, risks and owner decisions"
+logical_id = "870da987-1a82-47de-b378-b503cb3fd8a5"
+content_hash = "sha256:d299456686f2bf18b61ec50685436586ed94360fd1199db4a2981b115ad5addc"
+size = 18152
+mtime_ms = 1798747563482
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/870da987-1a82-47de-b378-b503cb3fd8a5/496d85f8-1e38-43f5-ae87-7d1c1d4e2fb8"
+storage_version_token = "1798747577127660"
+content_type = "text/markdown"
