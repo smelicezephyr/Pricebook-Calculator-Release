@@ -1,6 +1,6 @@
 # Phase 6G.12F.6C.1A.8D.1A: selection and catalog integrity, integration parity
 
-Status: **implemented locally, awaiting independent review.** Commercial application only; the internal Zephyr
+Status: **implemented locally, awaiting independent review.** Commercial application only; the internal
 application was not accessed. ServiceTitan was a fake throughout. No schema change, migration, publish or push. Retry
 and Reversal remain disabled.
 
@@ -88,7 +88,7 @@ The limits are unchanged. An identical repeat on one page is dropped.
 
 ## 5. Discount fields (investigation only)
 
-| | Commercial | Zephyr (as reported by the reviewer) |
+| | Commercial | Internal app (as reported by the reviewer) |
 |---|---|---|
 | Field | `allowDiscountCodes`, default true | `allowDiscounts`, default false |
 | Membership | `allowMembershipDiscounts`, default true | same |
@@ -110,7 +110,7 @@ ServiceTitan screen shows. Decide the default (O4) after that.
 
 ## 6. Technician compensation (investigation only)
 
-| Source | Commercial | Zephyr (as reported) |
+| Source | Commercial | Internal app (as reported) |
 |---|---|---|
 | Settings, HRM, Dispatch, JPM technicians; payroll settings per technician | Yes | Yes |
 | Settings employees, HRM employees | No | Yes |
@@ -138,7 +138,7 @@ the source chosen; compare the highest rate with the payroll screen. Then decide
 
 ## 7. Calculation behaviour and matrix (investigation only)
 
-**This does not establish parity with Zephyr.** It is the commercial output for stated inputs, formula
+**This does not establish parity with the internal application.** It is the commercial output for stated inputs, formula
 `2026-12-phase4-v1`, for an independent comparison.
 
 | Item | Installation | Repair |
