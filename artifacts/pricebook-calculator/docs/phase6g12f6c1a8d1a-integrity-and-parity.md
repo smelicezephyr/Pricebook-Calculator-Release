@@ -238,3 +238,25 @@ exact updated IDs, history. Evidence: `evidence/8d1a-mobile-confirm.jpg`, `evide
 | O6 | Accept a "partial" highest rate | Require acknowledgement; don't store it silently |
 | O7 | Maximum age for a stored technician rate in bulk pushes | Same 24 hours as quotes |
 | O8 | An explicit zero quantity | Keep "not priced" unless a real business use exists |
+
+## Verification and checkpoints
+
+Source code is final at `da6c087`; later commits change only this document.
+
+| Check | Result |
+|---|---|
+| Full regression, run 1 and run 2 | Each 59/59 suites, 1120/1120 tests, 0 skipped; disposable databases removed |
+| New suite (part of the above) | 178/178 |
+| Type check, production build, audit schema compatibility | Pass |
+| Schema safety | Suite passes; no schema or migration files changed |
+
+An earlier pair of runs on the same source had one clean run and one with two failures (1118/1120). The product
+identity check flagged a company name in this document (removed). One admin record-isolation test did not find a list
+row in time; that file and screen are unchanged, it then passed three times alone and in both final runs. It is
+probably load-sensitive; the cause was not proven.
+
+| Checkpoint | Commit |
+|---|---|
+| A: category selection | `4c4f2ed` |
+| B: catalog and cost integrity | `da6c087` |
+| C: parity findings and matrix | `616eb70`, `d88b2af`, plus the commit adding this section |
