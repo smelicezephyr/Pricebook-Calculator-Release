@@ -504,3 +504,31 @@ mtime_ms = 1798649625704
 storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/a9c1f182-1f1b-4a61-a2de-6011cbdaaf47/4d1d56bf-d8f7-459f-ade0-a532c1908b25"
 storage_version_token = "1798649626218814"
 content_type = "text/markdown"
+
+[[outputs]]
+id = "__lYF_ZObfCHJ2kIo4b-l"
+uri = "file://artifacts/pricebook-calculator/docs/phase6g12f6c1a8c1-attachment-confirmation.md"
+type = "text"
+title = "8C.1 Part A: completion report"
+description = "Attachment confirmation, ID validation and grant expiry"
+logical_id = "faf75cef-7d69-4914-8b60-5a7e8ae196b0"
+content_hash = "sha256:74d36663f9a34e2ce82ff7106da7b0619a92b73c134ceaf77995b678efff3cb3"
+size = 3841
+mtime_ms = 1798735384435
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/faf75cef-7d69-4914-8b60-5a7e8ae196b0/750a4fac-f009-4663-b971-d1545c5277e4"
+storage_version_token = "1798735389028791"
+content_type = "text/markdown"
+
+[[outputs]]
+id = "2A7S4vdmbxC6c5mmLWGHi"
+uri = "file://artifacts/pricebook-calculator/docs/phase6g12f6c1a8c-recovery-architecture.md"
+type = "text"
+title = "8C.1 Part B: recovery architecture (design only)"
+description = "For independent review before any implementation"
+logical_id = "35653f5c-379d-45fe-aa23-61bed565e979"
+content_hash = "sha256:e7d91a3831329b59575b72e978426b23e3d9cb57c6daf0a5adb32a301b2d2da7"
+size = 30872
+mtime_ms = 1798734198136
+storage_uri = "gcs://replit-rams-assets-worf/rams/assets/repl:89ddf246-caaf-4127-b2e0-3b2b396f988a/35653f5c-379d-45fe-aa23-61bed565e979/24cf0b05-9841-4a06-8520-02ba2ba81160"
+storage_version_token = "1798735389426183"
+content_type = "text/markdown"
