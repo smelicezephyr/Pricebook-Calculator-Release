@@ -61,3 +61,8 @@ does. No existing assertion changed.
 
 The URL assumption above; the numeric creation ID is now confirmed by documentation but not live; an uncertain upload
 releases the tenant; the grant can be replayed by the same user within ten minutes; a check and its send are not atomic.
+
+## Full regression results
+
+Final code (commit `4e1af3a`), run twice in sequence: 57 of 57 suites and 869 of 869 tests each time; disposable
+databases and test role dropped. Type check, production build, audit compatibility and schema safety passed.
