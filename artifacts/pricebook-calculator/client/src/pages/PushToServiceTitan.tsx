@@ -28,6 +28,7 @@ import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, Command
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { BulkPushConfirm } from "@/components/BulkPushConfirm";
+import { excludedSubcategories } from "@/lib/categorySelection";
 import { describeCreation, requestImageUpload, requestTaskCreation, type ImageResult } from "@/lib/createTask";
 import { CreationNotice, type Notice } from "@/components/CreationNotice";
 import { useLocation } from "wouter";
@@ -550,6 +551,7 @@ export default function PushToServiceTitan() {
     setConnectionStatus('testing');
     setCategories([]);
     setSelectedCategories(new Set());
+    setSelectedRepairCategories(new Set());
     setPushSubmitted(false);
     setNewTaskCategoryId(null);
     setNewTaskGlAccount("Revenue");
@@ -598,11 +600,17 @@ export default function PushToServiceTitan() {
     setIsLoadingCategories(true);
     try {
       const response = await fetch(`/api/servicetitan/${tenantId}/categories`);
-      if (response.ok) {
-        const data = await response.json();
-        setCategories(data);
-      }
+      if (!response.ok) throw new Error("categories unavailable");
+      const data: Category[] = await response.json();
+      setCategories(data);
+      // A category that is gone must not stay ticked out of sight.
+      const stillThere = (prev: Set<number>) => new Set(data.filter((c) => c.active && prev.has(c.id)).map((c) => c.id));
+      setSelectedCategories(stillThere);
+      setSelectedRepairCategories(stillThere);
     } catch (err) {
+      setCategories([]);
+      setSelectedCategories(new Set());
+      setSelectedRepairCategories(new Set());
       toast({
         title: "Error",
         description: "Failed to load pricebook categories.",
@@ -1413,6 +1421,7 @@ export default function PushToServiceTitan() {
             open={confirmingPush === "install"}
             title="Push installation prices to ServiceTitan?"
             summary={`${tenants.find(t => t.id === selectedTenantId)?.name ?? "Selected tenant"} · ${selectedCategories.size} ${selectedCategories.size === 1 ? "category" : "categories"}`}
+            excluded={excludedSubcategories(categories, selectedCategories)}
             onCancel={() => setConfirmingPush(null)}
             onConfirm={() => { setConfirmingPush(null); void handlePush(); }}
           />
@@ -1420,6 +1429,7 @@ export default function PushToServiceTitan() {
             open={confirmingPush === "repair"}
             title="Push repair prices to ServiceTitan?"
             summary={`${tenants.find(t => t.id === selectedTenantId)?.name ?? "Selected tenant"} · ${selectedRepairCategories.size} ${selectedRepairCategories.size === 1 ? "category" : "categories"}`}
+            excluded={excludedSubcategories(categories, selectedRepairCategories)}
             onCancel={() => setConfirmingPush(null)}
             onConfirm={() => { setConfirmingPush(null); void handleRepairPush(); }}
           />

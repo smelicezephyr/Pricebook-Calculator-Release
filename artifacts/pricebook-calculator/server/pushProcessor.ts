@@ -218,46 +218,10 @@ export interface PushResult {
 }
 
 /**
- * Expand selected category IDs to include all active descendant subcategories
- * using the fetched category hierarchy. Prevents missing nested services while
- * strictly constraining updates to selected branches.
- */
-export function expandCategorySelection(
-  selectedCategoryIds: number[],
-  allCategories: Array<{ id: number; parentId?: number | null }>,
-): Set<number> {
-  const expanded = new Set<number>(selectedCategoryIds);
-  const childrenByParent = new Map<number, number[]>();
-
-  for (const cat of allCategories) {
-    if (typeof cat.parentId === "number") {
-      const list = childrenByParent.get(cat.parentId);
-      if (list) list.push(cat.id);
-      else childrenByParent.set(cat.parentId, [cat.id]);
-    }
-  }
-
-  const queue = [...selectedCategoryIds];
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    const children = childrenByParent.get(current);
-    if (!children) continue;
-    for (const childId of children) {
-      if (!expanded.has(childId)) {
-        expanded.add(childId);
-        queue.push(childId);
-      }
-    }
-  }
-
-  return expanded;
-}
-
-/**
  * Filter a single-pass service catalog locally with strict category membership
  * validation and service ID deduplication.
  * - Excludes services whose category membership cannot be established.
- * - Excludes services outside the expanded selected category set.
+ * - Includes a service only if it belongs to at least one explicitly selected category.
  * - Deduplicates by ServiceTitan service ID.
  */
 export function filterCatalogServicesLocally<T extends {
@@ -266,7 +230,7 @@ export function filterCatalogServicesLocally<T extends {
   categories?: Array<{ id?: number }>;
 }>(
   fetchedServices: T[],
-  expandedCategorySet: Set<number>,
+  selectedCategorySet: Set<number>,
 ): { matched: T[]; unverifiableCount: number } {
   const matched: T[] = [];
   const seenServiceIds = new Set<number>();
@@ -296,7 +260,7 @@ export function filterCatalogServicesLocally<T extends {
 
     let inSelected = false;
     for (const id of serviceCategoryIds) {
-      if (expandedCategorySet.has(id)) {
+      if (selectedCategorySet.has(id)) {
         inSelected = true;
         break;
       }
@@ -359,13 +323,21 @@ async function fetchCatalogSinglePass(
   serviceCatalogDurationMs: number;
 }> {
   const servicesStart = Date.now();
-  let expandedCategorySet = new Set<number>(categoryIds);
 
+  // The submitted IDs are the whole scope: descendants are never added here. The category list is read only to
+  // confirm that every selected category still exists, and anything unconfirmed stops the push.
+  let categories: Array<{ id: number }>;
   try {
-    const allCats = await stApi.getCategories();
-    expandedCategorySet = expandCategorySelection(categoryIds, allCats);
+    categories = await stApi.getCategories();
   } catch (err: any) {
-    console.log(`[${logPrefix}] Warning: Could not fetch category tree for descendant expansion: ${err.message}`);
+    throw new Error(`The category list could not be loaded, so the selection could not be checked. No prices were changed. ${err.message}`);
+  }
+  const available = new Set(categories.map((c) => c.id));
+  const gone = categoryIds.filter((id) => !available.has(id));
+  if (gone.length > 0) {
+    throw new Error(
+      `Some selected categories are no longer available in ServiceTitan (category ${gone.join(", ")}). No prices were changed. Reload the categories and submit the push again.`,
+    );
   }
 
   // ServiceTitan's /pricebook/v2/.../services endpoint ignores categoryId query filters
@@ -382,12 +354,12 @@ async function fetchCatalogSinglePass(
 
   const { matched: allServices, unverifiableCount } = filterCatalogServicesLocally(
     fetchedServices,
-    expandedCategorySet,
+    new Set(categoryIds),
   );
   const serviceCatalogDurationMs = Date.now() - servicesStart;
 
   console.log(
-    `[${logPrefix}] Single-pass catalog fetched in ${serviceCatalogDurationMs}ms: ${allServices.length} matched across ${categoryIds.length} selected (${expandedCategorySet.size} with descendants) from ${fetchedServices.length} total (${unverifiableCount} lacked category metadata)`,
+    `[${logPrefix}] Single-pass catalog fetched in ${serviceCatalogDurationMs}ms: ${allServices.length} matched across ${categoryIds.length} selected categories from ${fetchedServices.length} total (${unverifiableCount} lacked category metadata)`,
   );
   emitProgress(
     tenantId,

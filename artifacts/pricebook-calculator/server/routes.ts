@@ -60,6 +60,13 @@ export function sanitizeSettingsResponse<T extends Record<string, any>>(settings
   return { ...rest, highestTechRate: "0.00" };
 }
 
+/** The categories a bulk push was asked for, without repeats; null unless every entry is a category ID. */
+function parseCategorySelection(value: unknown): number[] | null {
+  return Array.isArray(value) && value.length > 0 && value.length <= 10_000 && value.every((id) => Number.isSafeInteger(id) && id > 0)
+    ? Array.from(new Set<number>(value))
+    : null;
+}
+
 export async function registerRoutes(
   httpServer: Server,
   app: Express
@@ -2686,7 +2693,7 @@ export async function registerRoutes(
     }
     
     const { 
-      categoryIds,
+      categoryIds: requestedCategoryIds,
       calculationMode: clientCalculationMode,
       targetMePercent,
       targetGmPercent: clientTargetGmPercent,
@@ -2709,8 +2716,9 @@ export async function registerRoutes(
     const skipZeroEquipment = Boolean(clientSkipZeroEquipment);
     const zeroEquipmentSetZeroPrice = Boolean(clientZeroEquipmentSetZeroPrice);
     
-    if (!Array.isArray(categoryIds) || categoryIds.length === 0) {
-      return res.status(400).json({ message: "No categories selected" });
+    const categoryIds = parseCategorySelection(requestedCategoryIds);
+    if (!categoryIds) {
+      return res.status(400).json({ message: "No categories selected, or the selection is not a list of category IDs" });
     }
     const targetGmPercent = typeof clientTargetGmPercent === 'number' ? clientTargetGmPercent : undefined;
     const shouldRoundUp = Boolean(roundUp);
@@ -2909,7 +2917,7 @@ export async function registerRoutes(
     }
 
     const {
-      categoryIds,
+      categoryIds: requestedCategoryIds,
       calculationMode: clientCalculationMode,
       materialMarkupPercent,
       targetGmPercent: clientTargetGmPercent,
@@ -2931,8 +2939,9 @@ export async function registerRoutes(
     const calculationMode = clientCalculationMode === undefined ? "markup" : clientCalculationMode;
     const afterHours = Boolean(clientAfterHours);
 
-    if (!Array.isArray(categoryIds) || categoryIds.length === 0) {
-      return res.status(400).json({ message: "No categories selected" });
+    const categoryIds = parseCategorySelection(requestedCategoryIds);
+    if (!categoryIds) {
+      return res.status(400).json({ message: "No categories selected, or the selection is not a list of category IDs" });
     }
     const targetGmPercent = typeof clientTargetGmPercent === 'number' ? clientTargetGmPercent : undefined;
 

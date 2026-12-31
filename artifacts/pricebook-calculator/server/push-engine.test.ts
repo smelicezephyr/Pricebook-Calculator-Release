@@ -12,7 +12,6 @@ import {
 import {
   processPush,
   processRepairPush,
-  expandCategorySelection,
   filterCatalogServicesLocally,
   resolveUpdateConcurrency,
 } from "./pushProcessor";
@@ -791,18 +790,13 @@ test("20. Token cache isolation across workspaces, tenants, environments, and cr
   }
 });
 
-test("21. Authorization & validation helpers: concurrency bounds, category expansion, unauthorized route denial", async () => {
+test("21. Authorization & validation helpers: concurrency bounds, explicit category scope, unauthorized route denial", async () => {
   assert.equal(resolveUpdateConcurrency(0), 1);
   assert.equal(resolveUpdateConcurrency(999), 50);
   assert.equal(resolveUpdateConcurrency(20), 20);
 
-  const expanded = expandCategorySelection([10], [
-    { id: 10, parentId: null },
-    { id: 11, parentId: 10 },
-    { id: 12, parentId: 11 },
-    { id: 20, parentId: null },
-  ]);
-  assert.deepEqual([...expanded].sort((a, b) => a - b), [10, 11, 12]);
+  // Only the submitted IDs are in scope; a child that was not submitted (11 under 10) stays out.
+  const selected = new Set([10, 12]);
 
   const filtered = filterCatalogServicesLocally(
     [
@@ -810,8 +804,9 @@ test("21. Authorization & validation helpers: concurrency bounds, category expan
       { id: 1, categoryId: 12 }, // duplicate
       { id: 2, categoryId: 20 }, // unselected
       { id: 3 }, // missing metadata
+      { id: 4, categoryId: 11 }, // unselected child of a selected category
     ],
-    expanded,
+    selected,
   );
   assert.equal(filtered.matched.length, 1);
   assert.equal(filtered.matched[0].id, 1);
