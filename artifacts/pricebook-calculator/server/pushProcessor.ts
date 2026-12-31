@@ -41,6 +41,7 @@ import {
   markExternalTenantReservationAmbiguous,
   releaseExternalTenantReservation,
 } from "./externalTenantLock";
+import { buildCostCatalog, emptyCatalogReferenced, resolveServiceCosts } from "./costInputs";
 
 export const MIN_UPDATE_CONCURRENCY = 1;
 export const MAX_UPDATE_CONCURRENCY = 50;
@@ -122,6 +123,7 @@ export interface PushMetrics {
   failedCount: number;
   /** Updates ServiceTitan refused. The rest of failedCount was held back before sending. */
   rejectedCount: number;
+  blockedCount: number;
   ambiguousCount: number;
   cancelledCount: number;
   totalCatalogServices: number;
@@ -208,6 +210,8 @@ export interface PushResult {
   updated: number;
   skipped: number;
   failed: number;
+  /** Services left unchanged because their price could not be calculated. */
+  blocked: number;
   rejected: number;
   ambiguous: number;
   cancelledCount: number;
@@ -276,39 +280,40 @@ export function filterCatalogServicesLocally<T extends {
   return { matched, unverifiableCount };
 }
 
-function buildCostMaps(allMaterials: any[], allEquipment: any[]) {
-  // Use primaryVendor.primarySubAccount.cost when available — matches ServiceTitan UI "Cost"
-  const effectiveMaterialCost = (mat: any): number => {
-    const subCost = mat.primaryVendor?.primarySubAccount?.cost;
-    if (typeof subCost === "number" && subCost > 0) return subCost;
-    return mat.cost || 0;
-  };
-
-  const materialCostMap = new Map<number, number>();
-  for (const mat of allMaterials) {
-    materialCostMap.set(mat.id, effectiveMaterialCost(mat));
+/** A catalog that can't be read in full stops the push before anything is sent. */
+async function loadCatalog<T>(load: () => Promise<T>): Promise<T> {
+  try {
+    return await load();
+  } catch (err: any) {
+    throw new Error(/No prices were changed/.test(err.message) ? err.message : `A ServiceTitan catalog could not be loaded. No prices were changed. ${err.message}`);
   }
+}
 
-  const equipmentCostMap = new Map<number, number>();
-  const equipmentMaterialsMap = new Map<number, Array<{ skuId: number; qty: number }>>();
-  for (const equip of allEquipment) {
-    equipmentCostMap.set(equip.id, equip.cost || 0);
-    const linkedMats: Array<{ skuId: number; qty: number }> = [];
-    if (equip.equipmentMaterials && equip.equipmentMaterials.length > 0) {
-      for (const em of equip.equipmentMaterials) {
-        linkedMats.push({ skuId: em.skuId, qty: em.quantity || 1 });
-      }
-    } else if (equip.materials && equip.materials.length > 0) {
-      for (const em of equip.materials) {
-        linkedMats.push({ skuId: em.id, qty: em.quantity || 1 });
-      }
-    }
-    if (linkedMats.length > 0) {
-      equipmentMaterialsMap.set(equip.id, linkedMats);
-    }
+async function loadCostCatalog(load: { materials: () => Promise<any[]>; equipment: () => Promise<any[]> }, services: any[]) {
+  const materials = await loadCatalog(load.materials);
+  const equipment = await loadCatalog(load.equipment);
+  const catalog = buildCostCatalog(materials, equipment);
+  const empty = emptyCatalogReferenced(services, catalog);
+  if (empty) {
+    throw new Error(`The ${empty} catalog could not be loaded completely (it is empty, but services refer to it). No prices were changed.`);
   }
+  return catalog;
+}
 
-  return { materialCostMap, equipmentCostMap, equipmentMaterialsMap };
+/** A service whose price can't be calculated keeps its price, and is counted and listed as such. */
+function notPriced(results: PushResult, service: any, problems: string[]) {
+  results.blocked++;
+  results.errors.push(`Not priced: service ${service.id} (${service.name ?? service.displayName ?? ""}): ${problems.join("; ")}. Price left unchanged.`);
+}
+
+const isAmount = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+/** What stops this service being priced, beyond its linked costs. */
+function serviceProblems(service: any, hourly: boolean): string[] {
+  return [
+    ...(isAmount(service.price) ? [] : ["its current price was not returned"]),
+    ...(!hourly || (isAmount(service.hours) && service.hours >= 0) ? [] : ["its labor hours are missing or invalid"]),
+  ];
 }
 
 async function fetchCatalogSinglePass(
@@ -342,7 +347,7 @@ async function fetchCatalogSinglePass(
 
   // ServiceTitan's /pricebook/v2/.../services endpoint ignores categoryId query filters
   // and returns the full tenant catalog on every call. Fetch once and filter locally.
-  const fetchedServices = await stApi.getServices(undefined, (page, count) => {
+  const fetchedServices = await loadCatalog(() => stApi.getServices(undefined, (page, count) => {
     emitProgress(
       tenantId,
       "services",
@@ -350,7 +355,7 @@ async function fetchCatalogSinglePass(
       Math.min(page * 5, 95),
       100,
     );
-  });
+  }));
 
   const { matched: allServices, unverifiableCount } = filterCatalogServicesLocally(
     fetchedServices,
@@ -570,7 +575,9 @@ function reportEnd(tenantId: number, results: PushResult, totalServices: number,
     emitProgress(tenantId, "cancelled", `Push stopped. Updated ${results.updated} services; ${results.cancelledCount} updates were not sent.`, results.updated, totalServices);
   } else {
     emitProgress(tenantId, "complete",
-      results.errors.length > 0
+      results.blocked > 0
+        ? `Completed. Updated ${results.updated} of ${results.processed} services ${skipped}. ${results.blocked} not priced because cost or service data is missing or invalid; their prices were not changed. See Push History.`
+        : results.errors.length > 0
         ? `Completed with ${results.errors.length} errors. Updated ${results.updated} of ${results.processed} services ${skipped}.`
         : `Successfully updated ${results.updated} of ${results.processed} services ${skipped}.`,
       results.updated, results.processed);
@@ -617,6 +624,7 @@ function finalizeMetrics(input: {
     skippedCount: input.results.skipped,
     failedCount: input.results.failed,
     rejectedCount: input.results.rejected,
+    blockedCount: input.results.blocked,
     ambiguousCount: input.results.ambiguous,
     cancelledCount: input.results.cancelledCount,
     totalCatalogServices: input.totalCatalogServices,
@@ -690,6 +698,7 @@ export async function processPush(
     updated: 0,
     skipped: 0,
     failed: 0,
+    blocked: 0,
     rejected: 0,
     ambiguous: 0,
     cancelledCount: 0,
@@ -741,25 +750,30 @@ export async function processPush(
       return results;
     }
 
-    pushProgressEmitter.startPhase(tenantId, "materials");
-    emitProgress(tenantId, "materials", "Loading materials catalog...", 0, 100);
-    const materialsStart = Date.now();
-    const allMaterials = await stApi.getMaterials((page) => {
-      emitProgress(tenantId, "materials", `Loading materials catalog (page ${page})...`, Math.min(page * 10, 95), 100);
-    });
-    materialCatalogDurationMs = Date.now() - materialsStart;
-    emitProgress(tenantId, "materials", `Loaded ${allMaterials.length} materials`, 100, 100);
-
-    pushProgressEmitter.startPhase(tenantId, "equipment");
-    emitProgress(tenantId, "equipment", "Loading equipment catalog...", 0, 100);
-    const equipmentStart = Date.now();
-    const allEquipment = await stApi.getEquipment((page) => {
-      emitProgress(tenantId, "equipment", `Loading equipment catalog (page ${page})...`, Math.min(page * 10, 95), 100);
-    });
-    equipmentCatalogDurationMs = Date.now() - equipmentStart;
-    emitProgress(tenantId, "equipment", `Loaded ${allEquipment.length} equipment`, 100, 100);
-
-    const { materialCostMap, equipmentCostMap, equipmentMaterialsMap } = buildCostMaps(allMaterials, allEquipment);
+    const costs = await loadCostCatalog({
+      materials: async () => {
+        pushProgressEmitter.startPhase(tenantId, "materials");
+        emitProgress(tenantId, "materials", "Loading materials catalog...", 0, 100);
+        const started = Date.now();
+        const all = await stApi.getMaterials((page) => {
+          emitProgress(tenantId, "materials", `Loading materials catalog (page ${page})...`, Math.min(page * 10, 95), 100);
+        });
+        materialCatalogDurationMs = Date.now() - started;
+        emitProgress(tenantId, "materials", `Loaded ${all.length} materials`, 100, 100);
+        return all;
+      },
+      equipment: async () => {
+        pushProgressEmitter.startPhase(tenantId, "equipment");
+        emitProgress(tenantId, "equipment", "Loading equipment catalog...", 0, 100);
+        const started = Date.now();
+        const all = await stApi.getEquipment((page) => {
+          emitProgress(tenantId, "equipment", `Loading equipment catalog (page ${page})...`, Math.min(page * 10, 95), 100);
+        });
+        equipmentCatalogDurationMs = Date.now() - started;
+        emitProgress(tenantId, "equipment", `Loaded ${all.length} equipment`, 100, 100);
+        return all;
+      },
+    }, allServices);
 
     const calcStart = Date.now();
     const totalServices = allServices.length;
@@ -790,37 +804,21 @@ export async function processPush(
         );
       }
 
-      let materialsCost = 0;
-      let equipmentCost = 0;
-
-      if (service.serviceMaterials && service.serviceMaterials.length > 0) {
-        for (const mat of service.serviceMaterials) {
-          const cost = materialCostMap.get(mat.skuId) || 0;
-          materialsCost += cost * (mat.quantity || 1);
-        }
+      const resolved = resolveServiceCosts(service, costs);
+      const zeroEquipment = skipZeroEquipment && !resolved.problems && resolved.equipmentCost === 0;
+      // Labor hours matter only where a price is calculated from them.
+      const incomplete = serviceProblems(service, !zeroEquipment && calculationMode === "gm" && laborMode === "hours");
+      if (resolved.problems || incomplete.length > 0) {
+        notPriced(results, service, [...(resolved.problems ?? []), ...incomplete]);
+        continue;
       }
-
-      if (service.serviceEquipment && service.serviceEquipment.length > 0) {
-        for (const equip of service.serviceEquipment) {
-          const equipQty = equip.quantity || 1;
-          const cost = equipmentCostMap.get(equip.skuId) || 0;
-          equipmentCost += cost * equipQty;
-
-          const equipLinkedMats = equipmentMaterialsMap.get(equip.skuId);
-          if (equipLinkedMats && equipLinkedMats.length > 0) {
-            for (const linkedMat of equipLinkedMats) {
-              const matCost = materialCostMap.get(linkedMat.skuId) || 0;
-              materialsCost += matCost * linkedMat.qty * equipQty;
-            }
-          }
-        }
-      }
+      const { materialsCost, equipmentCost } = resolved;
 
       const rawMeCost = materialsCost + equipmentCost;
 
-      if (skipZeroEquipment && equipmentCost === 0) {
+      if (zeroEquipment) {
         if (zeroEquipmentSetZeroPrice) {
-          const currentPrice = service.price || 0;
+          const currentPrice: number = service.price;
           const currentCost = service.cost || 0;
           if (currentPrice !== 0) {
             pendingUpdates.push({ service, roundedPrice: 0, currentPrice, currentCost });
@@ -870,7 +868,7 @@ export async function processPush(
       const roundedPrice = calc.roundedPrice;
       const roundedCost = calc.roundedEstimatedLabor;
 
-      const currentPrice = service.price || 0;
+      const currentPrice: number = service.price;
       const currentCost = service.cost || 0;
       const priceChanged = Math.abs(roundedPrice - currentPrice) > 0.01;
       const costChanged = Math.abs(roundedCost - currentCost) > 0.01;
@@ -1023,6 +1021,7 @@ export async function processRepairPush(
     updated: 0,
     skipped: 0,
     failed: 0,
+    blocked: 0,
     rejected: 0,
     ambiguous: 0,
     cancelledCount: 0,
@@ -1074,25 +1073,30 @@ export async function processRepairPush(
       return results;
     }
 
-    pushProgressEmitter.startPhase(tenantId, "materials");
-    emitProgress(tenantId, "materials", "Loading materials catalog...", 0, 100);
-    const materialsStart = Date.now();
-    const allMaterials = await stApi.getMaterials((page) => {
-      emitProgress(tenantId, "materials", `Loading materials catalog (page ${page})...`, Math.min(page * 10, 95), 100);
-    });
-    materialCatalogDurationMs = Date.now() - materialsStart;
-    emitProgress(tenantId, "materials", `Loaded ${allMaterials.length} materials`, 100, 100);
-
-    pushProgressEmitter.startPhase(tenantId, "equipment");
-    emitProgress(tenantId, "equipment", "Loading equipment catalog...", 0, 100);
-    const equipmentStart = Date.now();
-    const allEquipment = await stApi.getEquipment((page) => {
-      emitProgress(tenantId, "equipment", `Loading equipment catalog (page ${page})...`, Math.min(page * 10, 95), 100);
-    });
-    equipmentCatalogDurationMs = Date.now() - equipmentStart;
-    emitProgress(tenantId, "equipment", `Loaded ${allEquipment.length} equipment`, 100, 100);
-
-    const { materialCostMap, equipmentCostMap, equipmentMaterialsMap } = buildCostMaps(allMaterials, allEquipment);
+    const costs = await loadCostCatalog({
+      materials: async () => {
+        pushProgressEmitter.startPhase(tenantId, "materials");
+        emitProgress(tenantId, "materials", "Loading materials catalog...", 0, 100);
+        const started = Date.now();
+        const all = await stApi.getMaterials((page) => {
+          emitProgress(tenantId, "materials", `Loading materials catalog (page ${page})...`, Math.min(page * 10, 95), 100);
+        });
+        materialCatalogDurationMs = Date.now() - started;
+        emitProgress(tenantId, "materials", `Loaded ${all.length} materials`, 100, 100);
+        return all;
+      },
+      equipment: async () => {
+        pushProgressEmitter.startPhase(tenantId, "equipment");
+        emitProgress(tenantId, "equipment", "Loading equipment catalog...", 0, 100);
+        const started = Date.now();
+        const all = await stApi.getEquipment((page) => {
+          emitProgress(tenantId, "equipment", `Loading equipment catalog (page ${page})...`, Math.min(page * 10, 95), 100);
+        });
+        equipmentCatalogDurationMs = Date.now() - started;
+        emitProgress(tenantId, "equipment", `Loaded ${all.length} equipment`, 100, 100);
+        return all;
+      },
+    }, allServices);
 
     const calcStart = Date.now();
     const totalServices = allServices.length;
@@ -1123,27 +1127,13 @@ export async function processRepairPush(
         );
       }
 
-      let materialsCost = 0;
-      let equipmentCost = 0;
-
-      if (service.serviceMaterials && service.serviceMaterials.length > 0) {
-        for (const mat of service.serviceMaterials) {
-          materialsCost += (materialCostMap.get(mat.skuId) || 0) * (mat.quantity || 1);
-        }
+      const resolved = resolveServiceCosts(service, costs);
+      const incomplete = serviceProblems(service, laborMode === "hours" || laborMode === "dollars");
+      if (resolved.problems || incomplete.length > 0) {
+        notPriced(results, service, [...(resolved.problems ?? []), ...incomplete]);
+        continue;
       }
-
-      if (service.serviceEquipment && service.serviceEquipment.length > 0) {
-        for (const equip of service.serviceEquipment) {
-          const equipQty = equip.quantity || 1;
-          equipmentCost += (equipmentCostMap.get(equip.skuId) || 0) * equipQty;
-          const equipLinkedMats = equipmentMaterialsMap.get(equip.skuId);
-          if (equipLinkedMats) {
-            for (const lm of equipLinkedMats) {
-              materialsCost += (materialCostMap.get(lm.skuId) || 0) * lm.qty * equipQty;
-            }
-          }
-        }
-      }
+      const { materialsCost, equipmentCost } = resolved;
 
       const rawParts = materialsCost + equipmentCost;
 
@@ -1189,7 +1179,7 @@ export async function processRepairPush(
 
       const roundedPrice = calc.roundedPrice;
 
-      const currentPrice = service.price || 0;
+      const currentPrice: number = service.price;
       if (Math.abs(roundedPrice - currentPrice) > 0.01) {
         pendingUpdates.push({ service, roundedPrice, currentPrice, currentCost: service.cost || 0 });
       }

@@ -333,7 +333,8 @@ test("1-6. Category filtering: single, multiple single-pass, nested descendants,
   try {
     const tenant = makeTenant();
     const res = await processPush(
-      { ...basePushParams, categoryIds: cats, concurrency: 20 },
+      // The nested grandchild is in scope because it is submitted, as the browser does when its ancestor is ticked.
+      { ...basePushParams, categoryIds: [...cats, 1011], concurrency: 20 },
       tenant,
       { apiOptions: { retryBaseDelayMs: 5 } },
     );

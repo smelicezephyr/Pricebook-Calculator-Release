@@ -17,7 +17,7 @@ const { registerRoutes } = await import("./routes");
 const { encryptCredential } = await import("./credentialEncryption");
 const { pushQueue } = await import("./pushQueue");
 await import("./pushProcessor");
-const { clearServiceTitanTokenCache } = await import("./servicetitan");
+const { ServiceTitanAPI, clearServiceTitanTokenCache } = await import("./servicetitan");
 
 // ── Fake ServiceTitan ─────────────────────────────────────────────────────
 type Resource = "categories" | "services" | "materials" | "equipment" | "accounts";
@@ -258,3 +258,188 @@ for (const k of KINDS) {
   });
 }
 
+// ── Cost integrity ────────────────────────────────────────────────────────
+/** Service 20 is the one under test; service 30 is sound and must still be priced. */
+const withBad = (bad: object, over: Partial<Catalog> = {}) => catalog({
+  services: [svc(20, [2], bad), svc(30, [2])], ...over,
+});
+const eq = (id: number, quantity: unknown = 1) => ({ serviceEquipment: [{ skuId: id, quantity }] });
+const mat = (id: number, quantity: unknown = 1) => ({ serviceMaterials: [{ skuId: id, quantity }] });
+
+const BLOCKED: [string, () => Catalog, RegExp][] = [
+  ["linked material missing from the catalog", () => withBad(mat(2)), /material 2 .*not in the material/i],
+  ["linked equipment missing from the catalog", () => withBad(eq(999)), /equipment 999 .*not in the equipment/i],
+  ["equipment-linked material missing", () => withBad(eq(101), { equipment: [equipment(101, 50, { equipmentMaterials: [{ skuId: 2, quantity: 1 }] })] }), /material 2/i],
+  ["equipment-linked material (alternate shape) missing", () => withBad(eq(101), { equipment: [equipment(101, 50, { materials: [{ id: 2, quantity: 1 }] })] }), /material 2/i],
+  ["material with no cost field", () => withBad(mat(2), { materials: [material(1), { id: 2 }] }), /material 2 .*cost/i],
+  ["material with a null cost", () => withBad(mat(2), { materials: [material(1), material(2, null)] }), /material 2 .*cost/i],
+  ["material with a text cost", () => withBad(mat(2), { materials: [material(1), material(2, "12")] }), /material 2 .*cost/i],
+  ["material with a text vendor cost", () => withBad(mat(2), { materials: [material(1), material(2, 5, { primaryVendor: { primarySubAccount: { cost: "7" } } })] }), /material 2 .*cost/i],
+  ["equipment with no cost field", () => withBad(eq(102), { equipment: [{ id: 102 }] }), /equipment 102 .*cost/i],
+  ["link with no identifier", () => withBad({ serviceEquipment: [{ quantity: 1 }] }), /equipment link.*identifier/i],
+  ["zero quantity", () => withBad(mat(1, 0)), /quantity/i],
+  ["negative quantity", () => withBad(mat(1, -1)), /quantity/i],
+  ["text quantity", () => withBad(eq(101, "2")), /quantity/i],
+  ["bad equipment-linked quantity", () => withBad(eq(101), { equipment: [equipment(101, 50, { equipmentMaterials: [{ skuId: 1, quantity: 0 }] })] }), /quantity/i],
+  ["no current price", () => withBad({ price: undefined }), /current price/i],
+  ["material links not returned", () => withBad({ serviceMaterials: undefined }), /material links/i],
+  ["equipment links not returned", () => withBad({ serviceEquipment: undefined }), /equipment links/i],
+  ["equipment links malformed", () => withBad({ serviceEquipment: "none" }), /equipment links/i],
+];
+
+async function assertBlocked(k: Kind, r: Awaited<ReturnType<typeof push>>, dependency: RegExp) {
+  assert.deepEqual(r.sent, [30], "only the sound service is sent");
+  assert.equal(r.prices[30], 200);
+  assert.deepEqual([r.record.status, r.record.processed_count, r.record.updated_count, r.record.skipped_count, r.record.error_count, r.record.ambiguous_count],
+    ["completed", 2, 1, 0, 1, 0]);
+  assert.deepEqual([r.metrics.blockedCount, r.metrics.failedCount], [1, 0]);
+  assert.match(r.messages, /Not priced: service 20 /);
+  assert.match(r.messages, dependency);
+  const listed = (await call("GET", "push-history")).body.find((h: any) => h.id === r.id);
+  assert.equal(listed.outcome.kind, "not_priced");
+  assert.deepEqual(listed.outcome.counts, { confirmed: 1, rejected: 0, uncertain: 0, notSent: 0, notPriced: 1 });
+}
+
+for (const k of KINDS) {
+  for (const [name, data, dependency] of BLOCKED) {
+    test(`8D.1A ${k.kind}: ${name} leaves that price unchanged`, async () => assertBlocked(k, await push(k, [2], data()), dependency));
+  }
+  for (const laborMode of k.kind === "repair" ? ["hours", "dollars"] : ["hours"]) {
+    for (const hours of [undefined, -1, "2"]) {
+      test(`8D.1A ${k.kind}: labor hours ${JSON.stringify(hours)} in ${laborMode} mode leaves that price unchanged`, async () => {
+        const r = await push(k, [2], catalog({ services: [svc(20, [2], { hours }), svc(30, [2], { hours: 0 })] }),
+          { over: { laborMode, highestTechRate: 30 } });
+        await assertBlocked(k, r, /labor hours/i);
+      });
+    }
+  }
+
+  const priced = (name: string, data: () => Catalog, expected: Record<number, number>, over?: object) =>
+    test(`8D.1A ${k.kind}: ${name}`, async () => {
+      const r = await push(k, [2], data(), { over });
+      assert.deepEqual(r.prices, expected);
+      assert.equal(r.metrics.blockedCount, 0);
+    });
+  const one = (over: object, data: Partial<Catalog> = {}) => () => catalog({ services: [svc(20, [2], over)], ...data });
+
+  priced("a material that really costs zero is a zero cost", one({}, { materials: [material(1, 0)] }), { 20: 0 });
+  priced("a positive primary-vendor cost is used", one({}, { materials: [material(1, 100, { primaryVendor: { primarySubAccount: { cost: 70 } } })] }), { 20: 140 });
+  priced("a zero primary-vendor cost falls back to the base cost", one({}, { materials: [material(1, 100, { primaryVendor: { primarySubAccount: { cost: 0 } } })] }), { 20: 200 });
+  priced("an absent quantity counts as one", one({ serviceMaterials: [{ skuId: 1 }] }), { 20: 200 });
+  priced("a credit line reduces a positive cost", one({ serviceMaterials: [{ skuId: 1, quantity: 1 }, { skuId: 2, quantity: 1 }] }, { materials: [material(1), material(2, -20)] }), { 20: 160 });
+  priced("null links mean nothing is linked", one({ serviceEquipment: null }), { 20: 200 });
+  priced("hours are irrelevant outside hourly labor", one({ hours: undefined }), { 20: 200 });
+}
+
+test("8D.1A installation: target M&E prices do not depend on labor hours, so missing hours do not block them", async () => {
+  const r = await push(KINDS[0], [2], catalog({ services: [svc(20, [2], { hours: undefined })] }),
+    { over: { calculationMode: "me", targetMePercent: 50, laborMode: "hours", highestTechRate: 30 } });
+  assert.deepEqual([r.prices, r.metrics.blockedCount], [{ 20: 200 }, 0]);
+});
+
+const ZERO = { skipZeroEquipment: true, zeroEquipmentSetZeroPrice: true };
+const installation = KINDS[0], repair = KINDS[1];
+
+test("8D.1A installation: missing equipment never becomes a $0 price (reviewer's case)", async () => {
+  const r = await push(installation, [2], catalog({ services: [svc(20, [2], { price: 4500, ...eq(101) })], equipment: [equipment(999)] }), { over: ZERO });
+  assert.deepEqual(r.sent, []);
+  assert.deepEqual([r.record.updated_count, r.metrics.blockedCount], [0, 1]);
+  assert.match(r.messages, /equipment 101/i);
+});
+test("8D.1A installation: intentional zero pricing still applies to unlinked and zero-cost equipment", async () => {
+  const r = await push(installation, [2], catalog({ services: [svc(20, [2]), svc(30, [2], eq(101)), svc(40, [2], { price: 0 })], equipment: [equipment(101, 0)] }), { over: ZERO });
+  assert.deepEqual(r.prices, { 20: 0, 30: 0 });
+});
+test("8D.1A installation: a zero-equipment skip stays a skip", async () => {
+  const r = await push(installation, [2], catalog({ services: [svc(20, [2])] }), { over: { skipZeroEquipment: true } });
+  assert.deepEqual([r.sent, r.record.skipped_count, r.metrics.blockedCount], [[], 1, 0]);
+});
+test("8D.1A repair: skip-no-materials does not hide a missing dependency as a skip", async () => {
+  const r = await push(repair, [2], catalog({ services: [svc(20, [2], mat(2)), svc(30, [2], { serviceMaterials: [] })] }), { over: { skipNoMaterials: true } });
+  assert.deepEqual([r.sent, r.record.skipped_count, r.metrics.blockedCount], [[], 1, 1]);
+});
+
+// ── Catalog completeness ──────────────────────────────────────────────────
+const LIMITS = { categories: 50, services: 200, materials: 100, equipment: 100 } as const;
+type Paged = keyof typeof LIMITS;
+const FETCH: Record<Paged, (api: InstanceType<typeof ServiceTitanAPI>) => Promise<any[]>> = {
+  categories: (a) => a.getCategories(), services: (a) => a.getServices(), materials: (a) => a.getMaterials(), equipment: (a) => a.getEquipment(),
+};
+const api = () => new ServiceTitanAPI({ id: 1, tenantId: "88", clientId: "c", clientSecret: "s", appKey: "k" } as any, { retryBaseDelayMs: 1 } as any);
+const row = (n: number) => ({ id: n, cost: 1, name: `n${n}` });
+/** One record per page, so the page limit is reached cheaply. */
+const paged = (resource: Paged, pages: number, change?: (page: number, answer: any) => any) => (res: Resource, page: number) => {
+  if (res !== resource) return undefined;
+  const answer = { data: [row(page)], page, hasMore: page < pages };
+  return change ? change(page, answer) : answer;
+};
+
+for (const resource of Object.keys(LIMITS) as Paged[]) {
+  const limit = LIMITS[resource];
+  const load = async (page: NonNullable<typeof fake.page>) => {
+    await world();
+    fake.page = page;
+    return FETCH[resource](api());
+  };
+  for (const pages of [limit - 1, limit]) {
+    test(`8D.1A ${resource}: ${pages} pages (at or below the limit of ${limit}) load completely`, async () => {
+      assert.equal((await load(paged(resource, pages))).length, pages);
+    });
+  }
+  const refused: [string, NonNullable<typeof fake.page>][] = [
+    [`more data beyond the limit of ${limit} pages`, paged(resource, limit + 1)],
+    ["an empty page that says there is more", paged(resource, 3, (p, a) => (p === 2 ? { ...a, data: [] } : a))],
+    ["no data collection", paged(resource, 1, (_p, a) => ({ hasMore: a.hasMore }))],
+    ["a data collection that is not a list", paged(resource, 1, (_p, a) => ({ ...a, data: {} }))],
+    ["no hasMore flag", paged(resource, 1, (_p, a) => ({ data: a.data }))],
+    ["a record with no identifier", paged(resource, 1, (_p, a) => ({ ...a, data: [{ cost: 1 }] }))],
+    ["a repeated page", paged(resource, 3, (p, a) => (p === 2 ? { ...a, data: [row(1)] } : a))],
+    ["a page number other than the one requested", paged(resource, 3, (p, a) => (p === 2 ? { ...a, page: 1 } : a))],
+    ["the same record with different content", paged(resource, 1, (_p, a) => ({ ...a, data: [row(1), { ...row(1), cost: 2 }] }))],
+    ["a total that does not match what arrived", paged(resource, 2, (_p, a) => ({ ...a, totalCount: 5 }))],
+  ];
+  for (const [name, page] of refused) {
+    test(`8D.1A ${resource}: ${name} is an incomplete catalog`, async () => {
+      await assert.rejects(load(page), /could not be loaded completely/i);
+    });
+  }
+  test(`8D.1A ${resource}: a repeated record on one page that the total counts is not a missing record`, async () => {
+    assert.equal((await load(paged(resource, 1, (_p, a) => ({ ...a, data: [row(1), row(1)], totalCount: 2 })))).length, 1);
+  });
+  test(`8D.1A ${resource}: a server error part-way fails the whole load`, async () => {
+    await assert.rejects(load(paged(resource, 3, (p, a) => (p === 2 ? json({ title: "synthetic" }, 500) : a))));
+  });
+  test(`8D.1A ${resource}: a timeout or network failure part-way fails the whole load`, async () => {
+    await assert.rejects(load(paged(resource, 3, (p, a) => { if (p === 2) throw new TypeError("fetch failed", { cause: new Error("synthetic reset") }); return a; })));
+  });
+  test(`8D.1A ${resource}: a truncated response fails the whole load`, async () => {
+    await assert.rejects(load(paged(resource, 3, (p, a) => (p === 2 ? new Response('{"data":[', { status: 200 }) : a))));
+  });
+  test(`8D.1A ${resource}: a token refresh part-way keeps every page`, async () => {
+    let refused = false;
+    const got = await load(paged(resource, 3, (p, a) => {
+      if (p === 2 && !refused) { refused = true; return json({ title: "synthetic" }, 401); }
+      return a;
+    }));
+    assert.deepEqual([got.length, fake.tokens], [3, 2]);
+  });
+}
+
+for (const k of KINDS) {
+  for (const resource of ["materials", "equipment"] as const) {
+    test(`8D.1A ${k.kind}: a referenced ${resource} record beyond the page limit stops the whole push`, async () => {
+      const limit = LIMITS[resource];
+      const data = catalog({ services: [svc(20, [2], resource === "materials" ? mat(limit + 1) : eq(limit + 1)), svc(30, [2])] });
+      const r = await push(k, [2], data, { page: paged(resource, limit + 1) });
+      assertNothingSent(r, new RegExp(`${resource === "materials" ? "material" : "equipment"} catalog could not be loaded completely`, "i"));
+    });
+    test(`8D.1A ${k.kind}: an empty ${resource} catalog that services refer to stops the whole push`, async () => {
+      const r = await push(k, [2], catalog({ services: [svc(20, [2], eq(101)), svc(30, [2])], [resource]: [] }));
+      assertNothingSent(r, /catalog could not be loaded completely/i);
+    });
+  }
+  test(`8D.1A ${k.kind}: a truncated service catalog stops the whole push`, async () => {
+    const r = await push(k, [2], catalog(), { page: (res) => (res === "services" ? { data: [svc(20, [2])], hasMore: "yes" } : undefined) });
+    assertNothingSent(r, /service catalog could not be loaded completely/i);
+  });
+}

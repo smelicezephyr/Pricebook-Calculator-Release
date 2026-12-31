@@ -28,7 +28,7 @@ import type { PushHistory } from "@shared/schema";
 
 /** What the server will currently accept for a record. Buttons are offered only for these. */
 type HistoryItem = PushHistory & {
-  outcome?: { kind: string; label: string; message: string; counts: { confirmed: number; rejected: number; uncertain: number; notSent: number } | null } | null;
+  outcome?: { kind: string; label: string; message: string; counts: { confirmed: number; rejected: number; uncertain: number; notSent: number; notPriced?: number } | null } | null;
   actions?: { canDelete: boolean; canRetry: boolean; canRevert: boolean; canCancel: boolean; held: string | null; notice: string | null };
 };
 
@@ -721,7 +721,8 @@ export default function PushHistoryPage() {
                               </span>
                             )}
                             {item.outcome?.counts && ([["Confirmed", item.outcome.counts.confirmed], ["Rejected", item.outcome.counts.rejected],
-                              ["Unknown", item.outcome.counts.uncertain], ["Not sent", item.outcome.counts.notSent]] as const).map(([name, value]) => (
+                              ["Unknown", item.outcome.counts.uncertain], ["Not sent", item.outcome.counts.notSent],
+                              ...(item.outcome.counts.notPriced ? [["Not priced", item.outcome.counts.notPriced] as const] : [])] as const).map(([name, value]) => (
                               <span key={name} className="text-muted-foreground">
                                 {name}: <span className="font-medium text-foreground">{value}</span>
                               </span>

@@ -166,12 +166,12 @@ async function factsFor(records: PushHistory[], db: Pick<PoolClient, "query"> = 
 }
 
 export interface PushOutcome {
-  kind: "success" | "rejections" | "not_sent" | "uncertain" | "cancelled_before" | "cancelled_partway"
+  kind: "success" | "not_priced" | "rejections" | "not_sent" | "uncertain" | "cancelled_before" | "cancelled_partway"
     | "interrupted" | "authorization" | "safety" | "errors" | "failed";
   label: string;
   message: string;
   /** Null when the record doesn't hold them. */
-  counts: { confirmed: number; rejected: number; uncertain: number; notSent: number } | null;
+  counts: { confirmed: number; rejected: number; uncertain: number; notSent: number; notPriced?: number } | null;
 }
 
 const AUTHORIZATION_STOPS: readonly string[] = ["workspace_unavailable", "account_unavailable", "workspace_access_removed",
@@ -187,7 +187,8 @@ export function pushOutcome(r: PushHistory, facts: RecordFacts): PushOutcome | n
   const confirmed = r.updatedCount ?? 0, uncertain = r.ambiguousCount ?? 0;
   const rejected: number = recorded ? metrics.rejectedCount ?? metrics.failedCount : 0;
   const notSent: number = recorded ? (metrics.cancelledCount ?? 0) + metrics.failedCount - rejected : 0;
-  const counts = recorded ? { confirmed, rejected, uncertain, notSent } : null;
+  const notPriced: number = recorded ? metrics.blockedCount ?? 0 : 0;
+  const counts = recorded ? { confirmed, rejected, uncertain, notSent, ...(notPriced > 0 ? { notPriced } : {}) } : null;
   const is = (kind: PushOutcome["kind"], label: string, message: string): PushOutcome => ({ kind, label, message, counts });
   const rest = confirmed > 0 ? "Confirmed prices were changed; the rest were not sent." : "No prices were confirmed as changed.";
 
@@ -209,6 +210,11 @@ export function pushOutcome(r: PushHistory, facts: RecordFacts): PushOutcome | n
   if (stop && AUTHORIZATION_STOPS.includes(stop)) return is("authorization", "Stopped: authorization changed", `Authorization changed. ${rest}`);
   if (stop && stop !== "unknown_outcome") return is("safety", "Stopped by a safety check", `A safety check stopped this push. ${rest}`);
   if (r.status === "completed") {
+    if (notPriced > 0) {
+      return is("not_priced", "Completed with services not priced",
+        `Some services were not priced because cost or service data is missing or invalid, so their prices were not changed.${
+          rejected > 0 ? " ServiceTitan also rejected some updates." : ""} See the details below.`);
+    }
     if (rejected > 0) return is("rejections", "Completed with rejections", "ServiceTitan rejected some updates, so those prices were not changed.");
     if (notSent > 0) return is("not_sent", "Completed with updates not sent", "Some updates were not sent. See the details below.");
     if ((r.errorCount ?? 0) > 0) return is("errors", "Completed with errors", "See the details below.");

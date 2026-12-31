@@ -370,6 +370,10 @@ export function resolveServiceTitanDestination(tenant: { tenantId: string; clien
     : { environment: "production", apiBaseUrl: "https://api.servicetitan.io", authUrl: "https://auth.servicetitan.io/connect/token" };
 }
 
+export class IncompleteCatalogError extends Error {
+  readonly name = "IncompleteCatalogError";
+}
+
 export class ServiceTitanAPI {
   private tenant: Tenant;
   private environment: string;
@@ -702,40 +706,72 @@ export class ServiceTitanAPI {
     await this.getAccessToken();
   }
 
+  /**
+   * Every page of a catalog that prices or scope depend on. Anything that leaves completeness in doubt fails the
+   * whole load: a partial catalog is never returned.
+   */
+  private async fetchAllPages<T extends { id: number }>(
+    label: string,
+    operation: ServiceTitanOperation,
+    maxPages: number,
+    path: string,
+    onPage?: (items: T[], page: number, total: number) => void,
+  ): Promise<T[]> {
+    const all: T[] = [];
+    const seen = new Map<number, { page: number; item: T }>();
+    let received = 0;
+    const incomplete = (why: string) =>
+      new IncompleteCatalogError(`The ${label} catalog could not be loaded completely (${why}). No prices were changed.`);
+
+    for (let page = 1; ; page++) {
+      const response = await this.request<{ data: T[]; page?: number; hasMore: boolean; totalCount?: number | null }>(
+        `/pricebook/v2/tenant/${this.tenant.tenantId}/${path}page=${page}`,
+        {},
+        { operation, idempotent: true },
+      );
+      if (!response || !Array.isArray(response.data)) throw incomplete("a page had no list of records");
+      if (typeof response.hasMore !== "boolean") throw incomplete("a page did not say whether more follow");
+      if (response.page != null && response.page !== page) throw incomplete("a different page was returned than the one asked for");
+
+      const items: T[] = [];
+      for (const item of response.data) {
+        if (!Number.isSafeInteger(item?.id) || item.id <= 0) throw incomplete("a record had no identifier");
+        const earlier = seen.get(item.id);
+        if (!earlier) {
+          seen.set(item.id, { page, item });
+          items.push(item);
+        } else if (earlier.page !== page || JSON.stringify(earlier.item) !== JSON.stringify(item)) {
+          // A record that moved between pages means another may have moved past unread.
+          throw incomplete("records repeated, so others may have been skipped");
+        }
+      }
+      all.push(...items);
+      received += response.data.length;
+      onPage?.(items, page, all.length);
+
+      if (!response.hasMore) {
+        if (typeof response.totalCount === "number" && response.totalCount > 0 && response.totalCount !== received) {
+          throw incomplete(`${response.totalCount} records expected, ${received} received`);
+        }
+        return all;
+      }
+      if (response.data.length === 0) throw incomplete("an empty page said more follow");
+      if (page >= maxPages) throw incomplete(`there are more than ${maxPages} pages`);
+    }
+  }
+
   async getCategories(): Promise<PricebookCategory[]> {
     const allCategories: PricebookCategory[] = [];
-    let page = 1;
-    let hasMore = true;
-
-    while (hasMore) {
-      const response = await this.request<{
-        data: PricebookCategory[];
-        page: number;
-        pageSize: number;
-        totalCount: number;
-        hasMore: boolean;
-      }>(
-        `/pricebook/v2/tenant/${this.tenant.tenantId}/categories?pageSize=500&page=${page}`,
-        {},
-        { operation: "categories", idempotent: true },
-      );
-
-      const pageItems = Array.isArray(response?.data) ? response.data : [];
-      console.log(`[ServiceTitan] Page ${page}: fetched ${pageItems.length} categories, hasMore: ${response.hasMore}`);
-
+    await this.fetchAllPages<PricebookCategory>("category", "categories", 50, "categories?pageSize=500&", (items, page) => {
+      console.log(`[ServiceTitan] Page ${page}: fetched ${items.length} categories`);
       let topLevelOrder = 0;
-      for (const category of pageItems) {
+      for (const category of items) {
         if (category.active === false) continue;
         if (category.categoryType && category.categoryType !== "Services") continue;
         allCategories.push({ ...category, apiOrder: topLevelOrder++ });
         this.flattenSubcategories(category, allCategories);
       }
-
-      hasMore = Boolean(response.hasMore) && pageItems.length > 0;
-      page++;
-      if (page > 50) break;
-    }
-
+    });
     console.log(`[ServiceTitan] Total categories (including subcategories): ${allCategories.length}`);
     return allCategories;
   }
@@ -762,34 +798,11 @@ export class ServiceTitanAPI {
     categoryId?: number,
     onProgress?: (page: number, count: number) => void,
   ): Promise<PricebookService[]> {
-    const allServices: PricebookService[] = [];
-    let page = 1;
-    let hasMore = true;
-
-    while (hasMore) {
-      let url = `/pricebook/v2/tenant/${this.tenant.tenantId}/services?pageSize=500&page=${page}&expand=materials,equipment`;
-      if (categoryId) {
-        url += `&categoryId=${categoryId}`;
-      }
-      const response = await this.request<{ data: PricebookService[]; hasMore: boolean }>(
-        url,
-        {},
-        { operation: "services", idempotent: true },
-      );
-      const pageItems = Array.isArray(response?.data) ? response.data : [];
-      allServices.push(...pageItems);
-      hasMore = Boolean(response.hasMore) && pageItems.length > 0;
-      if (onProgress) {
-        onProgress(page, allServices.length);
-      }
-      page++;
-      if (page > 200) {
-        console.log("[ServiceTitan] Hit services safety limit at page 200");
-        break;
-      }
-    }
-
-    return allServices;
+    return this.fetchAllPages<PricebookService>(
+      "service", "services", 200,
+      `services?pageSize=500&expand=materials,equipment&${categoryId ? `categoryId=${categoryId}&` : ""}`,
+      (_items, page, total) => onProgress?.(page, total),
+    );
   }
 
   async getServiceById(serviceId: number): Promise<any> {
@@ -803,63 +816,13 @@ export class ServiceTitanAPI {
   }
 
   async getMaterials(onProgress?: (page: number, count: number) => void): Promise<PricebookMaterial[]> {
-    const allMaterials: PricebookMaterial[] = [];
-    let page = 1;
-    let hasMore = true;
-
-    while (hasMore) {
-      const url = `/pricebook/v2/tenant/${this.tenant.tenantId}/materials?pageSize=500&page=${page}`;
-      const response = await this.request<{
-        data: PricebookMaterial[];
-        hasMore: boolean;
-      }>(url, {}, { operation: "materials", idempotent: true });
-
-      const pageItems = Array.isArray(response?.data) ? response.data : [];
-      allMaterials.push(...pageItems);
-      hasMore = Boolean(response.hasMore) && pageItems.length > 0;
-
-      if (onProgress) {
-        onProgress(page, allMaterials.length);
-      }
-
-      page++;
-      if (page > 100) {
-        console.log("[ServiceTitan] Hit materials safety limit at page 100");
-        break;
-      }
-    }
-
-    return allMaterials;
+    return this.fetchAllPages<PricebookMaterial>("material", "materials", 100, "materials?pageSize=500&",
+      (_items, page, total) => onProgress?.(page, total));
   }
 
   async getEquipment(onProgress?: (page: number, count: number) => void): Promise<PricebookEquipment[]> {
-    const allEquipment: PricebookEquipment[] = [];
-    let page = 1;
-    let hasMore = true;
-
-    while (hasMore) {
-      const url = `/pricebook/v2/tenant/${this.tenant.tenantId}/equipment?pageSize=500&page=${page}&expand=materials`;
-      const response = await this.request<{
-        data: PricebookEquipment[];
-        hasMore: boolean;
-      }>(url, {}, { operation: "equipment", idempotent: true });
-
-      const pageItems = Array.isArray(response?.data) ? response.data : [];
-      allEquipment.push(...pageItems);
-      hasMore = Boolean(response.hasMore) && pageItems.length > 0;
-
-      if (onProgress) {
-        onProgress(page, allEquipment.length);
-      }
-
-      page++;
-      if (page > 100) {
-        console.log("[ServiceTitan] Hit equipment safety limit at page 100");
-        break;
-      }
-    }
-
-    return allEquipment;
+    return this.fetchAllPages<PricebookEquipment>("equipment", "equipment", 100, "equipment?pageSize=500&expand=materials&",
+      (_items, page, total) => onProgress?.(page, total));
   }
 
   async updateService(
