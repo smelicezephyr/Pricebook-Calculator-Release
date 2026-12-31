@@ -3,7 +3,7 @@
  *
  * Jobs are submitted through the real routes, held in the queue, then run by the real worker after something
  * changes. ServiceTitan is an in-process fake installed over fetch. Synthetic data, disposable database.
- * The "8B.1" tests cover every resend of a write, and worker ownership. The "8B.2" tests at the end cover
+ * The "8B.1" tests cover every resend of a write (since 8C.2 only after a 401), and worker ownership. The "8B.2" tests at the end cover
  * reservation identity, leases judged by the database clock, and single-task creation.
  */
 process.env.SESSION_SECRET = "synthetic-execution-authorization-secret-0123456789";
@@ -369,7 +369,8 @@ for (const k of KINDS) {
     });
   }
 
-  for (const [status, uncertain] of [[429, 0], [504, 1]] as const) {
+  // 8C.2: a 429 doesn't show the price was left alone, so it is as uncertain as a 504.
+  for (const [status, uncertain] of [[429, 1], [504, 1]] as const) {
     test(`${k.kind}: a ${status} answer is not retried once authorization is gone`, async () => {
       await world();
       const id = await queue(k, { concurrency: 1, adaptiveConcurrency: false });
@@ -517,11 +518,23 @@ const WITHDRAWN: Array<[string, string, (id: number) => Promise<unknown>]> = [
 ];
 const RESENDS: Array<[number, (typeof WITHDRAWN)[number]]> = [
   ...WITHDRAWN.map((c) => [401, c] as [number, (typeof WITHDRAWN)[number]]),
-  [429, WITHDRAWN[0]], [429, WITHDRAWN[5]], [504, WITHDRAWN[5]], [503, WITHDRAWN[5]], [504, WITHDRAWN[4]],
 ];
 
 for (const k of KINDS) {
-  for (const status of [401, 429, 503, 504]) {
+  // 8C.2: nothing that may have applied is resent, however much authority remains.
+  for (const status of [429, 500, 503, 504]) {
+    test(`8B.1 ${k.kind}: a ${status} is never resent, even while still authorized`, async () => {
+      const w = await world();
+      const id = await queue(k, ONE_AT_A_TIME);
+      failFirstWrite(status);
+      const end = await run(id);
+      assert.deepEqual(sent(w), ["/services/101"]);
+      assert.deepEqual([end.status, end.updated_count, end.ambiguous_count], ["cancelled", 0, 1], end.error_messages);
+      await clearReservations();
+    });
+  }
+
+  for (const status of [401]) {
     test(`8B.1 ${k.kind}: an authorized resend after ${status} goes through to the same destination`, async () => {
       const w = await world();
       const id = await queue(k, ONE_AT_A_TIME);
@@ -540,7 +553,7 @@ for (const k of KINDS) {
       failFirstWrite(status, () => change(id));
       const end = await run(id);
       assert.deepEqual(sent(w), ["/services/101"], "exactly the one request already sent");
-      const uncertain = status === 504 ? 1 : 0;
+      const uncertain = 0;
       assert.deepEqual([end.status, end.updated_count, end.ambiguous_count, end.original_values ?? null],
         ["cancelled", 0, uncertain, null], end.error_messages);
       const [entry, ...more] = await audits(id);
@@ -551,19 +564,20 @@ for (const k of KINDS) {
     });
   }
 
-  test(`8B.1 ${k.kind}: cancelling during the retry delay stops the resend`, async () => {
+  test(`8B.1 ${k.kind}: a rate limit that names a delay is not resent after it`, async () => {
     const w = await world();
     const id = await queue(k, ONE_AT_A_TIME);
     let first = true;
     fake.intercept = (method) => {
       if (method !== "PATCH" || !first) return;
       first = false;
-      setTimeout(() => void cancel(id), 250);
       return answer(429, "1");
     };
     const end = await run(id);
+    await sleep(1_500);
     assert.deepEqual(sent(w), ["/services/101"]);
-    assert.deepEqual([end.status, (await audits(id))[0].details.code], ["cancelled", "cancelled"]);
+    assert.deepEqual([end.status, end.ambiguous_count], ["cancelled", 1]);
+    await clearReservations();
   });
 
   test(`8B.1 ${k.kind}: cancelling immediately before the first write sends nothing`, async () => {
@@ -581,15 +595,17 @@ for (const k of KINDS) {
     }
   });
 
-  for (const [name, statuses] of [["a later refusal", [504, 400]], ["exhausted rate limiting", [504, 429, 429, 429, 429, 429, 429, 429]],
-    ["an authentication refresh", [504, 401, 400]]] as const) {
-    test(`8B.1 ${k.kind}: an uncertain write stays uncertain through ${name}`, async () => {
+  // 8C.2: the only resend left follows a definite 401, so doubt can only arise on the last send.
+  for (const [name, statuses, sends] of [["a later refusal would follow", [504, 400], 1], ["rate limiting would follow", [504, 429], 1],
+    ["an authentication refresh would follow", [504, 401, 400], 1], ["it follows an authentication refresh", [401, 504, 400], 2]] as const) {
+    test(`8B.1 ${k.kind}: an uncertain write stays uncertain when ${name}`, async () => {
       await world();
       const id = await queue(k, ONE_AT_A_TIME);
-      const queued = [...statuses];
+      const queued: number[] = [...statuses];
       fake.intercept = (method, path) => (method === "PATCH" && path === "/services/101" && queued.length ? answer(queued.shift()!) : undefined);
       const end = await run(id);
-      assert.deepEqual([end.status, end.updated_count, end.ambiguous_count], ["completed", 2, 1], end.error_messages);
+      assert.equal(writes().length, sends);
+      assert.deepEqual([end.status, end.updated_count, end.ambiguous_count], ["cancelled", 0, 1], end.error_messages);
       assert.equal((await reservation(id)).status, "ambiguous_reconciliation_required");
       await clearReservations();
     });
@@ -615,7 +631,7 @@ for (const k of KINDS) {
     test(`8B.1 ${k.kind}: ${name} stops the resend`, async () => {
       const w = await world();
       const id = await queue(k, ONE_AT_A_TIME);
-      failFirstWrite(429);
+      failFirstWrite(401);
       const broken = breakIt();
       try {
         const end = await run(id);
@@ -1013,6 +1029,7 @@ const CREATION_CHANGES: Array<[string, string, () => Promise<unknown>]> = [
 
 const UNKNOWN: Array<[string, Answer]> = [
   ["HTTP 500", status(500)], ["HTTP 503", status(503)], ["HTTP 504", status(504)], ["HTTP 408", status(408)],
+  ["HTTP 409", status(409)], ["HTTP 429", status(429)],
   ["a network failure", () => { throw new TypeError("fetch failed"); }],
   ["a timeout", () => { throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }); }],
   ["an unreadable success answer", () => new Response("<html>", { status: 200 })],
@@ -1064,7 +1081,7 @@ for (const [kind, pushType] of TASKS) {
   }
 
   for (const [name, list, auth, posts] of [
-    ["HTTP 429", [status(429)], false, 1], ["HTTP 400", [status(400)], false, 1], ["a second HTTP 401", [status(401), status(401)], false, 2],
+    ["HTTP 400", [status(400)], false, 1], ["a second HTTP 401", [status(401), status(401)], false, 2],
     ["a failed token refresh after 401", [status(401)], true, 1],
   ] as const) {
     test(`8B.2 ${kind} task: ${name} means no task was created, and nothing is held`, async () => {
@@ -1325,8 +1342,8 @@ for (const [name, code, change] of IMAGE_CHANGES) {
       const t = await createdTask();
       t.images.patch = [async () => { await change(); return answer(first); }];
       const res = await t.upload();
-      // A 503 may have been applied; a refusal afterwards doesn't make that certain.
-      assert.equal(res.body.outcome, first === 503 ? "unknown" : "not_attached", JSON.stringify(res.body));
+      // 8C.2: a 429 or 503 may have been applied and is not resent; only a 401 shows it was not.
+      assert.equal(res.body.outcome, first === 401 ? "not_attached" : "unknown", JSON.stringify(res.body));
       assert.deepEqual(imageWrites(), ["POST /images", "PATCH /services/900"]);
       await clearReservations();
     });
@@ -1463,8 +1480,6 @@ const EXPIRY: Array<[string, (t: Awaited<ReturnType<typeof createdTask>>) => voi
   ["during sign-in", () => { clearServiceTitanTokenCache(); fake.auth = () => { expire(); }; }, "not_attached", []],
   ["between upload and attach", (t) => { t.images.during = expire; }, "not_attached", ["POST /images"]],
   ["during sign-in after a 401", (t) => { t.images.patch = [() => { fake.auth = () => { expire(); }; return answer(401); }]; }, "not_attached", ["POST /images", "PATCH /services/900"]],
-  ["before the resend after a 429", (t) => { t.images.patch = [() => { expire(); return answer(429); }]; }, "not_attached", ["POST /images", "PATCH /services/900"]],
-  ["before the resend after a 503", (t) => { t.images.patch = [() => { expire(); return answer(503); }]; }, "unknown", ["POST /images", "PATCH /services/900"]],
 ];
 for (const [name, arrange, outcome, sent] of EXPIRY) {
   test(`8C.1 image: nothing more is sent once the grant expires ${name}`, async () => {
@@ -1474,6 +1489,21 @@ for (const [name, arrange, outcome, sent] of EXPIRY) {
       const res = await t.upload();
       assert.deepEqual([res.body.outcome, res.body.code], [outcome, "creation_expired"], JSON.stringify(res.body));
       assert.deepEqual(imageWrites(), sent);
+      assert.deepEqual(await holds(), []);
+    } finally {
+      mock.restoreAll();
+    }
+  });
+}
+
+for (const status of [429, 503]) {
+  test(`8C.2 image: a ${status} is unknown and never resent, so no later send can outlast the grant`, async () => {
+    const t = await createdTask();
+    t.images.patch = [() => { expire(); return answer(status); }];
+    try {
+      const res = await t.upload();
+      assert.equal(res.body.outcome, "unknown", JSON.stringify(res.body));
+      assert.deepEqual(imageWrites(), ["POST /images", "PATCH /services/900"]);
       assert.deepEqual(await holds(), []);
     } finally {
       mock.restoreAll();

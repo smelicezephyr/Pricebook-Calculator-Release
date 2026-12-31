@@ -31,7 +31,7 @@ export interface RecordFacts { reconciliationRequired: boolean; retryActive: boo
 export const heldOperations = { retry: true, reversal: true };
 export const HELD_MESSAGE =
   "Retry and Revert are temporarily unavailable while additional safety checks are being built. " +
-  "Your history and original prices are kept. To change prices now, start a new push.";
+  "Your history and original prices are kept.";
 
 const UNFINISHED: readonly string[] = ["pending", "in_progress"];
 const RETRYABLE: readonly string[] = ["completed", "failed", "cancelled"];
@@ -165,6 +165,58 @@ async function factsFor(records: PushHistory[], db: Pick<PoolClient, "query"> = 
   }]));
 }
 
+export interface PushOutcome {
+  kind: "success" | "rejections" | "not_sent" | "uncertain" | "cancelled_before" | "cancelled_partway"
+    | "interrupted" | "authorization" | "safety" | "errors" | "failed";
+  label: string;
+  message: string;
+  /** Null when the record doesn't hold them. */
+  counts: { confirmed: number; rejected: number; uncertain: number; notSent: number } | null;
+}
+
+const AUTHORIZATION_STOPS: readonly string[] = ["workspace_unavailable", "account_unavailable", "workspace_access_removed",
+  "tenant_unavailable", "tenant_access_removed", "permission_removed", "destination_changed", "subscription_ineligible",
+  "financial_policy_changed"];
+
+/** How a finished bulk push ended, from the stored record only. */
+export function pushOutcome(r: PushHistory, facts: RecordFacts): PushOutcome | null {
+  if (!BULK_TYPES.includes(r.pushType ?? "") || isUnfinished(r) || r.status === "reverted") return null;
+  let metrics: any = null;
+  try { metrics = JSON.parse(r.metrics ?? "null"); } catch { /* treated as not recorded */ }
+  const recorded = typeof metrics?.failedCount === "number";
+  const confirmed = r.updatedCount ?? 0, uncertain = r.ambiguousCount ?? 0;
+  const rejected: number = recorded ? metrics.rejectedCount ?? metrics.failedCount : 0;
+  const notSent: number = recorded ? (metrics.cancelledCount ?? 0) + metrics.failedCount - rejected : 0;
+  const counts = recorded ? { confirmed, rejected, uncertain, notSent } : null;
+  const is = (kind: PushOutcome["kind"], label: string, message: string): PushOutcome => ({ kind, label, message, counts });
+  const rest = confirmed > 0 ? "Confirmed prices were changed; the rest were not sent." : "No prices were confirmed as changed.";
+
+  if (r.status === "failed" && r.externalWritesStarted && !recorded) {
+    return is("interrupted", "Interrupted after sending",
+      "This push was interrupted after it began sending. Some prices may have changed. Check them in ServiceTitan.");
+  }
+  if (uncertain > 0) {
+    return is("uncertain", "Stopped with uncertain changes",
+      `Some prices may or may not have changed. Check those services in ServiceTitan.${
+        facts.reconciliationRequired ? " Further pushes for this ServiceTitan tenant are on hold." : ""}`);
+  }
+  const stop: string | undefined = metrics?.stopCode;
+  if (stop === "cancelled" || (!stop && r.status === "cancelled")) {
+    return confirmed + rejected > 0
+      ? is("cancelled_partway", "Cancelled part-way", `Cancelled after sending began. ${rest}`)
+      : is("cancelled_before", "Cancelled before sending", "Cancelled before any update was sent.");
+  }
+  if (stop && AUTHORIZATION_STOPS.includes(stop)) return is("authorization", "Stopped: authorization changed", `Authorization changed. ${rest}`);
+  if (stop && stop !== "unknown_outcome") return is("safety", "Stopped by a safety check", `A safety check stopped this push. ${rest}`);
+  if (r.status === "completed") {
+    if (rejected > 0) return is("rejections", "Completed with rejections", "ServiceTitan rejected some updates, so those prices were not changed.");
+    if (notSent > 0) return is("not_sent", "Completed with updates not sent", "Some updates were not sent. See the details below.");
+    if ((r.errorCount ?? 0) > 0) return is("errors", "Completed with errors", "See the details below.");
+    return is("success", "Completed successfully", "Every update sent was confirmed.");
+  }
+  return is("failed", "Failed", "See the details below.");
+}
+
 /** What the history screen may offer for each record. The routes check again under a row lock. */
 export async function describeHistory(records: PushHistory[], allowed: { reprice: boolean; revert: boolean; admin: boolean }) {
   if (records.length === 0) return [];
@@ -173,6 +225,7 @@ export async function describeHistory(records: PushHistory[], allowed: { reprice
     const f = facts.get(r.id)!;
     return {
       ...r,
+      outcome: pushOutcome(r, f),
       actions: {
         canDelete: allowed.admin && !deleteRefusal(r, f),
         canRetry: !heldOperations.retry && allowed.reprice && !retryRefusal(r, f),

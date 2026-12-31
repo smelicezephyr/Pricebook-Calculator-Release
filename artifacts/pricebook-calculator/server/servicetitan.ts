@@ -1,6 +1,6 @@
 import type { Tenant } from "@shared/schema";
 import { createHash } from "node:crypto";
-import { classifyError, parseRetryAfterMs, withRetry } from "./pushQueue";
+import { parseRetryAfterMs, withRetry } from "./pushQueue";
 import { resolveDevSyntheticServiceTitanUrls } from "./devSyntheticServiceTitan";
 import { assertExternalServiceAllowed } from "./testDbGuard";
 
@@ -171,16 +171,34 @@ export interface ServiceTitanAPIOptions {
   retryBaseDelayMs?: number;
   metrics?: ServiceTitanMetricsCollector;
   signal?: AbortSignal;
-  /** Asked before every further send of a write, whatever caused it. A reason means it is not sent. */
-  beforeWriteRetry?: () => Promise<{ message: string } | null>;
-  /** Asked immediately before every send of a write, the first included, after sign-in. */
+  /** Asked immediately before every send of a write, the first included, after sign-in. A reason means it is not sent. */
   beforeWrite?: (resend: boolean) => Promise<{ message: string } | null>;
+  /** Once any write on this client has an unknown outcome, no other write leaves it. */
+  stopAfterUnknownWrite?: boolean;
+}
+
+/**
+ * What a failed write is known to have done, carried on its error as `writeOutcome`. A write that returns was
+ * applied. Separate from whether a failure looks temporary: that never shows a change was not made.
+ */
+export type WriteOutcome = "not_dispatched" | "rejected" | "unknown";
+
+/** Answers that show the request was refused. Every other failure after sending, 409 and 429 included, is unknown. */
+const DEFINITE_REJECTIONS = new Set([400, 401, 403, 404, 405, 413, 415, 422]);
+
+/** A whole number of cents, or null. */
+function toCents(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  const cents = Math.round(value * 100);
+  return Math.abs(value * 100 - cents) < 1e-6 ? cents : null;
 }
 
 export class ServiceTitanAmbiguousWriteError extends Error {
   readonly ambiguous = true;
   readonly retryable = false;
   readonly status?: number;
+
+  readonly writeOutcome = "unknown";
 
   constructor(message: string, status?: number) {
     super(message);
@@ -363,8 +381,9 @@ export class ServiceTitanAPI {
   private retryBaseDelayMs: number;
   private metrics?: ServiceTitanMetricsCollector;
   private signal?: AbortSignal;
-  private beforeWriteRetry?: ServiceTitanAPIOptions["beforeWriteRetry"];
   private beforeWrite?: ServiceTitanAPIOptions["beforeWrite"];
+  private stopAfterUnknownWrite: boolean;
+  private hasUnknownWrite = false;
   private fetchImpl?: typeof fetch;
 
   constructor(tenant: Tenant, options: ServiceTitanAPIOptions & { fetchImpl?: typeof fetch } = {}) {
@@ -381,8 +400,8 @@ export class ServiceTitanAPI {
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? 1000;
     this.metrics = options.metrics;
     this.signal = options.signal;
-    this.beforeWriteRetry = options.beforeWriteRetry;
     this.beforeWrite = options.beforeWrite;
+    this.stopAfterUnknownWrite = options.stopAfterUnknownWrite ?? false;
     this.fetchImpl = options.fetchImpl;
   }
 
@@ -525,6 +544,8 @@ export class ServiceTitanAPI {
       operation?: ServiceTitanOperation;
       idempotent?: boolean;
       maxRetries?: number;
+      /** For writes: whether a success answer shows that this change was made. */
+      confirm?: (answer: any) => boolean;
     } = {},
   ): Promise<T> {
     const operation = meta.operation ?? "other";
@@ -532,31 +553,42 @@ export class ServiceTitanAPI {
     const requestUrl = `${this.baseUrl}${endpoint}`;
     const transportFetch = this.resolveTransportFetch(requestUrl);
     const isIdempotent = meta.idempotent ?? (method !== "POST");
-    const effectiveMaxRetries = isIdempotent ? (meta.maxRetries ?? this.maxRetries) : 0;
+    const isWrite = method !== "GET";
+    // Only reads are retried. Repeating a write that may have applied could overwrite a later edit.
+    const effectiveMaxRetries = isWrite ? 0 : (meta.maxRetries ?? this.maxRetries);
     const cacheKey = this.getTokenCacheKey();
     let refreshedTokenOnce = false;
 
     let attempts = 0;
     let sends = 0;
-    let outcomeUnknown = false;
     let unrejected = 0; // Sends the provider has not definitely rejected.
+    let timer: ReturnType<typeof combineAbortSignals> | undefined;
+    const halted = () => this.stopAfterUnknownWrite && this.hasUnknownWrite
+      ? { message: "An earlier update has an unknown outcome." } : null;
     // The only place a request leaves this method, so no resend path can skip the check on writes.
-    const send = async (token: string, signal: AbortSignal | undefined) => {
-      if (method !== "GET") {
-        const resend = sends > 0 || attempts > 1;
-        const stop = (await this.beforeWrite?.(sends > 0)) ?? (resend ? await this.beforeWriteRetry?.() : null);
+    const send = async (token: string) => {
+      if (isWrite) {
+        const stop = halted()
+          ?? (await this.beforeWrite?.(sends > 0))
+          // Again with nothing awaited before the request leaves.
+          ?? halted()
+          ?? (this.signal?.aborted ? { message: "The operation was cancelled." } : null);
         if (stop) {
-          const err: any = new Error(`${resend ? "Not sent again" : "Not sent"}. ${stop.message}`);
+          const err: any = new Error(`${sends > 0 ? "Not sent again" : "Not sent"}. ${stop.message}`);
           err.retryable = false;
+          err.stoppedBeforeSend = true;
           throw err;
         }
       }
+      // Timed from here, so that waiting on the checks above is not counted against the request.
+      timer?.cleanup();
+      timer = combineAbortSignals(this.requestTimeoutMs, this.signal);
       sends++;
       unrejected++;
       this.metrics?.recordRequest(operation);
       const response = await transportFetch(requestUrl, {
         ...options,
-        signal,
+        signal: timer.signal,
         headers: {
           Authorization: `Bearer ${token}`,
           "ST-App-Key": this.tenant.appKey,
@@ -564,23 +596,23 @@ export class ServiceTitanAPI {
           ...options.headers,
         },
       });
-      if (response.status >= 400 && response.status < 500 && response.status !== 408) unrejected--;
+      if (DEFINITE_REJECTIONS.has(response.status)) unrejected--;
+      else if (isWrite && !response.ok) this.hasUnknownWrite = true;
       return response;
     };
     return withRetry(
       async () => {
         attempts++;
         const token = await this.getAccessToken();
-        const { signal, cleanup, wasTimeout } = combineAbortSignals(this.requestTimeoutMs, this.signal);
 
         try {
-          let response = await send(token, signal);
+          let response = await send(token);
 
           // Bounded single OAuth token refresh on HTTP 401 with single-flight deduplication
           if (response.status === 401 && !refreshedTokenOnce) {
             refreshedTokenOnce = true;
             this.invalidateCachedToken(cacheKey, token);
-            response = await send(await this.getAccessToken(), signal);
+            response = await send(await this.getAccessToken());
           }
 
           if (!response.ok) {
@@ -609,14 +641,17 @@ export class ServiceTitanAPI {
             throw err;
           }
 
-          return (await response.json()) as T;
+          const answer = await response.json();
+          if (meta.confirm && !meta.confirm(answer)) {
+            throw Object.assign(new Error("ServiceTitan's answer did not confirm the change."), { retryable: false });
+          }
+          return answer as T;
         } catch (error: any) {
-          outcomeUnknown = outcomeUnknown || classifyError(error).isAmbiguous;
           if (error instanceof ServiceTitanAmbiguousWriteError) {
             throw error;
           }
           if (error?.name === "AbortError") {
-            if (wasTimeout()) {
+            if (timer?.wasTimeout()) {
               const timeoutMsg = `ServiceTitan API timeout after ${Math.round(this.requestTimeoutMs / 1000)}s: ${endpoint}`;
               if (!isIdempotent) {
                 throw new ServiceTitanAmbiguousWriteError(timeoutMsg);
@@ -642,7 +677,7 @@ export class ServiceTitanAPI {
           }
           throw error;
         } finally {
-          cleanup();
+          timer?.cleanup();
         }
       },
       {
@@ -652,11 +687,12 @@ export class ServiceTitanAPI {
         onRetry: ({ isRateLimited }) => this.metrics?.recordRetry(isRateLimited),
       },
     ).catch((error: any) => {
-      // Once an attempt may have been applied, a later refusal or failure doesn't make it certain.
-      if (method !== "GET" && error && typeof error === "object") {
-        if (outcomeUnknown) error.ambiguous = true;
-        // Nothing was sent, or everything sent was rejected: the change certainly did not happen.
-        error.notApplied = unrejected === 0;
+      if (isWrite && error && typeof error === "object") {
+        const outcome: WriteOutcome = sends === 0 ? "not_dispatched" : unrejected === 0 ? "rejected" : "unknown";
+        if (outcome === "unknown") this.hasUnknownWrite = true;
+        error.writeOutcome = outcome;
+        error.ambiguous = outcome === "unknown";
+        error.notApplied = outcome !== "unknown";
       }
       throw error;
     });
@@ -832,13 +868,18 @@ export class ServiceTitanAPI {
   ): Promise<PricebookService> {
     // Only forward explicitly authorized writable pricing fields; never write read-only 'cost'.
     const safeUpdates: { price?: number; memberPrice?: number } = {};
-    if (typeof updates.price === "number" && Number.isFinite(updates.price)) {
-      safeUpdates.price = updates.price;
+    const sent: Array<["price" | "memberPrice", number]> = [];
+    for (const field of ["price", "memberPrice"] as const) {
+      const value = updates[field];
+      if (value === undefined) continue;
+      const cents = toCents(value);
+      if (cents === null) {
+        throw Object.assign(new Error(`Not sent. ${field} is not an amount in whole cents.`), { writeOutcome: "not_dispatched", notApplied: true });
+      }
+      safeUpdates[field] = value;
+      sent.push([field, cents]);
     }
-    if (typeof updates.memberPrice === "number" && Number.isFinite(updates.memberPrice)) {
-      safeUpdates.memberPrice = updates.memberPrice;
-    }
-    if (Object.keys(safeUpdates).length === 0) {
+    if (sent.length === 0) {
       throw new Error("No authorized writable pricing fields supplied for service update.");
     }
 
@@ -848,7 +889,12 @@ export class ServiceTitanAPI {
         method: "PATCH",
         body: JSON.stringify(safeUpdates),
       },
-      { operation: "updateService", idempotent: true },
+      {
+        operation: "updateService",
+        idempotent: true,
+        // The documented answer is the updated service. Only this service showing every price sent confirms it.
+        confirm: (answer) => answer?.id === serviceId && sent.every(([field, cents]) => toCents(answer[field]) === cents),
+      },
     );
   }
 
@@ -1292,9 +1338,11 @@ export class ServiceTitanAPI {
   async uploadServiceImage(serviceId: number, imageBuffer: Buffer, filename: string, mimeType: string): Promise<any> {
     // Storing the file attaches nothing, so any failure up to the update leaves the service unchanged.
     const uploaded = await this.storeImage(imageBuffer, filename, mimeType).catch((error: any) => {
-      throw Object.assign(error, { notApplied: true });
+      throw Object.assign(error, { notApplied: true, writeOutcome: "not_dispatched" });
     });
-    const updated = await this.request<any>(
+    // The documented answer is the updated service with its assets. Only that service listing the stored file
+    // confirms the attachment; anything else may or may not have applied.
+    return this.request<any>(
       `/pricebook/v2/tenant/${this.tenant.tenantId}/services/${serviceId}`,
       {
         method: "PATCH",
@@ -1302,15 +1350,13 @@ export class ServiceTitanAPI {
           assets: [{ type: "Image", url: uploaded }],
         }),
       },
-      { operation: "uploadImage", idempotent: true },
+      {
+        operation: "uploadImage",
+        idempotent: true,
+        confirm: (answer) => answer?.id === serviceId && Array.isArray(answer.assets)
+          && answer.assets.some((asset: any) => asset?.type === "Image" && asset.url === uploaded),
+      },
     );
-    // The documented answer is the updated service with its assets. Only that service listing the stored file
-    // confirms the attachment; anything else may or may not have applied.
-    if (updated?.id !== serviceId || !Array.isArray(updated.assets)
-      || !updated.assets.some((asset: any) => asset?.type === "Image" && asset.url === uploaded)) {
-      throw new Error("ServiceTitan's answer did not confirm the image attachment.");
-    }
-    return updated;
   }
 
   private async storeImage(imageBuffer: Buffer, filename: string, mimeType: string): Promise<string> {

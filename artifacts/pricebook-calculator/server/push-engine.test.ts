@@ -437,29 +437,12 @@ test("7-10. Calculation parity (system + repair) and scalability across 100, 1,0
   }
 });
 
-test("11-13. Resilience: HTTP 429 + Retry-After + adaptive concurrency, transient 5xx/network recovery, permanent 422 no-retry, 401 single-flight refresh, non-idempotent POST reconciliation", async () => {
+test("11-13. Resilience: permanent 422 no-retry, 401 single-flight refresh, non-idempotent POST reconciliation", async () => {
   clearServiceTitanTokenCache();
   const catalog = makeSyntheticCatalog(40, [101]);
   let injected401 = false;
   const mock = installMockServiceTitan(catalog, {
     onPatch: (serviceId, _body, attempt) => {
-      // Simulate 429 with Retry-After on first attempt for services 50000..50004
-      if (serviceId >= 50000 && serviceId <= 50004 && attempt === 1) {
-        return new Response(JSON.stringify({ title: "Rate limit exceeded" }), {
-          status: 429,
-          headers: { "Content-Type": "application/json", "Retry-After": "0.02" },
-        });
-      }
-      // Simulate transient 503 on first attempt for 50005
-      if (serviceId === 50005 && attempt === 1) {
-        return new Response("Bad Gateway", { status: 503 });
-      }
-      // Simulate undici TypeError: fetch failed (ECONNRESET) on first attempt for 50006
-      if (serviceId === 50006 && attempt === 1) {
-        const err: any = new TypeError("fetch failed");
-        err.cause = { code: "ECONNRESET", message: "socket hang up" };
-        throw err;
-      }
       // Simulate permanent 422 validation error for 50007 (must NOT retry!)
       if (serviceId === 50007) {
         return new Response(
@@ -492,11 +475,10 @@ test("11-13. Resilience: HTTP 429 + Retry-After + adaptive concurrency, transien
       { apiOptions: { retryBaseDelayMs: 10, maxRetries: 3 } },
     );
 
-    // 39 succeeded (all transient 429, 503, ECONNRESET, 401 recovered), 1 permanent 422 failed
+    // 39 succeeded (the 401 wave recovered), 1 permanent 422 failed
     assert.equal(res.updated, 39);
     assert.equal(res.failed, 1);
-    assert.equal(res.metrics.rateLimitCount >= 5, true, "Must record 429 rate-limit count");
-    assert.equal(res.metrics.adaptiveAdjustments >= 1, true, "Adaptive concurrency must adjust on 429");
+    assert.equal(res.ambiguous, 0);
     // Single-flight 401 deduplication: 1 initial token + 1 refreshed token for the entire 10-request 401 wave!
     assert.equal(injected401, true);
     assert.equal(mock.counts.auth, 2, `Expected 2 total auth calls (1 initial + 1 single-flight refresh), got ${mock.counts.auth}`);
@@ -515,6 +497,31 @@ test("11-13. Resilience: HTTP 429 + Retry-After + adaptive concurrency, transien
     mock.restore();
   }
 });
+
+// Until 8C.2 these price updates were resent. A change that may have applied is now sent once and left unknown.
+for (const [name, fail] of [
+  ["HTTP 429 with Retry-After", () => new Response("{}", { status: 429, headers: { "Retry-After": "0.02" } })],
+  ["HTTP 503", () => new Response("Bad Gateway", { status: 503 })],
+  ["a reset connection", () => { const err: any = new TypeError("fetch failed"); err.cause = { code: "ECONNRESET", message: "socket hang up" }; throw err; }],
+] as const) {
+  test(`11-13. Resilience: ${name} on a price update is not resent and stops later batches`, async () => {
+    clearServiceTitanTokenCache();
+    const mock = installMockServiceTitan(makeSyntheticCatalog(40, [101]), {
+      onPatch: (serviceId) => (serviceId === 50000 ? fail() : null),
+    });
+    try {
+      const res = await processPush(
+        { ...basePushParams, categoryIds: [101], concurrency: 20, adaptiveConcurrency: true },
+        makeTenant(),
+        { apiOptions: { retryBaseDelayMs: 10, maxRetries: 3 } },
+      );
+      assert.equal(mock.counts.patch, 20, "one request per service of the first batch, none repeated");
+      assert.deepEqual([res.updated, res.ambiguous, res.failed, res.cancelledCount], [19, 1, 0, 20]);
+    } finally {
+      mock.restore();
+    }
+  });
+}
 
 test("14-17. Durable PostgreSQL queue: workspace fairness, same-tenant exclusivity, durable cancellation, worker restart/lease recovery", async () => {
   const tag = `push-test-${randomUUID().slice(0, 8)}`;

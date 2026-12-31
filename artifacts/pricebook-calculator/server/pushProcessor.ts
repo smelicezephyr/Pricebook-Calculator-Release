@@ -17,7 +17,6 @@ import {
 import { pushProgressEmitter, emitProgress } from "./pushProgress";
 import {
   pushQueue,
-  classifyError,
   DEFAULT_LEASE_DURATION_MS,
   type ClaimedPushJob,
 } from "./pushQueue";
@@ -121,6 +120,8 @@ export interface PushMetrics {
   updatedCount: number;
   skippedCount: number;
   failedCount: number;
+  /** Updates ServiceTitan refused. The rest of failedCount was held back before sending. */
+  rejectedCount: number;
   ambiguousCount: number;
   cancelledCount: number;
   totalCatalogServices: number;
@@ -207,6 +208,7 @@ export interface PushResult {
   updated: number;
   skipped: number;
   failed: number;
+  rejected: number;
   ambiguous: number;
   cancelledCount: number;
   errors: string[];
@@ -454,9 +456,16 @@ async function executeUpdatesWithAdaptiveConcurrency(params: {
   );
 
   let cursor = 0;
+  let notSent = 0;
   while (cursor < pendingUpdates.length) {
     if (await checkCancelled()) {
       wasCancelled = true;
+      results.cancelledCount = pendingUpdates.length - cursor;
+      break;
+    }
+
+    // Nothing more is scheduled once any outcome is unknown.
+    if (results.ambiguous > 0) {
       results.cancelledCount = pendingUpdates.length - cursor;
       break;
     }
@@ -502,15 +511,24 @@ async function executeUpdatesWithAdaptiveConcurrency(params: {
         results.updated++;
         originalValues.push(result.value.originalEntry);
       } else {
+        const reason: any = result.reason;
+        if (reason?.writeOutcome === "not_dispatched") {
+          notSent++;
+          // A stop is explained once for the whole push; anything else that kept one update back is listed.
+          if (!reason.stoppedBeforeSend) results.errors.push(`Not sent for service ${item.service.id}: ${reason.message}`);
+          continue;
+        }
         batchErrors++;
-        const classification = classifyError(result.reason);
-        if (classification.isAmbiguous) {
+        if (reason?.writeOutcome !== "rejected") {
           results.ambiguous++;
+          // The only record of what this price was: unknown updates are not in the confirmed originals.
           results.errors.push(
-            `Ambiguous update outcome for service ${item.service.id}: ${result.reason?.message || "Unknown network/timeout error"}`,
+            `Ambiguous update outcome for service ${item.service.id} (${item.service.name ?? item.service.displayName ?? ""}): price before $${Number(item.currentPrice).toFixed(2)}, price sent $${item.roundedPrice.toFixed(2)}. ${
+              typeof reason?.status === "number" ? `ServiceTitan answered HTTP ${reason.status}.` : "ServiceTitan did not confirm the change."}`,
           );
         } else {
           results.failed++;
+          results.rejected++;
           results.errors.push(
             `Failed to update service ${item.service.id}: ${result.reason?.message || "Unknown error"}`,
           );
@@ -560,11 +578,31 @@ async function executeUpdatesWithAdaptiveConcurrency(params: {
     );
   }
 
+  results.cancelledCount += notSent;
   const updateDurationMs = Date.now() - updateStart;
   const effectiveConcurrency =
     batchCount > 0 ? Number((totalBatchConcurrencySum / batchCount).toFixed(2)) : configuredConcurrency;
 
   return { wasCancelled, updateDurationMs, effectiveConcurrency, adaptiveAdjustments };
+}
+
+/** The last progress message of a push. Anything unconfirmed or unsent is never described as success. */
+function reportEnd(tenantId: number, results: PushResult, totalServices: number, skipped: string) {
+  if (results.ambiguous > 0) {
+    emitProgress(tenantId, "cancelled",
+      `Stopped with uncertain changes. Confirmed ${results.updated}, unknown ${results.ambiguous}. Check the unknown services in ServiceTitan.`,
+      results.updated, totalServices);
+  } else if (results.cancelled) {
+    emitProgress(tenantId, "cancelled", `Push cancelled. Updated ${results.updated} services before stopping.`, results.updated, totalServices);
+  } else if (results.cancelledCount > 0) {
+    emitProgress(tenantId, "cancelled", `Push stopped. Updated ${results.updated} services; ${results.cancelledCount} updates were not sent.`, results.updated, totalServices);
+  } else {
+    emitProgress(tenantId, "complete",
+      results.errors.length > 0
+        ? `Completed with ${results.errors.length} errors. Updated ${results.updated} of ${results.processed} services ${skipped}.`
+        : `Successfully updated ${results.updated} of ${results.processed} services ${skipped}.`,
+      results.updated, results.processed);
+  }
 }
 
 function finalizeMetrics(input: {
@@ -606,6 +644,7 @@ function finalizeMetrics(input: {
     updatedCount: input.results.updated,
     skippedCount: input.results.skipped,
     failedCount: input.results.failed,
+    rejectedCount: input.results.rejected,
     ambiguousCount: input.results.ambiguous,
     cancelledCount: input.results.cancelledCount,
     totalCatalogServices: input.totalCatalogServices,
@@ -664,6 +703,7 @@ export async function processPush(
 
   const stApi = new ServiceTitanAPI(tenant, {
     ...(hooks?.apiOptions ?? {}),
+    stopAfterUnknownWrite: true,
     metrics: metricsCollector,
   });
 
@@ -678,6 +718,7 @@ export async function processPush(
     updated: 0,
     skipped: 0,
     failed: 0,
+    rejected: 0,
     ambiguous: 0,
     cancelledCount: 0,
     errors: [],
@@ -915,22 +956,8 @@ export async function processPush(
     pushProgressEmitter.clearCancel(tenantId);
     results.originalValues = originalValues.length > 0 ? JSON.stringify(originalValues) : null;
 
-    if (wasCancelled) {
-      emitProgress(
-        tenantId,
-        "cancelled",
-        `Push cancelled. Updated ${results.updated} services before stopping.`,
-        results.updated,
-        totalServices,
-      );
-      results.cancelled = true;
-    } else {
-      const successMessage =
-        results.errors.length > 0
-          ? `Completed with ${results.errors.length} errors. Updated ${results.updated} of ${results.processed} services (${results.skipped} skipped - no M&E).`
-          : `Successfully updated ${results.updated} of ${results.processed} services (${results.skipped} skipped - no M&E).`;
-      emitProgress(tenantId, "complete", successMessage, results.updated, results.processed);
-    }
+    results.cancelled = wasCancelled || undefined;
+    reportEnd(tenantId, results, totalServices, "(" + results.skipped + " skipped - no M&E)");
 
     results.metrics = finalizeMetrics({
       queueWaitDurationMs,
@@ -1009,6 +1036,7 @@ export async function processRepairPush(
 
   const stApi = new ServiceTitanAPI(tenant, {
     ...(hooks?.apiOptions ?? {}),
+    stopAfterUnknownWrite: true,
     metrics: metricsCollector,
   });
 
@@ -1023,6 +1051,7 @@ export async function processRepairPush(
     updated: 0,
     skipped: 0,
     failed: 0,
+    rejected: 0,
     ambiguous: 0,
     cancelledCount: 0,
     errors: [],
@@ -1242,22 +1271,8 @@ export async function processRepairPush(
     pushProgressEmitter.clearCancel(tenantId);
     results.originalValues = originalValues.length > 0 ? JSON.stringify(originalValues) : null;
 
-    if (wasCancelled) {
-      emitProgress(
-        tenantId,
-        "cancelled",
-        `Push cancelled. Updated ${results.updated} services before stopping.`,
-        results.updated,
-        totalServices,
-      );
-      results.cancelled = true;
-    } else {
-      const msg =
-        results.errors.length > 0
-          ? `Completed with ${results.errors.length} errors. Updated ${results.updated} of ${results.processed} services (${results.skipped} skipped).`
-          : `Successfully updated ${results.updated} of ${results.processed} services (${results.skipped} skipped).`;
-      emitProgress(tenantId, "complete", msg, results.updated, results.processed);
-    }
+    results.cancelled = wasCancelled || undefined;
+    reportEnd(tenantId, results, totalServices, "(" + results.skipped + " skipped)");
 
     results.metrics = finalizeMetrics({
       queueWaitDurationMs,
@@ -1300,6 +1315,7 @@ async function failWithoutChanges(job: ClaimedPushJob, record: PushHistory, refu
     leaseExpiresAt: null,
     errorCount: 1,
     errorMessages: JSON.stringify([message]),
+    metrics: JSON.stringify({ stopCode: refusal.code }),
   });
   // A superseded execution must not overwrite what the screen shows for a newer one.
   if (recorded) emitProgress(record.tenantId, "error", message, 0, 0);
@@ -1401,25 +1417,12 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
     }
   };
 
-  // Concurrent resends share a check, but never one that began before they asked.
-  let checking: Promise<Stop | null> | null = null;
-  let nextCheck: Promise<Stop | null> | null = null;
-  const stillAuthorized = (stage: ValidationStage): Promise<Stop | null> => {
-    if (stopped) return Promise.resolve(stopped);
-    if (checking) {
-      return (nextCheck ??= checking.then(() => {
-        nextCheck = null;
-        return stillAuthorized(stage);
-      }));
-    }
-    return (checking = findObstacle()
-      .then((obstacle) => {
-        if (obstacle) stopped ??= { ...obstacle, stage };
-        return stopped;
-      })
-      .finally(() => {
-        checking = null;
-      }));
+  // One check per request, never shared, so each is made after everything that request waited for.
+  const stillAuthorized = async (stage: ValidationStage): Promise<Stop | null> => {
+    if (stopped) return stopped;
+    const obstacle = await findObstacle();
+    if (obstacle) stopped ??= { ...obstacle, stage };
+    return stopped;
   };
 
   const hooks: PushExecutionHooks = {
@@ -1435,7 +1438,7 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
       // A local test endpoint may listen on a new port since submission; its environment was verified above.
       baseUrl: snapshot.environment === "synthetic" ? undefined : snapshot.apiBaseUrl,
       authUrl: snapshot.environment === "synthetic" ? undefined : snapshot.authUrl,
-      beforeWriteRetry: () => stillAuthorized("before_write_retry"),
+      beforeWrite: (resend) => stillAuthorized(resend ? "before_write_retry" : "before_write"),
     },
     onBatchPersist: async (progress) => {
       try {
@@ -1602,7 +1605,8 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
     if (leaseLost && results.cancelled) stopped ??= { ...refuse("ownership_lost"), stage: "before_write_batch" };
     const halted = stopped as Stop | null;
     const attempted = results.updated + results.failed + results.ambiguous;
-    let finalStatus: "completed" | "cancelled" | "failed" = results.cancelled || halted ? "cancelled" : "completed";
+    let finalStatus: "completed" | "cancelled" | "failed" =
+      results.cancelled || halted || results.ambiguous > 0 ? "cancelled" : "completed";
     if (halted) {
       const planned = attempted + results.cancelledCount;
       if (attempted === 0 && halted.code !== "cancelled") finalStatus = "failed";
@@ -1615,7 +1619,10 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
         userId: historyItem.pushedByUserId, operation: historyItem.pushType,
         confirmed: results.updated, attempted, uncertain: results.ambiguous,
       });
+    } else if (results.ambiguous > 0) {
+      results.errors.unshift(`Stopped with uncertain changes. ${results.ambiguous} update(s) have an unknown outcome, so nothing more was sent. Confirmed ${results.updated}, rejected ${results.rejected}, not sent ${results.cancelledCount}. Check them in ServiceTitan before changing those prices. Further pushes for this ServiceTitan tenant are on hold.`);
     }
+    const stopCode = halted?.code ?? (results.ambiguous > 0 ? "unknown_outcome" : results.cancelled ? "cancelled" : undefined);
     const outcome = {
       processedCount: results.processed,
       updatedCount: results.updated,
@@ -1631,7 +1638,7 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
       completedAt: new Date(),
       workerId: null,
       leaseExpiresAt: null,
-      metrics: JSON.stringify(results.metrics),
+      metrics: JSON.stringify({ ...results.metrics, stopCode }),
     });
     // Without the claim the record's state belongs to recovery or a newer execution; only evidence is added.
     if (!finalized) {
@@ -1648,7 +1655,7 @@ export async function processClaimedPushJob(job: ClaimedPushJob): Promise<void> 
         `Push ${historyId} finished with ${results.ambiguous} ambiguous external update(s).`,
       );
     }
-    if (halted) {
+    if (halted || results.ambiguous > 0) {
       emitProgress(historyItem.tenantId, "cancelled", results.errors[0], results.updated, attempted + results.cancelledCount);
     }
     if (finalStatus === "failed") return;

@@ -28,6 +28,7 @@ import type { PushHistory } from "@shared/schema";
 
 /** What the server will currently accept for a record. Buttons are offered only for these. */
 type HistoryItem = PushHistory & {
+  outcome?: { kind: string; label: string; message: string; counts: { confirmed: number; rejected: number; uncertain: number; notSent: number } | null } | null;
   actions?: { canDelete: boolean; canRetry: boolean; canRevert: boolean; canCancel: boolean; held: string | null; notice: string | null };
 };
 
@@ -402,6 +403,14 @@ export default function PushHistoryPage() {
     }
   };
 
+  const getOutcomeBadge = ({ kind, label }: { kind: string; label: string }) => {
+    const [variant, tone, Icon] = kind === "success" ? ["default", "bg-emerald-600", CheckCircle2] as const
+      : ["uncertain", "interrupted"].includes(kind) ? ["default", "bg-amber-600", AlertCircle] as const
+      : kind === "failed" ? ["destructive", "", XCircle] as const
+      : ["secondary", "", kind.startsWith("cancelled") ? Ban : AlertCircle] as const;
+    return <Badge variant={variant} className={`gap-1 ${tone}`} data-testid="badge-push-outcome"><Icon className="w-3 h-3" /> {label}</Badge>;
+  };
+
   const getTenantName = (tenantId: number) => {
     const tenant = tenants.find(t => t.id === tenantId);
     return tenant?.name || `Tenant ${tenantId}`;
@@ -527,7 +536,7 @@ export default function PushHistoryPage() {
                     <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                       <div className="flex-1 min-w-0 space-y-2">
                         <div className="flex flex-wrap items-center gap-2">
-                          {getStatusBadge(item.status)}
+                          {item.outcome ? getOutcomeBadge(item.outcome) : getStatusBadge(item.status)}
                           <span className="font-medium truncate">{getTenantName(item.tenantId)}</span>
                           <span className="text-sm text-muted-foreground">
                             {categoryIds.length} categories
@@ -540,7 +549,7 @@ export default function PushHistoryPage() {
                           )}
                           <span>Started: {formatDate(item.startedAt || item.createdAt)}</span>
                           {item.completedAt && (
-                            <span>Completed: {formatDate(item.completedAt)}</span>
+                            <span>{!item.outcome || item.outcome.kind === "success" ? "Completed" : "Ended"}: {formatDate(item.completedAt)}</span>
                           )}
                           {item.completedAt && formatDuration(item.startedAt || item.createdAt, item.completedAt) && (
                             <span className="flex items-center gap-1">
@@ -706,15 +715,23 @@ export default function PushHistoryPage() {
                             <span className="text-muted-foreground">
                               Processed: <span className="font-medium text-foreground">{item.processedCount}</span>
                             </span>
-                            <span className="text-muted-foreground">
-                              Updated: <span className="font-medium text-emerald-600">{item.updatedCount}</span>
-                            </span>
+                            {!item.outcome?.counts && (
+                              <span className="text-muted-foreground">
+                                Updated: <span className="font-medium text-emerald-600">{item.updatedCount}</span>
+                              </span>
+                            )}
+                            {item.outcome?.counts && ([["Confirmed", item.outcome.counts.confirmed], ["Rejected", item.outcome.counts.rejected],
+                              ["Unknown", item.outcome.counts.uncertain], ["Not sent", item.outcome.counts.notSent]] as const).map(([name, value]) => (
+                              <span key={name} className="text-muted-foreground">
+                                {name}: <span className="font-medium text-foreground">{value}</span>
+                              </span>
+                            ))}
                             {(item.skippedCount ?? 0) > 0 && (
                               <span className="text-muted-foreground">
                                 Skipped: <span className="font-medium">{item.skippedCount}</span>
                               </span>
                             )}
-                            {(item.errorCount ?? 0) > 0 && (
+                            {!item.outcome?.counts && (item.errorCount ?? 0) > 0 && (
                               <span className="text-destructive flex items-center gap-1">
                                 <AlertCircle className="w-3 h-3" />
                                 Errors: {item.errorCount}
@@ -723,7 +740,11 @@ export default function PushHistoryPage() {
                           </div>
                         )}
 
-                        {item.actions?.notice && (
+                        {item.outcome && item.outcome.kind !== "success" && (
+                          <p className="text-sm font-medium" data-testid={`text-push-outcome-${item.id}`}>{item.outcome.message}</p>
+                        )}
+
+                        {item.actions?.notice && item.outcome?.kind !== "uncertain" && (
                           <p className="mt-2 text-xs text-amber-700 dark:text-amber-400" data-testid={`text-record-notice-${item.id}`}>
                             {item.actions.notice}
                           </p>
@@ -736,7 +757,7 @@ export default function PushHistoryPage() {
                           return (
                             <div className="mt-2 p-2 bg-destructive/10 rounded text-xs text-destructive space-y-0.5">
                               {shown.map((err: string, idx: number) => (
-                                <p key={idx} className="break-all">{err}</p>
+                                <p key={idx} className="break-words">{err}</p>
                               ))}
                               {errorMessages.length > 3 && (
                                 <button
